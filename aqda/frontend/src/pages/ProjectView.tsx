@@ -21,12 +21,15 @@ import { useSelectionRepair } from '../components/selectionRepair';
 import { CloseAqdaButton } from '../components/CloseAqdaButton';
 import { TableImportDialog } from '../components/TableImportDialog';
 import { RUN_PAUSE_PREFIX } from '../components/coderLayers';
+import { orderCodes, type CodeSort } from '../components/codeOrder';
+import { useStoredState } from '../components/storedState';
 
 type Tab = 'codes' | 'documents' | 'memos' | 'segments' | 'ai';
 
 // Identities used to re-find a selection after a collaborator's version replaced IDs.
 const identifyDoc = (d: Doc) => `${d.name}\u0000${d.created_at}`;
 const identifyCode = (c: Code) => `${c.name}\u0000${c.created_at}`;
+const NO_CODES: Code[] = [];
 // Spreadsheets go through the table import, where the researcher picks the text column.
 const isTableFile = (file: File) => /\.(csv|tsv|xlsx)$/i.test(file.name);
 const identifyMemo = (m: Memo) => `${m.title}\u0000${m.created_at}`;
@@ -260,10 +263,14 @@ export function ProjectView() {
       .sort((a, b) => a[0].localeCompare(b[0]));
   }, [docList]);
 
-  const { data: codeList = [], dataUpdatedAt: codesUpdatedAt } = useQuery({
+  const { data: loadedCodes = NO_CODES, dataUpdatedAt: codesUpdatedAt } = useQuery({
     queryKey: ['codes', projectId],
     queryFn: () => codes.list(projectId),
   });
+  // Every list of codes (code list, coding popup, dropdowns) shows the codes in the same
+  // order: each code followed by the codes below it, in the researcher's order or by name.
+  const [codeSort, setCodeSort] = useStoredState<CodeSort>('aqda.codeSort', 'manual');
+  const codeList = useMemo(() => orderCodes(loadedCodes, codeSort), [loadedCodes, codeSort]);
 
   // Shared with MemoPanel (same query key) — used for @-mention candidates.
   const { data: memoList = [], dataUpdatedAt: memosUpdatedAt } = useQuery({
@@ -976,6 +983,8 @@ export function ProjectView() {
               <CodeTree
                 projectId={projectId}
                 codes={codeList}
+                codeSort={codeSort}
+                onCodeSortChange={setCodeSort}
                 memos={memoList}
                 selectedCodeId={selectedCodeId}
                 onSelectCode={setSelectedCodeId}

@@ -251,7 +251,7 @@ async def test_migration_from_version_11_matches_a_fresh_database(tmp_path, use_
         (key[0], key[2], key[4]) for key in migrated["coding_run"]["foreign_keys"]
     ]
     version = await rows("SELECT value FROM setting WHERE key='schema_version'")
-    assert int(version[0]["value"]) == 13 == db_module.LATEST_SCHEMA_VERSION
+    assert int(version[0]["value"]) == 14 == db_module.LATEST_SCHEMA_VERSION
     listed = await codings.list_codings(project_id=1)
     assert listed[0]["run_id"] is None
     assert listed[0]["run_label"] is None

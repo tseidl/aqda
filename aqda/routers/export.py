@@ -809,9 +809,12 @@ def _write_standalone_snapshot(
         for i, doc in enumerate(documents, 1):
             doc_map[doc["id"]] = i
             con.execute(
-                "INSERT INTO document (id, project_id, name, content, source_type, transcript, label, exclude_from_ai, created_at, modified_at) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO document (id, project_id, name, content, source_type, transcript, "
+                "transcript_info, label, exclude_from_ai, created_at, modified_at) "
+                "VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (i, doc["name"], doc["content"], doc["source_type"], doc.get("transcript"),
-                 doc.get("label", ""), doc.get("exclude_from_ai", 0), doc["created_at"], doc["modified_at"]),
+                 doc.get("transcript_info"), doc.get("label", ""), doc.get("exclude_from_ai", 0),
+                 doc["created_at"], doc["modified_at"]),
             )
 
         # Document variables

@@ -1,0 +1,151 @@
+"""Transcripts with times and speaker turns: the parts that need no speech model."""
+
+import json
+
+import pytest
+from fastapi import HTTPException
+
+import aqda.db as db_module
+from aqda.routers import documents, export, projects
+from aqda.services import transcription as t
+
+
+def words(*timed: tuple[float, str]) -> list[t.Word]:
+    """Words lasting one second each, with Whisper's leading space."""
+    return [t.Word(start, start + 1, " " + text) for start, text in timed]
+
+
+# Sentences end at sentence marks; the end of a Whisper segment ends one too.
+def test_words_become_sentences():
+    units = t.sentence_units([
+        words((0, "How"), (1, "did"), (2, "you"), (3, "hear?"), (4, "From"), (5, "a")),
+        words((6, "colleague."), (7, "Really?”")),
+    ])
+    assert [(u.start, u.end, u.text) for u in units] == [
+        (0, 4, "How did you hear?"), (4, 6, "From a"), (6, 7, "colleague."), (7, 8, "Really?”"),
+    ]
+
+
+# A sentence goes to whoever speaks for most of it, so a change of speaker a word too early
+# or too late does not cut the sentence; a sentence outside every turn takes the nearest one.
+def test_each_sentence_gets_one_speaker():
+    units = [t.Unit(0, 4, "How did you hear?"), t.Unit(4, 9, "From a colleague."), t.Unit(20, 21, "Yes.")]
+    t.assign_speakers(units, [(0.0, 4.6, 7), (4.6, 9.0, 3), (12.0, 13.0, 7)])
+    assert [u.speaker for u in units] == [7, 3, 7]
+    # Speakers are numbered in the order they are first heard.
+    assert t.number_by_appearance(units) == 2
+    assert [u.speaker for u in units] == [0, 1, 0]
+
+
+# One paragraph per speaker turn; a long turn is continued in a new paragraph at a sentence
+# end. Each paragraph knows its place in the text (code points) and its time span.
+def test_paragraphs_follow_speakers_and_time():
+    units = [
+        t.Unit(0, 4, "Wie haben Sie es erfahren? 😀", 0),
+        t.Unit(5, 40, "Von einem Kollegen.", 1),
+        t.Unit(40, 70, "Nicht von der Leitung.", 1),
+        t.Unit(70, 80, "Das war im März.", 1),
+        t.Unit(81, 82, "Aha.", 0),
+    ]
+    text, paragraphs = t.build_transcript(units)
+    assert text.split("\n") == [
+        "Wie haben Sie es erfahren? 😀",
+        "Von einem Kollegen. Nicht von der Leitung.",
+        "Das war im März.",
+        "Aha.",
+    ]
+    assert [text[p["start"]:p["end"]] for p in paragraphs] == text.split("\n")
+    assert [(p["t0"], p["t1"], p["speaker"]) for p in paragraphs] == [
+        (0, 4, 0), (5, 70, 1), (70, 80, 1), (81, 82, 0),
+    ]
+    # Without speakers, only time breaks the text.
+    plain = [t.Unit(i * 25.0, i * 25.0 + 25, f"Sentence {i}.") for i in range(5)]
+    text, paragraphs = t.build_transcript(plain)
+    assert text == "Sentence 0. Sentence 1. Sentence 2.\nSentence 3. Sentence 4."
+    assert [p["speaker"] for p in paragraphs] == [None, None]
+
+
+# A downloaded model that is not the expected file is refused and not kept.
+def test_a_wrong_model_download_is_refused(tmp_path, monkeypatch):
+    class Response:
+        content = b"not the model"
+
+        def raise_for_status(self):
+            pass
+
+    monkeypatch.setattr(t.httpx, "get", lambda *args, **kwargs: Response())
+    monkeypatch.setattr(t, "SPEAKER_MODELS", {"speaker.onnx": {
+        "url": "https://example.invalid/model", "member": None, "sha256": "0" * 64,
+    }})
+    with pytest.raises(t.TranscriptionError):
+        t.ensure_speaker_models(tmp_path / "models")
+    assert not (tmp_path / "models" / "speaker.onnx").exists()
+
+    # The expected file is kept and not fetched again.
+    good = t._sha256(b"not the model")
+    monkeypatch.setattr(t, "SPEAKER_MODELS", {"speaker.onnx": {
+        "url": "https://example.invalid/model", "member": None, "sha256": good,
+    }})
+    assert t.ensure_speaker_models(tmp_path / "models")["speaker.onnx"].read_bytes() == b"not the model"
+    monkeypatch.setattr(t.httpx, "get", lambda *args, **kwargs: 1 / 0)
+    assert t.ensure_speaker_models(tmp_path / "models")["speaker.onnx"].exists()
+
+
+async def make_transcribed_recording(project_id: int) -> int:
+    info = t.transcript_info("small", 2, [
+        {"start": 0, "end": 26, "t0": 0.0, "t1": 4.0, "speaker": 0},
+        {"start": 27, "end": 46, "t0": 5.0, "t1": 9.0, "speaker": 1},
+    ])
+    db = await db_module.get_db()
+    try:
+        cursor = await db.execute(
+            "INSERT INTO document (project_id, name, content, source_type, transcript, "
+            "transcript_info) VALUES (?, 'Recording', 'data:audio/wav;base64,AAAA', 'audio', ?, ?)",
+            (project_id, "Wie haben Sie es erfahren?\nVon einem Kollegen.", json.dumps(info)),
+        )
+        await db.commit()
+        return cursor.lastrowid
+    finally:
+        await db.close()
+
+
+# Speakers are named beside the text: the transcript itself does not change.
+@pytest.mark.asyncio
+async def test_speakers_can_be_named(tmp_path, use_data_dir):
+    use_data_dir(tmp_path / "names")
+    await db_module.init_db()
+    project = (await projects.create_project(projects.ProjectCreate(name="Audio")))["id"]
+    doc_id = await make_transcribed_recording(project)
+    before = await documents.get_document(doc_id)
+    assert before["transcript_info"]["speakers"] == ["Speaker 1", "Speaker 2"]
+
+    after = await documents.rename_transcript_speakers(
+        doc_id, documents.SpeakerNames(names=[" Interviewer ", "Respondent"])
+    )
+    assert after["transcript_info"]["speakers"] == ["Interviewer", "Respondent"]
+    assert after["transcript"] == before["transcript"]
+    assert after["transcript_info"]["paragraphs"] == before["transcript_info"]["paragraphs"]
+    for names in (["Only one"], ["Interviewer", " "]):
+        with pytest.raises(HTTPException):
+            await documents.rename_transcript_speakers(doc_id, documents.SpeakerNames(names=names))
+
+
+# Times and speakers travel with the project: an exported .aqda file brings them along.
+@pytest.mark.asyncio
+async def test_transcript_times_survive_export_and_import(tmp_path, use_data_dir):
+    use_data_dir(tmp_path / "travel")
+    await db_module.init_db()
+    project = (await projects.create_project(projects.ProjectCreate(name="Audio")))["id"]
+    doc_id = await make_transcribed_recording(project)
+    await documents.rename_transcript_speakers(
+        doc_id, documents.SpeakerNames(names=["Interviewer", "Respondent"])
+    )
+    original = (await documents.get_document(doc_id))["transcript_info"]
+
+    package, _, _ = await export.build_aqda_snapshot(project)
+    use_data_dir(tmp_path / "colleague")
+    await db_module.init_db()
+    imported = (await projects.import_package_bytes(package))["imported"][0]["id"]
+    copies = await documents.list_documents(imported)
+    assert len(copies) == 1
+    assert (await documents.get_document(copies[0]["id"]))["transcript_info"] == original

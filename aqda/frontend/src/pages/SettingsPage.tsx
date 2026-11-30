@@ -4,6 +4,8 @@ import { Link } from 'react-router-dom';
 import { ArrowLeft, RefreshCw, Check, FolderOpen, Power, AlertTriangle, Trash2 } from 'lucide-react';
 import { settings as settingsApi, shared } from '../api';
 import { CloseAqdaButton } from '../components/CloseAqdaButton';
+import { WhisperInstallNote, WhisperModelSelect } from '../components/WhisperModelSelect';
+import { someModelsNeedUpdate } from '../components/whisperModels';
 
 export function SettingsPage() {
   const queryClient = useQueryClient();
@@ -21,6 +23,12 @@ export function SettingsPage() {
   const { data: dataDirInfo } = useQuery({
     queryKey: ['data-dir'],
     queryFn: settingsApi.dataDir,
+  });
+
+  // Whether audio transcription is installed and which Whisper models it can use.
+  const { data: whisper } = useQuery({
+    queryKey: ['whisper-models'],
+    queryFn: settingsApi.whisper,
   });
 
   const { data: sharedStatus, refetch: refetchShared } = useQuery({
@@ -499,6 +507,33 @@ export function SettingsPage() {
                 </p>
               )}
             </div>
+          </div>
+        </section>
+
+        {/* Audio transcription */}
+        <section>
+          <h2 className="text-lg font-medium text-gray-800 mb-4">Audio Transcription</h2>
+          <div className="bg-white rounded-lg border border-gray-200 p-4 space-y-3">
+            {whisper && !whisper.installed && <WhisperInstallNote className="text-sm text-amber-700" />}
+            <div>
+              <label className="block text-sm font-medium text-gray-700 mb-1">Whisper model</label>
+              <WhisperModelSelect
+                value={form.whisper_model ?? 'base'}
+                onChange={(model) => update('whisper_model', model)}
+                status={whisper}
+                className="w-full px-3 py-2 border border-gray-300 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
+            <p className="text-xs text-gray-400">
+              Audio is transcribed on this computer. Larger models make fewer mistakes, especially in languages other than English, but take longer and need more memory. A model is downloaded once, the first time it is used; after that, transcription works without an internet connection. The choice applies to recordings you transcribe from now on; existing transcripts stay as they are. The same choice is offered next to the Transcribe button of a recording.
+            </p>
+            {someModelsNeedUpdate(whisper) && (
+              <p className="text-xs text-amber-700">
+                The installed transcription extension is too old for some models. To update it, run{' '}
+                <code className="bg-amber-50 px-1 py-0.5 rounded">pipx runpip aqda install --upgrade faster-whisper</code>{' '}
+                in a terminal and start AQDA again.
+              </p>
+            )}
           </div>
         </section>
 

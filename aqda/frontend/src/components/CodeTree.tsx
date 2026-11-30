@@ -1,16 +1,20 @@
 import { useState, useMemo, useRef, useEffect, type DragEvent } from 'react';
 import { useMutation, useQueryClient, useQuery } from '@tanstack/react-query';
-import { ChevronRight, ChevronDown, Plus, Trash2, Pencil, Sparkles, Copy, GripVertical, RotateCcw, ListChecks, Merge } from 'lucide-react';
+import { ChevronRight, ChevronDown, Plus, Trash2, Pencil, Sparkles, Copy, GripVertical, RotateCcw, ListChecks, Merge, ArrowDownAZ, Search, X } from 'lucide-react';
 import { codes as codesApi, settings as settingsApi, ai, type Code, type DeletedCode, type GenerationTiming, type Memo } from '../api';
 import { MentionTextarea, MentionView } from './MentionTextarea';
 import { buildMentionCandidates, type MentionCandidate } from './mentions';
 import { AnswerTiming, GenerationProgress } from './GenerationProgress';
 import { CodingFieldsDialog } from './CodingFieldsDialog';
 import { MergeCodeDialog } from './MergeCodeDialog';
+import { compareSiblings, filterCodes, type CodeSort } from './codeOrder';
 
 interface Props {
   projectId: number;
+  /** The project's codes, already in display order (see `orderCodes`). */
   codes: Code[];
+  codeSort: CodeSort;
+  onCodeSortChange: (sort: CodeSort) => void;
   memos: Memo[];
   selectedCodeId: number | null;
   onSelectCode: (id: number | null) => void;
@@ -84,6 +88,7 @@ function CodeNode({
   colors,
   dnd,
   onMerge,
+  matches,
 }: {
   code: Code & { children?: Code[] };
   depth: number;
@@ -94,8 +99,13 @@ function CodeNode({
   dnd: DndCtx;
   /** Open the merge dialog for a code. */
   onMerge: (code: Code) => void;
+  /** While the list is filtered: the codes that contain the typed text. The others are
+   *  shown only because a match sits below them. Null while the list is not filtered. */
+  matches: Set<number> | null;
 }) {
-  const [expanded, setExpanded] = useState(true);
+  const [collapsed, setCollapsed] = useState(false);
+  // A filtered list is always open, so a match below a closed code is not hidden.
+  const expanded = matches !== null || !collapsed;
   const [editing, setEditing] = useState(false);
   const [editName, setEditName] = useState(code.name);
   const [showColorPicker, setShowColorPicker] = useState(false);
@@ -174,7 +184,7 @@ function CodeNode({
         />
         {hasChildren ? (
           <button
-            onClick={(e) => { e.stopPropagation(); setExpanded(!expanded); }}
+            onClick={(e) => { e.stopPropagation(); setCollapsed(expanded); }}
             className="p-0.5 text-gray-400 hover:text-gray-600"
           >
             {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
@@ -239,7 +249,7 @@ function CodeNode({
             }}
           />
         ) : (
-          <span className="flex-1 text-sm text-gray-700 truncate">{code.name}</span>
+          <span className={`flex-1 text-sm truncate ${matches && !matches.has(code.id) ? 'text-gray-400' : 'text-gray-700'}`}>{code.name}</span>
         )}
 
         <span className="text-xs text-gray-400">{code.coding_count || ''}</span>
@@ -283,6 +293,7 @@ function CodeNode({
               colors={colors}
               dnd={dnd}
               onMerge={onMerge}
+              matches={matches}
             />
           ))}
         </div>
@@ -520,7 +531,7 @@ function CodeTrash({ projectId }: { projectId: number }) {
   );
 }
 
-export function CodeTree({ projectId, codes, memos, selectedCodeId, onSelectCode, onJumpToMention }: Props) {
+export function CodeTree({ projectId, codes, codeSort, onCodeSortChange, memos, selectedCodeId, onSelectCode, onJumpToMention }: Props) {
   const [showNew, setShowNew] = useState(false);
   const [newName, setNewName] = useState('');
   const [newDesc, setNewDesc] = useState('');
@@ -529,7 +540,11 @@ export function CodeTree({ projectId, codes, memos, selectedCodeId, onSelectCode
   // The code being merged into another one (merge dialog open).
   const [mergeSource, setMergeSource] = useState<Code | null>(null);
   const queryClient = useQueryClient();
-  const tree = useMemo(() => buildTree(codes), [codes]);
+  // Text typed into "Find a code": the list shows the matching codes and their parents.
+  const [filter, setFilter] = useState('');
+  const filtered = useMemo(() => filterCodes(codes, filter), [codes, filter]);
+  const filtering = filter.trim() !== '';
+  const tree = useMemo(() => buildTree(filtered.shown), [filtered]);
   const mentionCandidates = useMemo(() => buildMentionCandidates(codes, memos), [codes, memos]);
   const selectedCode = codes.find((c) => c.id === selectedCodeId);
 
@@ -574,10 +589,20 @@ export function CodeTree({ projectId, codes, memos, selectedCodeId, onSelectCode
     const newParent: number | null =
       pos === 'inside' ? (target ? target.id : null) : target ? (target.parent_id ?? null) : null;
 
+    // Sorted by name, a code's place among its siblings is not the researcher's to choose:
+    // dragging only moves it under another code (or to the top level).
+    if (codeSort === 'name') {
+      if ((dragged.parent_id ?? null) !== newParent) {
+        await codesApi.update(dragged.id, { parent_id: newParent });
+        queryClient.invalidateQueries({ queryKey: ['codes', projectId] });
+      }
+      return;
+    }
+
     // Destination siblings in current display order, excluding the dragged code.
     const siblings = codes
       .filter((c) => (c.parent_id ?? null) === newParent && c.id !== draggedId)
-      .sort((a, b) => a.sort_order - b.sort_order || a.name.localeCompare(b.name));
+      .sort((a, b) => compareSiblings(a, b, 'manual'));
 
     let insertIdx = siblings.length;
     if (pos !== 'inside' && target) {
@@ -646,13 +671,46 @@ export function CodeTree({ projectId, codes, memos, selectedCodeId, onSelectCode
               <ListChecks size={13} /> Fields
             </button>
             <button
+              onClick={() => onCodeSortChange(codeSort === 'name' ? 'manual' : 'name')}
+              aria-pressed={codeSort === 'name'}
+              className={`p-1 rounded hover:bg-gray-100 ${codeSort === 'name' ? 'bg-indigo-50 text-indigo-600' : 'text-gray-400 hover:text-indigo-600'}`}
+              title={codeSort === 'name'
+                ? 'Codes are sorted A–Z. Click to show them in your own order again.'
+                : 'Sort codes A–Z (your own order is kept and can be shown again)'}
+            >
+              <ArrowDownAZ size={14} />
+            </button>
+            <button
               onClick={() => setShowNew(true)}
               className="p-1 text-gray-400 hover:text-indigo-600 rounded hover:bg-gray-100"
+              title="New code"
             >
               <Plus size={14} />
             </button>
           </div>
         </div>
+        {codes.length > 0 && (
+          <div className="relative mx-2 mb-2">
+            <Search size={12} className="absolute left-2 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none" />
+            <input
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Escape') setFilter(''); }}
+              placeholder="Find a code…"
+              aria-label="Find a code"
+              className="w-full text-xs pl-7 pr-6 py-1.5 rounded-md border border-gray-200 bg-gray-50 focus:bg-white focus:border-indigo-300 focus:outline-none"
+            />
+            {filtering && (
+              <button
+                onClick={() => setFilter('')}
+                className="absolute right-1.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600"
+                title="Show all codes"
+              >
+                <X size={12} />
+              </button>
+            )}
+          </div>
+        )}
         {showFields && <CodingFieldsDialog projectId={projectId} onClose={() => setShowFields(false)} />}
         {mergeSource && (
           <MergeCodeDialog
@@ -704,7 +762,11 @@ export function CodeTree({ projectId, codes, memos, selectedCodeId, onSelectCode
           </div>
         )}
 
-        {tree.length === 0 && !showNew ? (
+        {filtering && tree.length === 0 ? (
+          <p className="text-sm text-gray-400 text-center py-4 px-4">
+            No code contains “{filter.trim()}”.
+          </p>
+        ) : tree.length === 0 && !showNew ? (
           <p className="text-sm text-gray-400 text-center py-8 px-4">
             No codes yet. Click + to create one, or select text in a document.
           </p>
@@ -720,6 +782,7 @@ export function CodeTree({ projectId, codes, memos, selectedCodeId, onSelectCode
               colors={colors}
               dnd={dnd}
               onMerge={setMergeSource}
+              matches={filtering ? filtered.matches : null}
             />
           ))
         )}

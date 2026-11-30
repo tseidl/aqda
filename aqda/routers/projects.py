@@ -464,14 +464,16 @@ async def _copy_project_contents(
     doc_map: dict[int, int] = {}
     for doc in docs:
         cursor = await dst.execute(
-            "INSERT INTO document (project_id, name, content, source_type, transcript, label, "
-            "exclude_from_ai, created_at, modified_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO document (project_id, name, content, source_type, transcript, "
+            "transcript_info, label, exclude_from_ai, created_at, modified_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 target_project_id,
                 doc["name"],
                 doc["content"],
                 _value(doc, "source_type", "text"),
                 _value(doc, "transcript"),
+                _value(doc, "transcript_info"),
                 _value(doc, "label", "") or "",
                 _value(doc, "exclude_from_ai", 0) or 0,
                 _value(doc, "created_at"),

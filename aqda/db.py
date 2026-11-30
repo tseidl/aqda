@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS document (
     content TEXT NOT NULL,
     source_type TEXT DEFAULT 'text',
     transcript TEXT DEFAULT NULL,
+    transcript_info TEXT DEFAULT NULL,
     label TEXT DEFAULT '',
     exclude_from_ai INTEGER DEFAULT 0,
     created_at TEXT DEFAULT (datetime('now')),
@@ -386,6 +387,12 @@ MIGRATIONS = {
         "ALTER TABLE coding ADD COLUMN accepted_from_run_id INTEGER DEFAULT NULL "
         "REFERENCES coding_run(id)",
     ],
+    # What is known about a transcript beside its text (JSON): the Whisper model, the
+    # speakers' names, and each paragraph's place in the text, time span and speaker.
+    # It refers to no other record, so snapshots copy it as it is.
+    14: [
+        "ALTER TABLE document ADD COLUMN transcript_info TEXT DEFAULT NULL",
+    ],
 }
 
 LATEST_SCHEMA_VERSION = max(MIGRATIONS)
@@ -556,6 +563,17 @@ def create_merge_backup() -> Path:
     """Back up before merging codes (no undo in the app), keeping the newest ten."""
     path = create_backup("before-merge")
     _prune_backups("before-merge", keep=MERGE_BACKUPS_KEPT)
+    return path
+
+
+# How many backups taken before replacing a transcript that has codings or memos are kept.
+TRANSCRIPT_BACKUPS_KEPT = 10
+
+
+def create_transcript_backup() -> Path:
+    """Back up before a new transcript removes the codings on the old one (no undo in the app)."""
+    path = create_backup("before-new-transcript")
+    _prune_backups("before-new-transcript", keep=TRANSCRIPT_BACKUPS_KEPT)
     return path
 
 

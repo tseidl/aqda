@@ -88,10 +88,22 @@ async def create_code(data: CodeCreate):
                 raise HTTPException(404, "Parent code not found")
             if parent["project_id"] != data.project_id:
                 raise HTTPException(400, "Parent code must belong to the same project")
+        # Where the new code goes among its siblings: at the end if they were put into an
+        # own order (dragging numbers them 0, 1, 2, …); otherwise all stay at 0, which lists
+        # them by name.
+        last = await (
+            await db.execute(
+                "SELECT COALESCE(MAX(sort_order), 0) AS position FROM code "
+                "WHERE project_id=? AND parent_id IS ? AND deleted_at IS NULL",
+                (data.project_id, data.parent_id),
+            )
+        ).fetchone()
+        sort_order = last["position"] + 1 if last["position"] > 0 else 0
         cursor = await db.execute(
-            "INSERT INTO code (project_id, parent_id, name, description, color) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (data.project_id, data.parent_id, data.name, data.description, data.color),
+            "INSERT INTO code (project_id, parent_id, name, description, color, sort_order) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (data.project_id, data.parent_id, data.name, data.description, data.color,
+             sort_order),
         )
         await touch_project(db, data.project_id)
         await db.commit()

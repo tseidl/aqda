@@ -1,5 +1,7 @@
 import io
+import re
 import zipfile
+from pathlib import Path
 
 import pytest
 from fastapi import HTTPException
@@ -229,3 +231,153 @@ async def test_ai_exclusions_are_set_exactly_per_project(tmp_path, use_data_dir)
     ))
     flags = {d["id"]: d["exclude_from_ai"] for d in await documents.list_documents(project["id"])}
     assert flags == {guide["id"]: 0, interview["id"]: 1}
+
+
+# The transcription model is one of the offered Whisper models, and the interface offers
+# the same ones.
+@pytest.mark.asyncio
+async def test_whisper_model_setting_accepts_only_offered_models(tmp_path, use_data_dir):
+    from aqda.routers import settings as settings_router
+
+    use_data_dir(tmp_path / "whisper")
+    await db_module.init_db()
+    assert (await settings_router.get_settings())["whisper_model"] == "base"
+    saved = await settings_router.update_settings(
+        [settings_router.SettingUpdate(key="whisper_model", value="large-v3-turbo")]
+    )
+    assert saved["whisper_model"] == "large-v3-turbo"
+    with pytest.raises(HTTPException) as refused:
+        await settings_router.update_settings(
+            [settings_router.SettingUpdate(key="whisper_model", value="../some/path")]
+        )
+    assert refused.value.status_code == 422
+    assert (await settings_router.get_settings())["whisper_model"] == "large-v3-turbo"
+
+    listed = Path(__file__).resolve().parents[1] / "aqda/frontend/src/components/whisperModels.ts"
+    block = listed.read_text(encoding="utf-8").split("const WHISPER_MODELS", 1)[1].split("];", 1)[0]
+    assert re.findall(r"name: '([^']+)'", block) == settings_router.WHISPER_MODELS
+
+
+# Without the audio extension the Settings page is told so; with it, only models that the
+# installed faster-whisper knows are offered.
+@pytest.mark.asyncio
+async def test_whisper_status_reports_usable_models(monkeypatch):
+    import sys
+    import types
+
+    from aqda.routers import settings as settings_router
+
+    monkeypatch.setitem(sys.modules, "faster_whisper", None)
+    monkeypatch.setitem(sys.modules, "faster_whisper.utils", None)
+    assert await settings_router.whisper_models() == {
+        "installed": False, "models": [], "speaker_labels": False,
+    }
+
+    old = types.ModuleType("faster_whisper.utils")
+    old.available_models = lambda: ["tiny", "base", "small", "medium", "large-v2", "large-v3"]
+    monkeypatch.setitem(sys.modules, "faster_whisper", types.ModuleType("faster_whisper"))
+    monkeypatch.setitem(sys.modules, "faster_whisper.utils", old)
+    monkeypatch.setattr(settings_router, "speaker_labels_installed", lambda: True)
+    assert await settings_router.whisper_models() == {
+        "installed": True, "models": ["tiny", "base", "small", "medium", "large-v3"],
+        "speaker_labels": True,
+    }
+
+
+# A stand-in for faster-whisper that "hears" a fixed text, so transcription can be tested.
+def fake_whisper(monkeypatch, texts: list[str]):
+    import sys
+    import types
+
+    class Segment:
+        def __init__(self, number, text):
+            # Every sentence takes five seconds.
+            self.start, self.end, self.text, self.words = number * 5.0, number * 5.0 + 5, text, None
+
+    class WhisperModel:
+        def __init__(self, name, **kwargs):
+            self.name = name
+
+        def transcribe(self, path, word_timestamps=False):
+            return [Segment(number, text) for number, text in enumerate(texts)], None
+
+    module = types.ModuleType("faster_whisper")
+    module.WhisperModel = WhisperModel
+    monkeypatch.setitem(sys.modules, "faster_whisper", module)
+
+
+# A recording can be transcribed again, but only on request: the new text replaces the old
+# one, codings on the old text go, a passage memo stays with a note, and a backup is made.
+@pytest.mark.asyncio
+async def test_transcribing_again_replaces_the_transcript_and_what_pointed_into_it(
+    tmp_path, use_data_dir, monkeypatch
+):
+    from aqda.routers import codes, codings, memos
+
+    use_data_dir(tmp_path / "again")
+    await db_module.init_db()
+    project = await projects.create_project(projects.ProjectCreate(name="Audio"))
+    db = await db_module.get_db()
+    try:
+        cursor = await db.execute(
+            "INSERT INTO document (project_id, name, content, source_type) "
+            "VALUES (?, 'Recording', 'data:audio/wav;base64,AAAA', 'audio')",
+            (project["id"],),
+        )
+        await db.commit()
+        doc_id = cursor.lastrowid
+    finally:
+        await db.close()
+
+    fake_whisper(monkeypatch, ["The council promised housing.", "Nobody believed it."])
+    first = await documents.transcribe_audio(doc_id)
+    assert first["transcript"] == "The council promised housing. Nobody believed it."
+    assert "replaced" not in first
+    # Beside the text: the model, and where the paragraph sits in the text and in time.
+    assert first["transcript_info"] == {
+        "version": 1, "model": "base", "speakers": [],
+        "paragraphs": [{"start": 0, "end": 49, "t0": 0.0, "t1": 10.0, "speaker": None}],
+    }
+    assert await documents.transcribe_impact(doc_id) == {
+        "has_transcript": True, "coding_count": 0, "memo_count": 0,
+    }
+
+    code = await codes.create_code(codes.CodeCreate(project_id=project["id"], name="Trust"))
+    await codings.create_coding(codings.CodingCreate(
+        document_id=doc_id, code_id=code["id"], start_pos=30, end_pos=49,
+        selected_text="Nobody believed it.",
+    ))
+    await memos.create_memo(memos.MemoCreate(
+        project_id=project["id"], document_id=doc_id, start_pos=4, end_pos=11,
+        title="Who", content="Which council?",
+    ))
+    await memos.create_memo(memos.MemoCreate(
+        project_id=project["id"], document_id=doc_id, title="Whole", content="About the recording",
+    ))
+    assert await documents.transcribe_impact(doc_id) == {
+        "has_transcript": True, "coding_count": 1, "memo_count": 1,
+    }
+
+    # Without the explicit request nothing happens to the transcript or the coding.
+    fake_whisper(monkeypatch, ["A better transcript."])
+    with pytest.raises(HTTPException) as refused:
+        await documents.transcribe_audio(doc_id)
+    assert refused.value.status_code == 409
+    assert len(await codings.list_codings(document_id=doc_id)) == 1
+
+    again = await documents.transcribe_audio(doc_id, replace=True)
+    assert again["transcript"] == "A better transcript."
+    assert again["replaced"]["coding_count"] == 1 and again["replaced"]["memo_count"] == 1
+    assert (tmp_path / "again" / "backups" / again["replaced"]["backup"]).exists()
+    assert await codings.list_codings(document_id=doc_id) == []
+    kept = {m["title"]: m for m in await memos.list_memos(project_id=project["id"])}
+    assert kept["Who"]["document_id"] == doc_id and kept["Who"]["start_pos"] is None
+    assert "earlier transcript" in kept["Who"]["content"] and "“council”" in kept["Who"]["content"]
+    assert kept["Who"]["content"].endswith("Which council?")
+    assert kept["Whole"]["content"] == "About the recording"
+
+    # Nothing coded on it: replaced without a backup.
+    fake_whisper(monkeypatch, ["A third transcript."])
+    third = await documents.transcribe_audio(doc_id, replace=True)
+    assert third["transcript"] == "A third transcript."
+    assert third["replaced"] == {"coding_count": 0, "memo_count": 0}

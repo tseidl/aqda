@@ -1,12 +1,15 @@
 import { useState, useRef, useCallback, useMemo, useEffect, useLayoutEffect } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { X, Tag, Sparkles, ChevronDown, ChevronRight, ChevronUp, Plus, Trash2, Loader2, StickyNote, EyeOff, Search, Check, Minus as MinusIcon, Plus as PlusIcon } from 'lucide-react';
+import { X, Tag, Sparkles, ChevronDown, ChevronRight, ChevronUp, Plus, Trash2, Loader2, StickyNote, EyeOff, Search, Check, RotateCcw, Minus as MinusIcon, Plus as PlusIcon } from 'lucide-react';
 import { codes as codesApi, codings as codingsApi, documents as docsApi, type Document, type Coding, type Code, type Memo } from '../api';
 import { MentionTextarea } from './MentionTextarea';
 import { CodingAnswers, CodingFieldsForm } from './CodingFieldsForm';
 import { ActionError, invalidateAnswers, readableError, useCodingFieldsState } from './codingFields';
 import { buildMentionCandidates } from './mentions';
 import { useStoredState } from './storedState';
+import { codeDepths, filterCodes, hasCodeNamed } from './codeOrder';
+import { TranscribeModelChoice } from './WhisperModelSelect';
+import { SpeakerNames, TranscriptMargin, type MarginMark } from './TranscriptMargin';
 import { CoderLabel } from './CoderLabel';
 import { CoderVisibilityControl } from './CoderVisibilityControl';
 import { codingLayerKey, sameAnswers, useCoderLayers, useCoderName, useHiddenLayers, useModelRuns } from './coderLayers';
@@ -254,13 +257,38 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
     },
   });
 
-  const handleTranscribe = async () => {
+  // "Transcribe again": what the new transcript would cost, shown for confirmation.
+  const [redoImpact, setRedoImpact] = useState<{ coding_count: number; memo_count: number } | null>(null);
+  // The question belongs to one recording; opening another document withdraws it.
+  useEffect(() => { setRedoImpact(null); setTranscribeError(null); }, [doc.id]);
+  const askTranscribeAgain = async () => {
+    setTranscribeError(null);
+    // Start from the number of speakers the current transcript has, so that a new
+    // transcript does not lose its speaker turns by oversight.
+    setSpeakerCount(Math.max(1, doc.transcript_info?.speakers.length ?? 1));
+    try {
+      setRedoImpact(await docsApi.transcribeImpact(doc.id));
+    } catch (err) {
+      setTranscribeError(readableError(err));
+    }
+  };
+
+  // How many people speak in the recording about to be transcribed (1: speakers unmarked).
+  const [speakerCount, setSpeakerCount] = useState(1);
+  const handleTranscribe = async (replace = false) => {
     setTranscribing(true);
     setTranscribeError(null);
     try {
-      await docsApi.transcribe(doc.id);
+      await docsApi.transcribe(doc.id, { replace, speakers: speakerCount >= 2 ? speakerCount : 0 });
+      setRedoImpact(null);
       queryClient.invalidateQueries({ queryKey: ['document', doc.id] });
       queryClient.invalidateQueries({ queryKey: ['documents', doc.project_id] });
+      if (replace) {
+        // Codings on the old transcript are gone and passage memos were unlinked.
+        queryClient.invalidateQueries({ queryKey: ['codings'] });
+        queryClient.invalidateQueries({ queryKey: ['codes', doc.project_id] });
+        queryClient.invalidateQueries({ queryKey: ['memos', doc.project_id] });
+      }
     } catch (err) {
       setTranscribeError(
         err instanceof Error ? err.message : 'Transcription failed. Make sure faster-whisper is installed (pip install aqda[audio]).'
@@ -276,6 +304,9 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
     for (const c of codes) m.set(c.id, c);
     return m;
   }, [codes]);
+
+  // How far each code is indented in the popup's code list.
+  const codeDepth = useMemo(() => codeDepths(codes), [codes]);
 
   const mentionCandidates = useMemo(() => buildMentionCandidates(codes, memos), [codes, memos]);
 
@@ -735,9 +766,51 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
     setShowNewCodeInput(false);
   }, [newCodeName, newCodeDesc, doc.project_id, applyCode, queryClient]);
 
+  // A transcript's paragraphs with their times and speakers, shown in a column beside the
+  // text. The column is measured from the rendered text, so it follows wrapping and font size.
+  const audioRef = useRef<HTMLAudioElement>(null);
+  const marginWrapRef = useRef<HTMLDivElement>(null);
+  const [marginMarks, setMarginMarks] = useState<MarginMark[]>([]);
+  const transcriptInfo = doc.source_type === 'audio' && doc.transcript ? (doc.transcript_info ?? null) : null;
+  const hasMargin = (transcriptInfo?.paragraphs.length ?? 0) > 0;
+  useLayoutEffect(() => {
+    const root = textContentRef.current;
+    const wrap = marginWrapRef.current;
+    if (!transcriptInfo || !hasMargin || !root || !wrap) return;
+    const measure = () => {
+      const base = wrap.getBoundingClientRect().top;
+      const marks: MarginMark[] = [];
+      transcriptInfo.paragraphs.forEach((paragraph, i) => {
+        const at = codePointToUtf16(offsetIndex, paragraph.start);
+        const first = rangeFromOffsets(root, at, at + 1)?.getBoundingClientRect();
+        if (!first) return;
+        const previous = i > 0 ? transcriptInfo.paragraphs[i - 1].speaker : null;
+        const named = paragraph.speaker !== null && (i === 0 || paragraph.speaker !== previous);
+        marks.push({
+          top: first.top - base + (first.height - 16) / 2,
+          t0: paragraph.t0,
+          speaker: named ? (transcriptInfo.speakers[paragraph.speaker!] ?? `Speaker ${paragraph.speaker! + 1}`) : null,
+        });
+      });
+      setMarginMarks(marks);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(root);
+    return () => observer.disconnect();
+  }, [transcriptInfo, hasMargin, offsetIndex, renderedContent, docFontSize]);
+
+  // Play the recording from a paragraph's start.
+  const playFrom = useCallback((seconds: number) => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    audio.currentTime = seconds;
+    void audio.play();
+  }, []);
+
   // The codeable text with coding highlights; shared by text, PDF, and audio transcripts.
   const textBody = (
-    <div ref={textContentRef} className="p-6 max-w-4xl mx-auto text-gray-800 whitespace-pre-wrap select-text" style={{ fontSize: `${docFontSize}px`, lineHeight: 1.8 }}>
+    <div ref={textContentRef} className={`p-6 ${hasMargin ? 'pl-44' : ''} max-w-4xl mx-auto text-gray-800 whitespace-pre-wrap select-text`} style={{ fontSize: `${docFontSize}px`, lineHeight: 1.8 }}>
       {renderedContent.map((seg, i) => {
         const isFirstHighlight = i === firstHighlightIdx;
         // A passage with a memo carries a dotted grey underline (see index.css).
@@ -1055,15 +1128,18 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
           </div>
         ) : doc.source_type === 'audio' ? (
           <div>
-            {/* Audio player */}
-            <div className="p-4 border-b border-gray-200 bg-white">
-              <audio controls className="w-full" src={doc.content}>
+            {/* Audio player; it stays in view while the transcript scrolls */}
+            <div className="sticky top-0 z-30 px-4 pt-4 pb-2 bg-white">
+              <audio ref={audioRef} controls className="w-full" src={doc.content}>
                 Your browser does not support the audio element.
               </audio>
+            </div>
+            <div className="px-4 pb-3 border-b border-gray-200 bg-white">
               {!doc.transcript && (
-                <div className="mt-3">
+                <div className="mt-1">
+                  <TranscribeModelChoice disabled={transcribing} speakers={speakerCount} onSpeakersChange={setSpeakerCount} />
                   <button
-                    onClick={handleTranscribe}
+                    onClick={() => handleTranscribe()}
                     disabled={transcribing}
                     className="w-full flex items-center justify-center gap-2 px-4 py-2.5 bg-indigo-600 text-white text-sm font-medium rounded-md hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
                   >
@@ -1080,7 +1156,7 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
                     )}
                   </button>
                   <p className="text-xs text-gray-400 text-center mt-2">
-                    Uses local Whisper model to convert speech to text. The transcript appears below the player.
+                    Converts speech to text on this computer. The transcript appears below the player.
                   </p>
                   {transcribeError && (
                     <div className="mt-2 p-2 bg-red-50 border border-red-100 rounded text-xs text-red-600">
@@ -1089,9 +1165,82 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
                   )}
                 </div>
               )}
+              {/* Transcribe again: replaces the transcript, so it asks first and says what is lost */}
+              {doc.transcript && !redoImpact && (
+                <div>
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+                    <button
+                      onClick={askTranscribeAgain}
+                      className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-gray-700 bg-white border border-gray-300 rounded-md hover:bg-gray-50 hover:border-gray-400"
+                      title="Make a new transcript, for example with a larger Whisper model or with speakers"
+                    >
+                      <RotateCcw size={12} /> Transcribe again…
+                    </button>
+                    {transcriptInfo && transcriptInfo.speakers.length > 0 && (
+                      <SpeakerNames
+                        names={transcriptInfo.speakers}
+                        onRename={async (names) => {
+                          await docsApi.renameSpeakers(doc.id, names);
+                          queryClient.invalidateQueries({ queryKey: ['document', doc.id] });
+                        }}
+                      />
+                    )}
+                  </div>
+                  {transcribeError && <p className="mt-1 text-xs text-red-600">{transcribeError}</p>}
+                </div>
+              )}
+              {doc.transcript && redoImpact && (
+                <div className="mt-3 p-3 border border-amber-200 bg-amber-50/60 rounded-md" data-transcribe-again>
+                  <p className="text-sm font-medium text-gray-800 mb-2">Transcribe again</p>
+                  <TranscribeModelChoice disabled={transcribing} speakers={speakerCount} onSpeakersChange={setSpeakerCount} />
+                  <p className="text-xs text-gray-700">
+                    The new transcript replaces the current one.{' '}
+                    {redoImpact.coding_count > 0 && (
+                      <>
+                        <strong>
+                          {redoImpact.coding_count} coded passage{redoImpact.coding_count === 1 ? '' : 's'} on this transcript will be removed
+                        </strong>
+                        , because {redoImpact.coding_count === 1 ? 'it refers' : 'they refer'} to positions in the current text.{' '}
+                      </>
+                    )}
+                    {redoImpact.memo_count > 0 && (
+                      <>
+                        {redoImpact.memo_count} memo{redoImpact.memo_count === 1 ? '' : 's'} on passages {redoImpact.memo_count === 1 ? 'is' : 'are'} kept with the recording, with a note quoting the passage.{' '}
+                      </>
+                    )}
+                    {redoImpact.coding_count + redoImpact.memo_count > 0
+                      ? 'AQDA makes a backup first. This cannot be undone inside AQDA.'
+                      : 'Nothing is coded on this transcript yet.'}
+                  </p>
+                  <div className="mt-2 flex items-center gap-2">
+                    <button
+                      onClick={() => handleTranscribe(true)}
+                      disabled={transcribing}
+                      className="flex items-center gap-1.5 px-3 py-1.5 bg-indigo-600 text-white text-xs font-medium rounded hover:bg-indigo-700 disabled:opacity-50"
+                    >
+                      {transcribing
+                        ? <><Loader2 size={13} className="animate-spin" /> Transcribing… (this may take a while)</>
+                        : 'Replace the transcript'}
+                    </button>
+                    <button
+                      onClick={() => { setRedoImpact(null); setTranscribeError(null); }}
+                      disabled={transcribing}
+                      className="px-3 py-1.5 text-xs text-gray-600 rounded hover:bg-gray-100 disabled:opacity-50"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                  {transcribeError && <p className="mt-2 text-xs text-red-600">{transcribeError}</p>}
+                </div>
+              )}
             </div>
-            {/* Transcript (codeable text) */}
-            {doc.transcript && textBody}
+            {/* Transcript (codeable text), with times and speakers beside it where known */}
+            {doc.transcript && (hasMargin ? (
+              <div ref={marginWrapRef} className="relative max-w-4xl mx-auto">
+                <TranscriptMargin marks={marginMarks} onPlay={playFrom} />
+                {textBody}
+              </div>
+            ) : textBody)}
           </div>
         ) : (
           textBody
@@ -1103,10 +1252,17 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
           const overlapping = codings.filter(
             (c) => c.start_pos < selection.end && c.end_pos > selection.start
           );
-          const needle = codeFilter.trim().toLowerCase();
-          const filteredCodes = codes.filter(
-            (c) => c.id !== selectedCodeId && (!needle || c.name.toLowerCase().includes(needle))
-          );
+          // The code list as in the Codes tab, narrowed by the typed text; a matching code's
+          // parents stay visible (in grey), so it is clear where the match sits.
+          const typedName = codeFilter.trim();
+          const { shown: shownCodes, matches: matchingCodes } = filterCodes(codes, codeFilter);
+          const firstMatch = typedName ? shownCodes.find((c) => matchingCodes.has(c.id)) : undefined;
+          // Typed text that is not yet a code's name can become a new code.
+          const offerNewName = typedName !== '' && !hasCodeNamed(codes, typedName);
+          const startNewCode = (name: string) => {
+            if (name) setNewCodeName(name);
+            setShowNewCodeInput(true);
+          };
           return (
           <div
             ref={popupRef}
@@ -1244,33 +1400,37 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
               </button>
             )}
 
-            {/* Code list, narrowed by the filter box; Enter applies the first match */}
-            {codes.length > 8 && (
-              <input
-                ref={focusWithoutScroll}
-                value={codeFilter}
-                placeholder="Type to filter codes…"
-                onChange={(e) => setCodeFilter(e.target.value)}
-                onMouseDown={(e) => { e.stopPropagation(); popupClickRef.current = true; }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    const first = filteredCodes[0];
-                    if (first) applyCode(first.id);
-                  } else if (e.key === 'Escape') {
-                    setSelection(null);
-                  }
-                }}
-                className="w-full px-2 py-1 mb-1 border border-gray-200 rounded text-sm focus:outline-none focus:ring-1 focus:ring-indigo-500"
-              />
-            )}
-            <div className="max-h-40 overflow-auto space-y-0.5">
-              {filteredCodes
+            {/* Code list, narrowed by the typed text. Enter applies the first match; if
+                nothing matches, it starts a new code with the typed name. */}
+            <input
+              ref={focusWithoutScroll}
+              value={codeFilter}
+              placeholder="Find or create a code…"
+              aria-label="Find a code, or type the name of a new one"
+              onChange={(e) => setCodeFilter(e.target.value)}
+              onMouseDown={(e) => { e.stopPropagation(); popupClickRef.current = true; }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  if (firstMatch) applyCode(firstMatch.id);
+                  else if (offerNewName) startNewCode(typedName);
+                } else if (e.key === 'Escape') {
+                  setSelection(null);
+                }
+              }}
+              className="w-full px-2 py-1 mb-1 border border-gray-200 rounded text-sm focus:outline-none focus:ring-1 focus:ring-indigo-500"
+            />
+            <div className="max-h-52 overflow-auto space-y-0.5">
+              {typedName && shownCodes.length === 0 && (
+                <p className="px-2 py-1 text-xs text-gray-400">No code contains “{typedName}”.</p>
+              )}
+              {shownCodes
                 .map((code) => (
                   <button
                     key={code.id}
                     onClick={() => applyCode(code.id)}
                     disabled={!fieldsReady}
-                    className="w-full text-left px-2 py-1 rounded text-sm hover:bg-gray-50 flex items-center gap-2 disabled:opacity-50"
+                    className={`w-full text-left pr-2 py-1 rounded text-sm hover:bg-gray-50 flex items-center gap-2 disabled:opacity-50 ${matchingCodes.has(code.id) ? '' : 'text-gray-400'}`}
+                    style={{ paddingLeft: `${8 + (codeDepth.get(code.id) ?? 0) * 12}px` }}
                   >
                     <span
                       className="w-2.5 h-2.5 rounded-sm shrink-0"
@@ -1322,10 +1482,10 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
               </div>
             ) : (
               <button
-                onClick={() => setShowNewCodeInput(true)}
-                className="w-full text-left px-2 py-1.5 mt-1 rounded text-sm text-indigo-600 hover:bg-indigo-50 border-t border-gray-100 pt-2"
+                onClick={() => startNewCode(offerNewName ? typedName : '')}
+                className="w-full text-left px-2 py-1.5 mt-1 rounded text-sm text-indigo-600 hover:bg-indigo-50 border-t border-gray-100 pt-2 truncate"
               >
-                + New code
+                {offerNewName ? `+ New code “${typedName}”` : '+ New code'}
               </button>
             )}
 

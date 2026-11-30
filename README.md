@@ -22,6 +22,8 @@ https://github.com/user-attachments/assets/fdbc8052-2ea4-4d6e-8c7e-6b4e7b1798e4
   using the six AI tools.
 - [Working together](https://github.com/tseidl/aqda/blob/main/docs/collaboration.md) — sharing
   a project through Google Drive, Dropbox, or another shared folder.
+- [Transcribing recordings](https://github.com/tseidl/aqda/blob/main/docs/transcription.md) —
+  interview recordings to text on your own computer, with speakers and times.
 - [Letting language models suggest codes](https://github.com/tseidl/aqda/blob/main/docs/model-runs.md)
   — advanced and optional; most projects never need it.
 
@@ -30,7 +32,8 @@ https://github.com/user-attachments/assets/fdbc8052-2ea4-4d6e-8c7e-6b4e7b1798e4
 ## What AQDA Does
 
 - **Import** text (`.txt`), Word (`.docx`, formatting is dropped) and PDF documents, images
-  (JPG, PNG, GIF, WebP), audio (MP3, WAV, M4A) with optional local transcription, and
+  (JPG, PNG, GIF, WebP), audio (MP3, WAV, M4A) with optional local transcription (speaker
+  turns and times included), and
   spreadsheets (`.csv`, `.tsv`, `.xlsx`) with one document per row. Images can be viewed but
   not coded.
 - **Code** by selecting a passage and picking a code, or creating one on the spot. Click a
@@ -154,7 +157,15 @@ To transcribe audio files locally using Whisper:
 pipx inject aqda "aqda[audio]"
 ```
 
-Then import an audio file (MP3, WAV, M4A) and click the transcribe button.
+Then import a recording (MP3, WAV, M4A) and click the transcribe button. You choose the
+Whisper model (larger ones make fewer mistakes, especially outside English, and take longer)
+and can say how many people speak, which gives one paragraph per speaker turn. Each paragraph
+shows its time in the recording; a click plays it from there. See
+[Transcribing recordings](https://github.com/tseidl/aqda/blob/main/docs/transcription.md).
+
+If every transcription fails, the extension was probably installed between the end of
+September 2026 and AQDA 0.9 with an audio library that is too new. Repair it with
+`pipx runpip aqda install "av<19"` and start AQDA again.
 
 ### Updating and Uninstalling
 

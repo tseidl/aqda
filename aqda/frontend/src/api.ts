@@ -119,6 +119,23 @@ export interface ProjectImportResult {
   backup_path?: string | null;
 }
 
+/** One paragraph of a transcript: its place in the text (code points), its time span in
+ *  seconds, and its speaker (an index into `speakers`, or null without speaker turns). */
+export interface TranscriptParagraph {
+  start: number;
+  end: number;
+  t0: number;
+  t1: number;
+  speaker: number | null;
+}
+
+/** What is known about a transcript beside its text. */
+export interface TranscriptInfo {
+  model: string;
+  speakers: string[];
+  paragraphs: TranscriptParagraph[];
+}
+
 export interface Document {
   id: number;
   project_id: number;
@@ -126,6 +143,7 @@ export interface Document {
   content?: string;
   source_type: string;
   transcript?: string | null;
+  transcript_info?: TranscriptInfo | null;
   label?: string;
   exclude_from_ai?: number;
   created_at: string;
@@ -574,8 +592,18 @@ export const documents = {
     request<Record<string, string>>(`/documents/${id}/variables/${encodeURIComponent(key)}`, {
       method: 'DELETE',
     }),
-  transcribe: (id: number) =>
-    request<Document>(`/documents/${id}/transcribe`, { method: 'POST' }),
+  /** Transcribe a recording. One that already has a transcript needs `replace`. */
+  transcribe: (id: number, options: { replace?: boolean; speakers?: number } = {}) =>
+    request<Document>(
+      `/documents/${id}/transcribe?replace=${options.replace ? 'true' : 'false'}&speakers=${options.speakers ?? 0}`,
+      { method: 'POST' },
+    ),
+  /** Name the speakers of a transcript; the text and the codings on it do not change. */
+  renameSpeakers: (id: number, names: string[]) =>
+    request<Document>(`/documents/${id}/transcript-speakers`, { method: 'PUT', body: JSON.stringify({ names }) }),
+  /** What transcribing again would remove (codings) and unlink (passage memos). */
+  transcribeImpact: (id: number) =>
+    request<{ has_transcript: boolean; coding_count: number; memo_count: number }>(`/documents/${id}/transcribe-impact`),
 };
 
 export const codes = {
@@ -680,6 +708,8 @@ export const settings = {
   ollamaStatus: () => request<{ running: boolean }>('/settings/ollama/status'),
   ollamaLoaded: () => request<{ models: LoadedModel[] }>('/settings/ollama/loaded'),
   ollamaStart: () => request<{ started: boolean; message: string }>('/settings/ollama/start', { method: 'POST' }),
+  /** Whether audio transcription is installed, and which Whisper models it can use. */
+  whisper: () => request<{ installed: boolean; models: string[]; speaker_labels: boolean }>('/settings/whisper'),
   dataDir: () => request<{ path: string; db_file: string }>('/settings/data-dir'),
 };
 

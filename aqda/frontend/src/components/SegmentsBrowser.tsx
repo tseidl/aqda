@@ -6,6 +6,7 @@ import { CodingAnswers } from './CodingFieldsForm';
 import { useCodingFields } from './codingFields';
 import { CoderLabel } from './CoderLabel';
 import { NO_CODER_NAME, useModelRuns } from './coderLayers';
+import { codeDepths, indentedName } from './codeOrder';
 
 interface Props {
   projectId: number;
@@ -24,6 +25,8 @@ export function SegmentsBrowser({ projectId, codes, onNavigate }: Props) {
     },
   });
   const [filterCodeId, setFilterCodeId] = useState<number | null>(null);
+  // The dropdown lists the codes as in the Codes tab, child codes indented.
+  const codeDepth = useMemo(() => codeDepths(codes), [codes]);
   const [filterCoder, setFilterCoder] = useState<string>('');
   // The project's coding fields, for showing and editing each segment's answers.
   const codingFields = useCodingFields(projectId);
@@ -107,7 +110,7 @@ export function SegmentsBrowser({ projectId, codes, onNavigate }: Props) {
         <option value="">All codes</option>
         {codes.map((c) => (
           <option key={c.id} value={c.id}>
-            {c.name} ({c.coding_count ?? 0})
+            {indentedName(c, codeDepth)} ({c.coding_count ?? 0})
           </option>
         ))}
       </select>

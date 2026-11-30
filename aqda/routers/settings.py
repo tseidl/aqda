@@ -1,5 +1,6 @@
 """Settings routes and Ollama model discovery / lifecycle."""
 
+import asyncio
 import re
 import shutil
 import subprocess
@@ -9,6 +10,7 @@ from pydantic import BaseModel
 import httpx
 
 from aqda.db import get_db, DATA_DIR
+from aqda.services.transcription import speaker_labels_installed
 
 router = APIRouter()
 
@@ -17,6 +19,10 @@ ALLOWED_SETTINGS = {
     "filename_pattern", "filename_variables", "whisper_model", "color_scheme",
     "coder_name", "think_mode", "shared_update_backups", "chunk_mode",
 }
+
+# Whisper models offered for audio transcription, smallest first. faster-whisper downloads a
+# model the first time it is used. The Settings page lists the same names.
+WHISPER_MODELS = ["tiny", "base", "small", "medium", "large-v3-turbo", "large-v3"]
 
 
 class SettingUpdate(BaseModel):
@@ -49,6 +55,8 @@ def _validate_setting(key: str, value: str) -> str | None:
             return "Chunk overlap must be a number"
     if key == "chunk_mode" and value not in {"fixed", "paragraph"}:
         return "Chunking must be 'fixed' or 'paragraph'"
+    if key == "whisper_model" and value not in WHISPER_MODELS:
+        return "Transcription model must be one of: " + ", ".join(WHISPER_MODELS)
     if key == "shared_update_backups":
         try:
             v = int(value)
@@ -67,6 +75,31 @@ async def _get_ollama_url() -> str:
         return row["value"] if row else "http://localhost:11434"
     finally:
         await db.close()
+
+
+# The offered Whisper models that the installed faster-whisper knows (an older version
+# lacks the newest ones), or None when the audio extension is not installed.
+def _usable_whisper_models() -> list[str] | None:
+    try:
+        from faster_whisper.utils import available_models
+    except ImportError:
+        return None
+    known = set(available_models())
+    return [name for name in WHISPER_MODELS if name in known]
+
+
+# Tells the Settings page whether transcription is installed and which models can be chosen.
+@router.get("/whisper")
+async def whisper_models():
+    # Importing faster-whisper takes a moment the first time; keep it off the event loop.
+    usable = await asyncio.to_thread(_usable_whisper_models)
+    return {
+        "installed": usable is not None,
+        "models": usable or [],
+        # Speaker turns need one more library; older installations of the extension lack it.
+        "speaker_labels": usable is not None
+        and await asyncio.to_thread(speaker_labels_installed),
+    }
 
 
 @router.get("")

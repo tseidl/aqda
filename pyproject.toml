@@ -31,7 +31,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-audio = ["faster-whisper>=1.0"]
+# PyAV 19 dropped an argument that faster-whisper (up to 1.2.1, the newest in November 2026)
+# passes when it opens an audio file, so every transcription fails with it.
+# sherpa-onnx finds out who speaks when (speaker turns in transcripts).
+audio = ["faster-whisper>=1.1", "av<19", "sherpa-onnx>=1.10.45"]
 dev = [
     "ruff>=0.4",
     "pytest>=8.0",

@@ -15,8 +15,8 @@ top) to add files:
 
 - text (`.txt`), Word (`.docx`; formatting is dropped), and PDF documents
 - images (JPG, PNG, GIF, WebP), which can be viewed but not coded
-- audio (MP3, WAV, M4A). To transcribe it locally, install the audio extension (see the
-  README), open the audio document, and click the transcribe button.
+- audio (MP3, WAV, M4A). AQDA can transcribe recordings on your computer, with speaker turns
+  and times; see [Transcribing recordings](transcription.md).
 - a spreadsheet (`.csv`, `.tsv`, or `.xlsx`), which becomes one document per row. Choose the
   column with the text to code; the other columns become document variables.
 
@@ -38,8 +38,10 @@ documents imported earlier, use **Parse variables from filenames** in the filter
 
 ## 2. Code
 
-Select a passage with the mouse. A small window opens: pick a code, type to filter the list,
-or create a new code on the spot. **Add memo** attaches a note to the passage instead.
+Select a passage with the mouse. A small window opens with your codes, in the same order as
+in the Codes tab. Pick a code, or type a few letters to narrow the list and press Enter to
+apply the first match. If no code has that name yet, the typed text becomes the name of a new
+code. **Add memo** attaches a note to the passage instead.
 
 ![Selecting a passage opens the list of codes](images/coding-popup.png)
 
@@ -66,6 +68,9 @@ The **Codes** tab shows the code tree.
 
 - **Hierarchy.** Drag codes onto each other to build parent and child codes, or drag them to
   reorder.
+- **Finding a code.** Type into **Find a code** above the list to see only the codes that
+  contain the text, together with their parent codes. The **A–Z** button sorts the codes by
+  name; click it again to return to your own order, which is kept.
 - **Definitions.** Click a code and write its definition below the tree.
 - **Merge.** Fold one code into another when they mean the same. Its coded segments, memos,
   and child codes move over; exact duplicates are dropped; a differing definition is kept as a

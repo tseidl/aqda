@@ -8,8 +8,10 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, HTTPException, UploadFile, File, Form
 from pydantic import BaseModel
 
+import aqda.db as db_module
 from aqda.db import get_db, MAX_UPLOAD_BYTES, touch_project, touch_projects
 from aqda.services.document_text import codeable_text, text_hash
+from aqda.services.transcription import MAX_SPEAKERS, TranscriptionError, transcribe_recording
 from aqda.services.tables import read_table, suggest_text_column, table_extension, xlsx_sheet_names
 
 IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp', '.tiff', '.tif'}
@@ -655,7 +657,7 @@ async def get_document(document_id: int):
         row = await cursor.fetchone()
         if not row:
             raise HTTPException(404, "Document not found")
-        d = dict(row)
+        d = _document_out(row)
         d["variables"] = await _get_doc_variables(db, document_id)
         return d
     finally:
@@ -725,7 +727,7 @@ async def update_document(document_id: int, data: DocumentUpdate):
         if updates:
             await touch_project(db, row["project_id"])
             await db.commit()
-        return dict(row)
+        return _document_out(row)
     finally:
         await db.close()
 
@@ -908,16 +910,153 @@ async def _extract_docx_text(content_bytes: bytes) -> str:
     return await asyncio.to_thread(_extract_docx_text_sync, content_bytes)
 
 
-@router.post("/{document_id}/transcribe")
-async def transcribe_audio(document_id: int):
-    """Transcribe an audio document using faster-whisper. Replaces content with text."""
+def _document_out(row) -> dict:
+    """A document row for the interface, with `transcript_info` as an object, not JSON text."""
+    d = dict(row)
+    info = d.get("transcript_info")
     try:
-        from faster_whisper import WhisperModel
+        d["transcript_info"] = json.loads(info) if info else None
+    except ValueError:
+        d["transcript_info"] = None
+    return d
+
+
+class SpeakerNames(BaseModel):
+    names: list[str]
+
+
+@router.put("/{document_id}/transcript-speakers")
+async def rename_transcript_speakers(document_id: int, data: SpeakerNames):
+    """Name the speakers of a transcript ("Speaker 1" becomes "Interviewer").
+
+    The names are kept beside the text, so no coded passage moves.
+    """
+    db = await get_db()
+    try:
+        row = await (
+            await db.execute("SELECT * FROM document WHERE id=?", (document_id,))
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "Document not found")
+        info = _document_out(row)["transcript_info"]
+        if not info or not info.get("speakers"):
+            raise HTTPException(400, "This transcript has no speakers to name")
+        if len(data.names) != len(info["speakers"]):
+            raise HTTPException(400, "Give one name for every speaker")
+        names = [name.strip()[:60] for name in data.names]
+        if any(not name for name in names):
+            raise HTTPException(400, "A speaker's name cannot be empty")
+        if names != info["speakers"]:
+            info["speakers"] = names
+            await db.execute(
+                "UPDATE document SET transcript_info=?, modified_at=datetime('now') WHERE id=?",
+                (json.dumps(info, ensure_ascii=False), document_id),
+            )
+            await touch_project(db, row["project_id"])
+            await db.commit()
+            row = await (
+                await db.execute("SELECT * FROM document WHERE id=?", (document_id,))
+            ).fetchone()
+        d = _document_out(row)
+        d["variables"] = await _get_doc_variables(db, document_id)
+        return d
+    finally:
+        await db.close()
+
+
+async def _transcript_dependents(db, document_id: int) -> dict:
+    """Count what refers to positions in a recording's transcript: codings and passage memos."""
+    row = await (
+        await db.execute(
+            "SELECT (SELECT COUNT(*) FROM coding WHERE document_id=? AND deleted_at IS NULL) "
+            "AS codings, (SELECT COUNT(*) FROM memo WHERE document_id=? "
+            "AND (start_pos IS NOT NULL OR coding_id IS NOT NULL)) AS memos",
+            (document_id, document_id),
+        )
+    ).fetchone()
+    return {"coding_count": row["codings"], "memo_count": row["memos"]}
+
+
+def _replaced_transcript_note(passage: str | None) -> str:
+    """The note on a memo whose passage belonged to a transcript that has been replaced."""
+    date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    if not passage:
+        return f"[This memo was linked to a passage of an earlier transcript, replaced on {date}.]"
+    if len(passage) > MEMO_NOTE_PASSAGE_CHARS:
+        passage = passage[:MEMO_NOTE_PASSAGE_CHARS].rstrip() + "…"
+    return (
+        f"[This memo was linked to a passage of an earlier transcript, replaced on {date}: "
+        f"“{passage}”]"
+    )
+
+
+async def _clear_transcript_dependents(db, document_id: int, old_transcript: str) -> None:
+    """Remove what pointed into a replaced transcript.
+
+    Positions in the old text mean nothing in the new one. Codings go for good (also those in
+    the code trash, which could otherwise be restored onto the wrong words). Memos on passages
+    stay with the recording and get a note quoting the passage they were about.
+    """
+    rows = await (
+        await db.execute(
+            "SELECT m.id, m.content, m.start_pos, m.end_pos, c.selected_text FROM memo m "
+            "LEFT JOIN coding c ON c.id=m.coding_id WHERE m.document_id=? "
+            "AND (m.start_pos IS NOT NULL OR m.coding_id IS NOT NULL)",
+            (document_id,),
+        )
+    ).fetchall()
+    for row in rows:
+        passage = None
+        if row["start_pos"] is not None and row["end_pos"] is not None:
+            passage = old_transcript[row["start_pos"]:row["end_pos"]].strip() or None
+        passage = passage or (row["selected_text"] or "").strip() or None
+        note = _replaced_transcript_note(passage)
+        content = f"{note}\n\n{row['content']}" if row["content"] else note
+        await db.execute(
+            "UPDATE memo SET content=?, coding_id=NULL, start_pos=NULL, end_pos=NULL, "
+            "modified_at=datetime('now') WHERE id=?",
+            (content, row["id"]),
+        )
+    await db.execute("DELETE FROM coding WHERE document_id=?", (document_id,))
+
+
+@router.get("/{document_id}/transcribe-impact")
+async def transcribe_impact(document_id: int):
+    """Say what transcribing a recording again would remove (codings) and unlink (memos)."""
+    db = await get_db()
+    try:
+        row = await (
+            await db.execute("SELECT transcript FROM document WHERE id=?", (document_id,))
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "Document not found")
+        impact = await _transcript_dependents(db, document_id)
+        return {"has_transcript": bool(row["transcript"]), **impact}
+    finally:
+        await db.close()
+
+
+@router.post("/{document_id}/transcribe")
+async def transcribe_audio(document_id: int, replace: bool = False, speakers: int = 0):
+    """Transcribe an audio document with faster-whisper; the audio itself is kept.
+
+    ``speakers`` of 2 or more also finds out who speaks when: the transcript then has one
+    paragraph per speaker turn. Paragraph times and speakers go to ``transcript_info``.
+
+    A recording that already has a transcript is transcribed again only with ``replace``.
+    The new transcript then takes the place of the old one, and what referred to positions in
+    the old text is removed or unlinked (see `_clear_transcript_dependents`), after a backup.
+    """
+    try:
+        import faster_whisper  # noqa: F401
     except ImportError:
         raise HTTPException(
             400,
             'Audio transcription requires faster-whisper. Install with: pipx inject aqda "aqda[audio]"',
         )
+
+    if speakers < 0 or speakers > MAX_SPEAKERS:
+        raise HTTPException(400, f"The number of speakers must be between 1 and {MAX_SPEAKERS}")
 
     db = await get_db()
     try:
@@ -929,6 +1068,10 @@ async def transcribe_audio(document_id: int):
 
         if doc["source_type"] != "audio":
             raise HTTPException(400, "Document is not an audio file")
+        if doc["transcript"] and not replace:
+            raise HTTPException(
+                409, "This recording already has a transcript. Confirm to replace it."
+            )
 
         # Decode base64 content back to bytes
         content = doc["content"]
@@ -962,21 +1105,61 @@ async def transcribe_audio(document_id: int):
 
             # Transcribe off the event loop — model load + decoding are CPU-bound
             # and can run for minutes; blocking here would freeze the whole app.
-            def _run_whisper() -> str:
-                model = WhisperModel(model_name, device="cpu", compute_type="int8")
-                segments, _info = model.transcribe(tmp_path)
-                return " ".join(seg.text.strip() for seg in segments)
-
-            transcript = await asyncio.to_thread(_run_whisper)
+            # A failure here is usually a model that could not be downloaded (no internet
+            # on first use) or one the installed faster-whisper does not know yet.
+            try:
+                transcript, info = await asyncio.to_thread(
+                    transcribe_recording, tmp_path, model_name, speakers,
+                    db_module.DATA_DIR / "models",
+                )
+            except TranscriptionError as exc:
+                raise HTTPException(500, str(exc))
+            except Exception as exc:
+                if "metadata_errors" in str(exc):
+                    # faster-whisper with PyAV 19 or newer; see the `audio` extra.
+                    raise HTTPException(
+                        500,
+                        "Transcription failed because the installed audio library (PyAV) is "
+                        "too new for the transcription extension. To fix it, run "
+                        'pipx runpip aqda install "av<19" in a terminal and start AQDA again.',
+                    )
+                raise HTTPException(
+                    500,
+                    f'Transcription with the Whisper model "{model_name}" failed: {exc}',
+                )
 
             if not transcript.strip():
                 raise HTTPException(400, "Transcription produced no text")
 
+            # A new transcript for a recording that had one: what pointed into the old text
+            # cannot be kept. Nothing was changed up to here, so a failed transcription or
+            # backup leaves the old transcript and its codings as they were.
+            row = await (
+                await db.execute("SELECT transcript FROM document WHERE id=?", (document_id,))
+            ).fetchone()
+            if not row:
+                raise HTTPException(404, "The document was deleted during transcription")
+            old_transcript = row["transcript"]
+            replaced = None
+            if old_transcript:
+                replaced = await _transcript_dependents(db, document_id)
+                if replaced["coding_count"] or replaced["memo_count"]:
+                    try:
+                        backup = await asyncio.to_thread(db_module.create_transcript_backup)
+                    except Exception:
+                        raise HTTPException(
+                            500,
+                            "AQDA could not make a backup before replacing the transcript, "
+                            "so nothing was changed.",
+                        )
+                    replaced["backup"] = backup.name
+                await _clear_transcript_dependents(db, document_id, old_transcript)
+
             # Store transcript alongside audio (keeps original audio in content)
             await db.execute(
-                "UPDATE document SET transcript=?, modified_at=datetime('now') "
-                "WHERE id=?",
-                (transcript, document_id),
+                "UPDATE document SET transcript=?, transcript_info=?, "
+                "modified_at=datetime('now') WHERE id=?",
+                (transcript, json.dumps(info, ensure_ascii=False), document_id),
             )
             await db.execute(
                 "DELETE FROM embedding_cache WHERE document_id=?", (document_id,)
@@ -986,8 +1169,10 @@ async def transcribe_audio(document_id: int):
 
             cursor = await db.execute("SELECT * FROM document WHERE id=?", (document_id,))
             updated = await cursor.fetchone()
-            d = dict(updated)
+            d = _document_out(updated)
             d["variables"] = await _get_doc_variables(db, document_id)
+            if replaced is not None:
+                d["replaced"] = replaced
             return d
         finally:
             if tmp_path and os.path.exists(tmp_path):

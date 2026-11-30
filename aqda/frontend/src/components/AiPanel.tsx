@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, useMemo } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Sparkles, Search, Wand2, X, Power, RefreshCw,
@@ -11,6 +11,7 @@ import {
 } from '../api';
 import { AnswerTiming, GenerationProgress } from './GenerationProgress';
 import { ModelRunsEntry, ModelRunsPanel } from './ModelRunsPanel';
+import { codeDepths, indentedName } from './codeOrder';
 
 interface Props {
   projectId: number;
@@ -162,6 +163,8 @@ export function AiPanel({ projectId, codes, active, onNavigate }: Props) {
   const [mode, setMode] = useState<AiMode>('search');
   const [query, setQuery] = useState('');
   const [selectedCodeId, setSelectedCodeId] = useState<number | null>(null);
+  // The dropdown lists the codes as in the Codes tab, child codes indented.
+  const codeDepth = useMemo(() => codeDepths(codes), [codes]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(false);
@@ -607,7 +610,7 @@ export function AiPanel({ projectId, codes, active, onNavigate }: Props) {
           >
             <option value="">{mode === 'consistency' ? 'All codes (or select one)' : 'Select a code...'}</option>
             {codes.map((c) => (
-              <option key={c.id} value={c.id}>{c.name}</option>
+              <option key={c.id} value={c.id}>{indentedName(c, codeDepth)}</option>
             ))}
           </select>
         </div>
