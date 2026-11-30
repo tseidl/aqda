@@ -125,7 +125,8 @@ async def test_statements_export_rows_columns_and_values(tmp_path, use_data_dir)
     assert data.startswith(b"\xef\xbb\xbf")
     header, body = table[0], table[1:]
     assert header == FIXED + [
-        "var_outlet", "var_year", "field_Actor", "field_Agrees", "field_Weight"
+        "var_outlet", "var_year", "field_Actor", "field_Agrees", "field_Weight",
+        "speaker", "time",
     ]
     assert len(body) == 4
     by_column = [dict(zip(header, row)) for row in body]
@@ -143,6 +144,7 @@ async def test_statements_export_rows_columns_and_values(tmp_path, use_data_dir)
         "text": TEXT_A[quote:quote + 15], "created_at": "2026-11-13 10:00:00",
         "var_outlet": "SZ", "var_year": "2024",
         "field_Actor": "Ministerium", "field_Agrees": "1", "field_Weight": "3",
+        "speaker": "", "time": "",  # filled only for passages of transcripts
     }
     assert model_row["coder"] == "Run 1" and model_row["run"] == "Run 1"
     assert model_row["model"] == "qwen3.5:9b"
@@ -156,10 +158,10 @@ async def test_statements_export_rows_columns_and_values(tmp_path, use_data_dir)
     assert response.media_type == "text/csv"
     assert "Policy_talk_statements.csv" in response.headers["content-disposition"]
 
-    # The codings CSV keeps its columns.
+    # The codings CSV keeps its columns, followed by the two for transcripts.
     codings_csv = (await response_bytes(await export.export_csv(pid))).decode("utf-8-sig")
     assert codings_csv.splitlines()[0] == (
-        "document,code,coder,start_pos,end_pos,text,created_at"
+        "document,code,coder,start_pos,end_pos,text,created_at,speaker,time"
     )
 
     with pytest.raises(HTTPException) as missing:
@@ -199,6 +201,7 @@ async def test_statements_headers_are_unique_and_deterministic(tmp_path, use_dat
     assert len({name.casefold() for name in header}) == len(header)
     assert header[len(FIXED):] == [
         "var_Party", "var_Party_2", "var_a b", "var_a b_2", "var_party_3", "field_Stance",
+        "speaker", "time",
     ]
     row = dict(zip(header, first[1]))
     assert row["var_Party"] == "x" and row["var_Party_2"] == "z"

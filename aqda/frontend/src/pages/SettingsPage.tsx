@@ -525,7 +525,7 @@ export function SettingsPage() {
               />
             </div>
             <p className="text-xs text-gray-400">
-              Audio is transcribed on this computer. Larger models make fewer mistakes, especially in languages other than English, but take longer and need more memory. A model is downloaded once, the first time it is used; after that, transcription works without an internet connection. The choice applies to recordings you transcribe from now on; existing transcripts stay as they are. The same choice is offered next to the Transcribe button of a recording.
+              Audio is transcribed on this computer. Larger models make fewer mistakes, especially in languages other than English, but take longer and need more memory. A model is downloaded once, the first time it is used; after that, transcription works without an internet connection. Models marked “on this computer” are already downloaded. The choice applies to recordings you transcribe from now on; existing transcripts stay as they are. The same choice is offered next to the Transcribe button of a recording.
             </p>
             {someModelsNeedUpdate(whisper) && (
               <p className="text-xs text-amber-700">

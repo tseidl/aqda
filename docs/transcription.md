@@ -46,13 +46,19 @@ As an orientation: on a fast laptop (Apple M4 Max), one hour of a German intervi
 3 minutes with `base`, 8 minutes with `small` and 15 minutes with `large-v3-turbo`. Older
 computers need several times as long.
 
-The model can also be set under **Settings → Audio Transcription**. Recordings are
-transcribed one at a time; if you start a second one, it waits its turn.
+Models that are already downloaded are marked *on this computer* in the list; those work
+without an internet connection. The model can also be set under **Settings → Audio
+Transcription**.
 
 **People speaking.** With 2 or more, AQDA also works out who speaks when and starts a new
 paragraph at every change of speaker. Give the exact number of people who speak in the
 recording: AQDA cannot find it out reliably by itself, and a wrong number gives wrong turns.
 Leave it at 1 for a single speaker, or if you do not want speakers marked.
+
+**While it runs.** The recording shows what AQDA is doing and how far it is. You can go on
+working, open other documents, or reload the page; the transcript appears when it is ready.
+**Stop** ends the transcription without changing anything. Recordings are transcribed one at
+a time; if you start a second one, it waits its turn.
 
 ## The transcript
 
@@ -66,6 +72,9 @@ Leave it at 1 for a single speaker, or if you do not want speakers marked.
   beside the text, not in it, so renaming never moves a coded passage, and a coded passage
   contains only what was said.
 - **Coding** works as in any document: select a passage and pick a code.
+- **Exports.** In the CSV exports (coded segments and statements), a coded passage of a
+  transcript carries two more columns: `speaker`, and `time`, the moment its paragraph begins
+  in the recording (`0:12:34`). A passage across a change of speaker names both speakers.
 
 Check the speaker turns where it matters. They are usually right, but short interjections
 ("mhm", "yes") and moments where two people talk at once can be given to the wrong speaker

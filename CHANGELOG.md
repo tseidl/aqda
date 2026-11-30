@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.10.0
+
+Not released yet; this section collects what the next version will contain.
+
+### New features
+- **Transcription shows its progress and can be stopped** — while a recording is transcribed,
+  AQDA shows what it is doing and how far it is (also after reloading the page, or when the
+  transcription was started in another window), and **Stop** ends it without changing
+  anything.
+- **Speaker and time in the exports** — in the CSV exports of coded segments and of
+  statements, a coded passage of a transcript carries two more columns at the end: `speaker`,
+  and `time`, the moment its paragraph begins in the recording. Scripts that read the files
+  by column position are not affected; the columns are empty for other documents.
+- **Downloaded Whisper models are marked** — the list of models says which ones are already
+  on this computer and so work without an internet connection.
+
+### Improvements
+- **Moving a code is saved as one change** — dragging a code used to save every affected
+  code separately, which could leave the order half saved after a failure.
+
 ## 0.9.1
 
 Fixes for the transcription and code-finding features of 0.9.0, found in a review on the day

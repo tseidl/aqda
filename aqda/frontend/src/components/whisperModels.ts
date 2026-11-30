@@ -14,6 +14,8 @@ export const WHISPER_MODELS = [
 export interface WhisperStatus {
   installed: boolean;
   models: string[];
+  /** The models that are already on this computer and so work without internet. */
+  downloaded: string[];
   /** Whether speaker turns can be found (older installations of the extension cannot). */
   speaker_labels: boolean;
 }

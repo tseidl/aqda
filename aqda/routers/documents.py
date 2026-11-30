@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import re
+import time
 from datetime import datetime, timezone
 from fastapi import APIRouter, HTTPException, UploadFile, File, Form
 from pydantic import BaseModel
@@ -14,6 +15,7 @@ from aqda.services.document_text import codeable_text, text_hash
 from aqda.services.transcription import (
     MAX_SPEAKERS,
     WHISPER_MODELS,
+    TranscriptionCancelled,
     TranscriptionError,
     transcribe_recording,
     transcription_running,
@@ -1058,6 +1060,9 @@ async def transcribe_impact(document_id: int):
 
 # Recordings being transcribed right now (document IDs): a second request for one is refused.
 _TRANSCRIBING: set[int] = set()
+# How far each of them is: stage, fraction (0 to 1, or None), when it started, and whether
+# the researcher asked to stop. Read by the interface, also after a page reload.
+_PROGRESS: dict[int, dict] = {}
 # Transcriptions run one after the other, because two speech models at once can use up a
 # laptop's memory. The lock belongs to the event loop it was made in.
 _queue_lock: tuple[asyncio.AbstractEventLoop, asyncio.Lock] | None = None
@@ -1069,6 +1074,32 @@ def _transcription_queue() -> asyncio.Lock:
     if _queue_lock is None or _queue_lock[0] is not loop:
         _queue_lock = (loop, asyncio.Lock())
     return _queue_lock[1]
+
+
+@router.get("/{document_id}/transcribe-progress")
+async def transcribe_progress(document_id: int):
+    """Say whether this recording is being transcribed, and how far that is."""
+    state = _PROGRESS.get(document_id)
+    if state is None:
+        return {"running": False}
+    fraction = state["fraction"]
+    return {
+        "running": True,
+        "stage": state["stage"],
+        "percent": None if fraction is None else round(100 * fraction),
+        "seconds": int(time.monotonic() - state["started"]),
+        "stopping": state["cancel"],
+    }
+
+
+@router.post("/{document_id}/transcribe-cancel")
+async def cancel_transcription(document_id: int):
+    """Ask a running transcription to stop. Nothing of it is stored."""
+    state = _PROGRESS.get(document_id)
+    if state is None:
+        return {"running": False}
+    state["cancel"] = True
+    return {"running": True, "stopping": True}
 
 
 @router.post("/{document_id}/transcribe")
@@ -1137,7 +1168,15 @@ async def transcribe_audio(
     import tempfile
 
     tmp_path = None
+    state = {"stage": "waiting", "fraction": None, "started": time.monotonic(), "cancel": False}
+
+    def report(stage: str, fraction: float | None = None) -> None:
+        state["stage"], state["fraction"] = stage, fraction
+
     _TRANSCRIBING.add(document_id)
+    _PROGRESS[document_id] = state
+    queue = _transcription_queue()
+    has_turn = False
     try:
         with transcription_running(doc["project_id"]):
             with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp:
@@ -1150,11 +1189,21 @@ async def transcribe_audio(
             # downloaded (no internet on first use) or one the installed faster-whisper
             # does not know yet.
             try:
-                async with _transcription_queue():
-                    transcript, info = await asyncio.to_thread(
-                        transcribe_recording, tmp_path, model, speakers,
-                        db_module.DATA_DIR / "models",
-                    )
+                # Wait for the turn in short steps, so that stopping works while waiting.
+                while not has_turn:
+                    if state["cancel"]:
+                        raise TranscriptionCancelled()
+                    try:
+                        await asyncio.wait_for(queue.acquire(), timeout=0.5)
+                        has_turn = True
+                    except asyncio.TimeoutError:
+                        pass
+                transcript, info = await asyncio.to_thread(
+                    transcribe_recording, tmp_path, model, speakers,
+                    db_module.DATA_DIR / "models", report, lambda: state["cancel"],
+                )
+            except TranscriptionCancelled:
+                raise HTTPException(409, "The transcription was stopped. Nothing was changed.")
             except TranscriptionError as exc:
                 raise HTTPException(500, str(exc))
             except Exception as exc:
@@ -1171,8 +1220,12 @@ async def transcribe_audio(
                 )
             if not transcript.strip():
                 raise HTTPException(400, "Transcription produced no text")
+            report("saving")
             return await _store_transcript(document_id, transcript, info, replace)
     finally:
+        if has_turn:
+            queue.release()
+        _PROGRESS.pop(document_id, None)
         _TRANSCRIBING.discard(document_id)
         if tmp_path and os.path.exists(tmp_path):
             os.unlink(tmp_path)

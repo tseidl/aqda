@@ -101,7 +101,7 @@ to it in its document, or delete it directly from the list.
 
 - **Codings (.csv)** and **Statements (.csv)** for analysis in R, Excel, or elsewhere. The
   Statements table has one row per coded segment with its document variables, coding fields,
-  and coder.
+  and coder. For passages of transcribed recordings both tables also say who speaks and when.
 - **REFI-QDA (.qdpx)** to continue in MAXQDA, ATLAS.ti, or NVivo, and **Codebook (.qdc)** for
   the code tree alone.
 - **Analysis Data (.json)** for R, Python, or custom processing.

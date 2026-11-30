@@ -19,6 +19,7 @@ from fastapi.responses import StreamingResponse
 
 from aqda.db import SCHEMA, SNAPSHOT_FORMAT, get_db
 from aqda.services.coding_fields import field_answers_by_id, project_fields
+from aqda.services.transcription import passage_speaker_and_time, read_transcript_info
 
 router = APIRouter()
 
@@ -450,17 +451,26 @@ async def export_csv(project_id: int):
 
     buf = io.StringIO()
     writer = csv.writer(buf)
-    writer.writerow(["document", "code", "coder", "start_pos", "end_pos", "text", "created_at"])
+    # The last two columns are filled for passages of transcripts: who speaks, and when the
+    # paragraph the passage starts in begins in the recording.
+    writer.writerow([
+        "document", "code", "coder", "start_pos", "end_pos", "text", "created_at",
+        "speaker", "time",
+    ])
+    names = {d["id"]: d["name"] for d in documents}
+    transcripts = {d["id"]: read_transcript_info(d.get("transcript_info")) for d in documents}
     for cg in codings:
-        doc_name = next((d["name"] for d in documents if d["id"] == cg["document_id"]), "")
         writer.writerow([
-            doc_name,
+            names.get(cg["document_id"], ""),
             cg["code_name"],
             cg["coder"] or "",
             cg["start_pos"],
             cg["end_pos"],
             cg["selected_text"],
             cg["created_at"],
+            *passage_speaker_and_time(
+                transcripts.get(cg["document_id"]), cg["start_pos"], cg["end_pos"]
+            ),
         ])
 
     content = buf.getvalue().encode("utf-8-sig")
@@ -550,6 +560,16 @@ async def export_statements(project_id: int):
         ).fetchall()
         fields = await project_fields(db, project_id)
         answers = await field_answers_by_id(db, [row["id"] for row in codings])
+        transcripts = {
+            row["id"]: read_transcript_info(row["transcript_info"])
+            for row in await (
+                await db.execute(
+                    "SELECT id, transcript_info FROM document "
+                    "WHERE project_id=? AND transcript_info IS NOT NULL",
+                    (project_id,),
+                )
+            ).fetchall()
+        }
     finally:
         await db.close()
     variables = await _load_document_variables(project_id)
@@ -561,6 +581,8 @@ async def export_statements(project_id: int):
         STATEMENT_COLUMNS
         + [f"var_{key}" for key in keys]
         + [f"field_{field['name']}" for field in fields]
+        # For passages of transcripts: who speaks, and when the paragraph begins.
+        + ["speaker", "time"]
     ))
     for coding in codings:
         document_variables = variables.get(coding["document_id"], {})
@@ -579,6 +601,9 @@ async def export_statements(project_id: int):
             coding["created_at"],
             *(document_variables.get(key, "") for key in keys),
             *(coding_answers.get(field["id"], "") for field in fields),
+            *passage_speaker_and_time(
+                transcripts.get(coding["document_id"]), coding["start_pos"], coding["end_pos"]
+            ),
         ])
 
     content = buf.getvalue().encode("utf-8-sig")

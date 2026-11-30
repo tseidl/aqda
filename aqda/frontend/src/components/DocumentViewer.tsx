@@ -9,6 +9,7 @@ import { buildMentionCandidates } from './mentions';
 import { useStoredState } from './storedState';
 import { codeDepths, filterCodes, hasCodeNamed } from './codeOrder';
 import { TranscribeModelChoice } from './WhisperModelSelect';
+import { TranscriptionProgress } from './TranscriptionProgress';
 import { SpeakerNames, TranscriptMargin, type MarginMark } from './TranscriptMargin';
 import { CoderLabel } from './CoderLabel';
 import { CoderVisibilityControl } from './CoderVisibilityControl';
@@ -197,7 +198,36 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
   const [showAddVar, setShowAddVar] = useState(false);
   // Recordings whose transcription this window started and that have not come back yet.
   const [transcribingIds, setTranscribingIds] = useState<Set<number>>(new Set());
-  const transcribing = transcribingIds.has(doc.id);
+  // The server knows how far a transcription is, also one started before a page reload or
+  // in another window. While one runs, ask every second and a half.
+  const startedHere = transcribingIds.has(doc.id);
+  const { data: transcription } = useQuery({
+    queryKey: ['transcribe-progress', doc.id],
+    queryFn: () => docsApi.transcribeProgress(doc.id),
+    enabled: doc.source_type === 'audio',
+    refetchInterval: (query) => (startedHere || query.state.data?.running ? 1500 : false),
+  });
+  const transcribing = startedHere || !!transcription?.running;
+  // When a transcription that this window only watched comes to an end, load its result.
+  const sawRunning = useRef<number | null>(null);
+  useEffect(() => {
+    if (transcription?.running) {
+      sawRunning.current = doc.id;
+    } else if (sawRunning.current === doc.id) {
+      sawRunning.current = null;
+      queryClient.invalidateQueries({ queryKey: ['document', doc.id] });
+      queryClient.invalidateQueries({ queryKey: ['documents', doc.project_id] });
+      queryClient.invalidateQueries({ queryKey: ['codings'] });
+      queryClient.invalidateQueries({ queryKey: ['memos', doc.project_id] });
+    }
+  }, [transcription?.running, doc.id, doc.project_id, queryClient]);
+  const stopTranscription = async () => {
+    try {
+      await docsApi.cancelTranscription(doc.id);
+    } finally {
+      queryClient.invalidateQueries({ queryKey: ['transcribe-progress', doc.id] });
+    }
+  };
   const [transcribeError, setTranscribeError] = useState<string | null>(null);
   const [editingTag, setEditingTag] = useState(false);
   const [tagValue, setTagValue] = useState('');
@@ -299,6 +329,8 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
     const projectId = doc.project_id;
     setTranscribingIds((current) => new Set(current).add(id));
     setTranscribeError(null);
+    // Start asking for progress once the request has reached the server.
+    setTimeout(() => queryClient.invalidateQueries({ queryKey: ['transcribe-progress', id] }), 400);
     try {
       await docsApi.transcribe(id, {
         replace,
@@ -315,13 +347,14 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
         queryClient.invalidateQueries({ queryKey: ['memos', projectId] });
       }
     } catch (err) {
-      // The researcher may have opened another document in the meantime.
-      if (shownDocId.current === id) {
-        setTranscribeError(
-          err instanceof Error ? err.message.replace(/^\d{3}:\s*/, '') : 'Transcription failed. Make sure faster-whisper is installed (pip install aqda[audio]).'
-        );
+      // The researcher may have opened another document in the meantime. A transcription
+      // that was stopped on request is not a failure to report.
+      const message = err instanceof Error ? err.message.replace(/^\d{3}:\s*/, '') : 'Transcription failed. Make sure faster-whisper is installed (pip install aqda[audio]).';
+      if (shownDocId.current === id && !message.startsWith('The transcription was stopped')) {
+        setTranscribeError(message);
       }
     } finally {
+      queryClient.invalidateQueries({ queryKey: ['transcribe-progress', id] });
       setTranscribingIds((current) => {
         const next = new Set(current);
         next.delete(id);
@@ -1184,7 +1217,12 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
               </audio>
             </div>
             <div className="px-4 pb-3 border-b border-gray-200 bg-white">
-              {!doc.transcript && (
+              {transcribing && (
+                <div className="mt-1">
+                  <TranscriptionProgress state={transcription} onStop={stopTranscription} />
+                </div>
+              )}
+              {!doc.transcript && !transcribing && (
                 <div className="mt-1">
                   <TranscribeModelChoice disabled={transcribing} model={chosenModel} onModelChange={setChosenModel} speakers={speakerCount} onSpeakersChange={setSpeakerCount} />
                   <button
@@ -1192,17 +1230,8 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
                     disabled={transcribing}
                     className="w-full flex items-center justify-center gap-2 px-4 py-2.5 bg-indigo-600 text-white text-sm font-medium rounded-md hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
                   >
-                    {transcribing ? (
-                      <>
-                        <Loader2 size={16} className="animate-spin" />
-                        Transcribing... (this may take a while)
-                      </>
-                    ) : (
-                      <>
-                        <Sparkles size={16} />
-                        Transcribe with Whisper
-                      </>
-                    )}
+                    <Sparkles size={16} />
+                    Transcribe with Whisper
                   </button>
                   <p className="text-xs text-gray-400 text-center mt-2">
                     Converts speech to text on this computer. The transcript appears below the player.
@@ -1215,7 +1244,7 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
                 </div>
               )}
               {/* Transcribe again: replaces the transcript, so it asks first and says what is lost */}
-              {doc.transcript && !redoImpact && (
+              {doc.transcript && !redoImpact && !transcribing && (
                 <div>
                   <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
                     <button
@@ -1239,7 +1268,7 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
                   {transcribeError && <p className="mt-1 text-xs text-red-600">{transcribeError}</p>}
                 </div>
               )}
-              {doc.transcript && redoImpact && (
+              {doc.transcript && redoImpact && !transcribing && (
                 <div className="mt-3 p-3 border border-amber-200 bg-amber-50/60 rounded-md" data-transcribe-again>
                   <p className="text-sm font-medium text-gray-800 mb-2">Transcribe again</p>
                   <TranscribeModelChoice disabled={transcribing} model={chosenModel} onModelChange={setChosenModel} speakers={speakerCount} onSpeakersChange={setSpeakerCount} />
@@ -1273,9 +1302,7 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
                       disabled={transcribing}
                       className="flex items-center gap-1.5 px-3 py-1.5 bg-indigo-600 text-white text-xs font-medium rounded hover:bg-indigo-700 disabled:opacity-50"
                     >
-                      {transcribing
-                        ? <><Loader2 size={13} className="animate-spin" /> Transcribing… (this may take a while)</>
-                        : 'Replace the transcript'}
+                      Replace the transcript
                     </button>
                     <button
                       onClick={() => { setRedoImpact(null); setTranscribeError(null); }}

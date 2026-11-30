@@ -21,9 +21,10 @@ export function WhisperModelSelect({ value, onChange, status, disabled, classNam
     >
       {WHISPER_MODELS.map((model) => {
         const missing = !!status?.installed && !status.models.includes(model.name);
+        const here = !!status?.downloaded?.includes(model.name);
         return (
           <option key={model.name} value={model.name} disabled={missing}>
-            {model.name} ({model.note}){missing ? ' — needs an update' : ''}
+            {model.name} ({model.note}){missing ? ' — needs an update' : here ? ' — on this computer' : ''}
           </option>
         );
       })}
@@ -78,7 +79,7 @@ export function TranscribeModelChoice({ disabled, model, onModelChange, speakers
         />
       </label>
       <p className="mt-1.5 text-gray-400">
-        Larger models make fewer mistakes, especially in languages other than English, but take longer. A model is downloaded once, the first time it is used. You can transcribe again later with another model, but passages coded on the transcript are then lost.
+        Larger models make fewer mistakes, especially in languages other than English, but take longer. A model is downloaded once, the first time it is used; those marked “on this computer” are already there. You can transcribe again later with another model, but passages coded on the transcript are then lost.
         {someModelsNeedUpdate(status) && <> Some models need a newer transcription extension; see <Link to="/settings" className="text-indigo-600 hover:text-indigo-700">Settings</Link>.</>}
       </p>
       {chooseMut.isError && <p className="mt-1 text-amber-700">This model is used for this recording, but could not be saved as the choice for the next ones.</p>}

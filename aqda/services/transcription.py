@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import re
 import tarfile
 import tempfile
@@ -61,6 +62,10 @@ SPEAKER_MODELS = {
 
 class TranscriptionError(Exception):
     """A failure the researcher can do something about; the message is shown as it is."""
+
+
+class TranscriptionCancelled(Exception):
+    """The researcher stopped the transcription; nothing is stored."""
 
 
 # Projects with a transcription under way (project ID -> how many). A collaborator's version
@@ -218,6 +223,44 @@ def transcript_info(model: str, speaker_count: int, paragraphs: list[dict]) -> d
     }
 
 
+# Read `document.transcript_info`; None if a document has none or it cannot be read.
+def read_transcript_info(stored: str | None) -> dict | None:
+    if not stored:
+        return None
+    try:
+        info = json.loads(stored)
+    except ValueError:
+        return None
+    return info if isinstance(info, dict) else None
+
+
+# 75 -> "0:01:15": a time in a recording, always with hours, so exports sort and parse.
+def clock_time(seconds: float) -> str:
+    whole = max(0, int(seconds))
+    return f"{whole // 3600}:{whole % 3600 // 60:02}:{whole % 60:02}"
+
+
+# Who says a passage of a transcript, and when the paragraph it starts in begins.
+# A passage across a change of speaker names both, in the order they speak ("A; B").
+# Empty strings for a document without a transcript record.
+def passage_speaker_and_time(info: dict | None, start_pos: int, end_pos: int) -> tuple[str, str]:
+    if not info:
+        return "", ""
+    touched = [
+        paragraph for paragraph in info.get("paragraphs", [])
+        if paragraph["start"] < end_pos and paragraph["end"] > start_pos
+    ]
+    if not touched:
+        return "", ""
+    names = info.get("speakers", [])
+    speakers: list[str] = []
+    for paragraph in touched:
+        number = paragraph.get("speaker")
+        if number is not None and 0 <= number < len(names) and names[number] not in speakers:
+            speakers.append(names[number])
+    return "; ".join(speakers), clock_time(touched[0]["t0"])
+
+
 # Whether speaker turns can be found on this installation. A library that is installed but
 # cannot be loaded (a broken or mismatched build) counts as missing.
 def speaker_labels_installed() -> bool:
@@ -282,7 +325,10 @@ def _sha256(data: bytes) -> str:
 
 # Who speaks when: [(start, end, speaker)] in seconds, for a known number of speakers.
 # Without that number the result is useless (dozens of "speakers"), so it is required.
-def speaker_turns(audio_path: str, speakers: int, models: dict[str, Path]) -> list[tuple[float, float, int]]:
+# ``on_progress(done, total)`` is called as the work advances; returning True stops it.
+def speaker_turns(
+    audio_path: str, speakers: int, models: dict[str, Path], on_progress=None
+) -> list[tuple[float, float, int]]:
     import sherpa_onnx
     from faster_whisper.audio import decode_audio
 
@@ -304,16 +350,33 @@ def speaker_turns(audio_path: str, speakers: int, models: dict[str, Path]) -> li
         raise TranscriptionError("The models for speaker turns could not be loaded.")
     diarization = sherpa_onnx.OfflineSpeakerDiarization(config)
     audio = decode_audio(audio_path, sampling_rate=diarization.sample_rate)
-    result = diarization.process(audio).sort_by_start_time()
-    return [(turn.start, turn.end, turn.speaker) for turn in result]
+    if on_progress is None:
+        result = diarization.process(audio)
+    else:
+        # The library stops when its callback returns something other than 0.
+        result = diarization.process(
+            audio, callback=lambda done, total: 1 if on_progress(done, total) else 0
+        )
+    return [(turn.start, turn.end, turn.speaker) for turn in result.sort_by_start_time()]
 
 
 # Transcribe one audio file. Returns the transcript text and its `transcript_info`.
 # `speakers` of 2 or more asks for speaker turns; `models_folder` is where their models live.
+# `report(stage, fraction)` is told how far the work is ("models", "loading", "transcribing",
+# "speakers"; fraction 0 to 1 or None); when `cancelled()` turns true the work stops with
+# TranscriptionCancelled at the next sentence.
 def transcribe_recording(
-    audio_path: str, model_name: str, speakers: int, models_folder: Path
+    audio_path: str, model_name: str, speakers: int, models_folder: Path,
+    report=None, cancelled=None,
 ) -> tuple[str, dict]:
     from faster_whisper import WhisperModel
+
+    report = report or (lambda stage, fraction=None: None)
+    cancelled = cancelled or (lambda: False)
+
+    def stop_if_cancelled():
+        if cancelled():
+            raise TranscriptionCancelled()
 
     with_speakers = speakers >= 2
     if with_speakers and not speaker_labels_installed():
@@ -323,10 +386,25 @@ def transcribe_recording(
         )
     # Fetch the speaker models first: without them (no internet on first use) the whole
     # transcription would be thrown away at the end.
+    if with_speakers:
+        report("models")
     speaker_models = ensure_speaker_models(models_folder) if with_speakers else {}
+    stop_if_cancelled()
+    report("loading")
     model = WhisperModel(model_name, device="cpu", compute_type="int8")
+    stop_if_cancelled()
     # Word times are only needed to cut sentences for the speaker step; they cost time.
-    segments, _info = model.transcribe(audio_path, word_timestamps=with_speakers)
+    lazy_segments, info = model.transcribe(audio_path, word_timestamps=with_speakers)
+    # Whisper works while the segments are read; each one says how far into the recording
+    # it is.
+    duration = getattr(info, "duration", 0) or 0
+    report("transcribing", 0.0 if duration else None)
+    segments = []
+    for segment in lazy_segments:
+        stop_if_cancelled()
+        segments.append(segment)
+        if duration:
+            report("transcribing", min(1.0, segment.end / duration))
     if with_speakers:
         units = sentence_units([
             [Word(word.start, word.end, word.word) for word in segment.words or []]
@@ -342,7 +420,14 @@ def transcribe_recording(
 
     speaker_count = 0
     if with_speakers and units:
-        turns = speaker_turns(audio_path, speakers, speaker_models)
+        report("speakers", 0.0)
+
+        def speakers_progress(done: int, total: int) -> bool:
+            report("speakers", done / total if total else None)
+            return cancelled()
+
+        turns = speaker_turns(audio_path, speakers, speaker_models, speakers_progress)
+        stop_if_cancelled()
         assign_speakers(units, turns)
         speaker_count = number_by_appearance(units)
     text, paragraphs = build_transcript(units)

@@ -60,3 +60,41 @@ async def test_a_code_without_a_colour_gets_the_next_of_the_scheme(tmp_path, use
         codes.CodeCreate(project_id=project, name="Four", color="#123456")
     )
     assert chosen["color"] == "#123456"
+
+
+# Dragging a code saves its new parent and the order of its new siblings as one change.
+@pytest.mark.asyncio
+async def test_codes_are_reordered_in_one_step(tmp_path, use_data_dir):
+    from fastapi import HTTPException
+
+    use_data_dir(tmp_path / "reorder")
+    await db_module.init_db()
+    project = (await projects.create_project(projects.ProjectCreate(name="Order")))["id"]
+    ids = {}
+    for name in ["A", "B", "C", "D"]:
+        ids[name] = (await codes.create_code(codes.CodeCreate(project_id=project, name=name)))["id"]
+    before = (await projects.get_project(project))["revision"]
+
+    # D moves under A, in front of nothing; then C and B under A too, in the order C, D, B.
+    result = await codes.reorder_codes(codes.CodeOrder(
+        project_id=project, parent_id=ids["A"], ordered_ids=[ids["C"], ids["D"], ids["B"]],
+    ))
+    assert result == {"changed": True}
+    listed = [(c["name"], c["parent_id"], c["sort_order"]) for c in await codes.list_codes(project)]
+    assert listed == [("A", None, 0), ("C", ids["A"], 0), ("D", ids["A"], 1), ("B", ids["A"], 2)]
+    assert (await projects.get_project(project))["revision"] == before + 1
+
+    # The same order again changes nothing and does not count as a change.
+    again = await codes.reorder_codes(codes.CodeOrder(
+        project_id=project, parent_id=ids["A"], ordered_ids=[ids["C"], ids["D"], ids["B"]],
+    ))
+    assert again == {"changed": False}
+    assert (await projects.get_project(project))["revision"] == before + 1
+
+    # A code cannot be put under one of its own child codes, and nothing is half saved.
+    with pytest.raises(HTTPException):
+        await codes.reorder_codes(codes.CodeOrder(
+            project_id=project, parent_id=ids["C"], ordered_ids=[ids["B"], ids["A"]],
+        ))
+    after = [(c["name"], c["parent_id"]) for c in await codes.list_codes(project)]
+    assert after == [("A", None), ("C", ids["A"]), ("D", ids["A"]), ("B", ids["A"])]

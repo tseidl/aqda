@@ -599,6 +599,12 @@ export const documents = {
         + (options.model ? `&model=${encodeURIComponent(options.model)}` : ''),
       { method: 'POST' },
     ),
+  /** Whether a recording is being transcribed right now, and how far that is. */
+  transcribeProgress: (id: number) =>
+    request<{ running: boolean; stage?: string; percent?: number | null; seconds?: number; stopping?: boolean }>(`/documents/${id}/transcribe-progress`),
+  /** Ask a running transcription to stop; nothing of it is stored. */
+  cancelTranscription: (id: number) =>
+    request<{ running: boolean }>(`/documents/${id}/transcribe-cancel`, { method: 'POST' }),
   /** Name the speakers of a transcript; the text and the codings on it do not change. */
   renameSpeakers: (id: number, names: string[]) =>
     request<Document>(`/documents/${id}/transcript-speakers`, { method: 'PUT', body: JSON.stringify({ names }) }),
@@ -613,6 +619,9 @@ export const codes = {
     request<Code>('/codes', { method: 'POST', body: JSON.stringify(data) }),
   update: (id: number, data: Partial<Code>) =>
     request<Code>(`/codes/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
+  /** Put codes under one parent in the given order, as one change (used by drag and drop). */
+  reorder: (data: { project_id: number; parent_id: number | null; ordered_ids: number[] }) =>
+    request<{ changed: boolean }>('/codes/reorder', { method: 'POST', body: JSON.stringify(data) }),
   delete: (id: number) =>
     request<void>(`/codes/${id}`, { method: 'DELETE' }),
   deleteImpact: (id: number) =>
@@ -710,7 +719,7 @@ export const settings = {
   ollamaLoaded: () => request<{ models: LoadedModel[] }>('/settings/ollama/loaded'),
   ollamaStart: () => request<{ started: boolean; message: string }>('/settings/ollama/start', { method: 'POST' }),
   /** Whether audio transcription is installed, and which Whisper models it can use. */
-  whisper: () => request<{ installed: boolean; models: string[]; speaker_labels: boolean }>('/settings/whisper'),
+  whisper: () => request<{ installed: boolean; models: string[]; downloaded: string[]; speaker_labels: boolean }>('/settings/whisper'),
   dataDir: () => request<{ path: string; db_file: string }>('/settings/data-dir'),
 };
 

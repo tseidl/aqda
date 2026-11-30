@@ -117,6 +117,71 @@ async def create_code(data: CodeCreate):
         await db.close()
 
 
+class CodeOrder(BaseModel):
+    project_id: int
+    # The parent all listed codes sit under afterwards; None is the top level.
+    parent_id: int | None = None
+    # The codes under that parent, in the order they are to be shown.
+    ordered_ids: list[int]
+
+
+@router.post("/reorder")
+async def reorder_codes(data: CodeOrder):
+    """Put codes under one parent in a given order, as one change.
+
+    Dragging a code in the code tree moves it (possibly under another parent) and renumbers
+    its new siblings. Doing that in one step means the order is never left half saved and
+    the project counts one change, not one per sibling.
+    """
+    if len(set(data.ordered_ids)) != len(data.ordered_ids):
+        raise HTTPException(400, "A code is listed twice")
+    db = await get_db()
+    try:
+        await db.execute("BEGIN IMMEDIATE")
+        if data.parent_id is not None:
+            parent = await (
+                await db.execute(
+                    "SELECT project_id, deleted_at FROM code WHERE id=?", (data.parent_id,)
+                )
+            ).fetchone()
+            if not parent or parent["deleted_at"] is not None:
+                raise HTTPException(404, "Parent code not found")
+            if parent["project_id"] != data.project_id:
+                raise HTTPException(400, "Parent code must belong to the same project")
+        changed = False
+        for position, code_id in enumerate(data.ordered_ids):
+            code = await (
+                await db.execute(
+                    "SELECT project_id, parent_id, sort_order, deleted_at FROM code WHERE id=?",
+                    (code_id,),
+                )
+            ).fetchone()
+            if not code or code["deleted_at"] is not None:
+                raise HTTPException(404, "Code not found")
+            if code["project_id"] != data.project_id:
+                raise HTTPException(400, "All codes must belong to the same project")
+            if code["parent_id"] != data.parent_id and await _would_create_cycle(
+                db, code_id, data.parent_id
+            ):
+                raise HTTPException(400, "Cannot set parent: would create a circular hierarchy")
+            if code["parent_id"] != data.parent_id or code["sort_order"] != position:
+                await db.execute(
+                    "UPDATE code SET parent_id=?, sort_order=? WHERE id=?",
+                    (data.parent_id, position, code_id),
+                )
+                changed = True
+        if changed:
+            await touch_project(db, data.project_id)
+        await db.commit()
+        return {"changed": changed}
+    except Exception:
+        if db.in_transaction:
+            await db.rollback()
+        raise
+    finally:
+        await db.close()
+
+
 @router.patch("/{code_id}")
 async def update_code(code_id: int, data: CodeUpdate):
     db = await get_db()

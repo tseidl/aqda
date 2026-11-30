@@ -270,7 +270,7 @@ async def test_whisper_status_reports_usable_models(monkeypatch):
     monkeypatch.setitem(sys.modules, "faster_whisper", None)
     monkeypatch.setitem(sys.modules, "faster_whisper.utils", None)
     assert await settings_router.whisper_models() == {
-        "installed": False, "models": [], "speaker_labels": False,
+        "installed": False, "models": [], "downloaded": [], "speaker_labels": False,
     }
 
     old = types.ModuleType("faster_whisper.utils")
@@ -280,7 +280,7 @@ async def test_whisper_status_reports_usable_models(monkeypatch):
     monkeypatch.setattr(settings_router, "speaker_labels_installed", lambda: True)
     assert await settings_router.whisper_models() == {
         "installed": True, "models": ["tiny", "base", "small", "medium", "large-v3"],
-        "speaker_labels": True,
+        "downloaded": [], "speaker_labels": True,
     }
 
 
@@ -424,7 +424,7 @@ async def test_a_late_second_transcription_does_not_replace_the_first(
     code = (await codes.create_code(codes.CodeCreate(project_id=project, name="Trust")))["id"]
     fake_whisper(monkeypatch, [])
 
-    def second_request(path, model, speakers, folder):
+    def second_request(path, model, speakers, folder, *more):
         # While this request was transcribing, the first one finished and was coded.
         con = sqlite3.connect(db_module._db_path())
         con.execute("UPDATE document SET transcript='First transcript.' WHERE id=?", (doc_id,))
@@ -503,3 +503,53 @@ async def test_json_export_holds_transcript_times_as_data(tmp_path, use_data_dir
     body = b"".join(c if isinstance(c, bytes) else c.encode() for c in chunks)
     info = json.loads(body)["documents"][0]["transcript_info"]
     assert info["model"] == "base" and info["paragraphs"][0]["t0"] == 0.0
+
+
+# A running transcription says how far it is and can be stopped; stopping changes nothing.
+@pytest.mark.asyncio
+async def test_a_transcription_shows_progress_and_can_be_stopped(
+    tmp_path, use_data_dir, monkeypatch
+):
+    import asyncio
+    import threading
+
+    from aqda.services import transcription
+
+    use_data_dir(tmp_path / "progress")
+    await db_module.init_db()
+    project = (await projects.create_project(projects.ProjectCreate(name="Audio")))["id"]
+    doc_id = await make_recording(project)
+    fake_whisper(monkeypatch, [])
+    assert await documents.transcribe_progress(doc_id) == {"running": False}
+    assert await documents.cancel_transcription(doc_id) == {"running": False}
+
+    at_work = threading.Event()
+
+    def long_transcription(path, model, speakers, folder, report, cancelled):
+        report("transcribing", 0.4)
+        at_work.set()
+        while not cancelled():
+            threading.Event().wait(0.01)
+        raise transcription.TranscriptionCancelled()
+
+    monkeypatch.setattr(documents, "transcribe_recording", long_transcription)
+    request = asyncio.create_task(documents.transcribe_audio(doc_id))
+    while not at_work.is_set():
+        await asyncio.sleep(0.01)
+    progress = await documents.transcribe_progress(doc_id)
+    assert (progress["running"], progress["stage"], progress["percent"]) == (True, "transcribing", 40)
+    assert progress["stopping"] is False
+
+    assert await documents.cancel_transcription(doc_id) == {"running": True, "stopping": True}
+    with pytest.raises(HTTPException) as stopped:
+        await request
+    assert stopped.value.status_code == 409 and "stopped" in stopped.value.detail
+    assert (await documents.get_document(doc_id))["transcript"] is None
+    assert await documents.transcribe_progress(doc_id) == {"running": False}
+
+    # The next recording gets its turn: the one that was stopped does not hold up the queue.
+    monkeypatch.setattr(
+        documents, "transcribe_recording",
+        lambda *args: ("Done.", transcription.transcript_info("base", 0, [])),
+    )
+    assert (await documents.transcribe_audio(doc_id))["transcript"] == "Done."

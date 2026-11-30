@@ -235,3 +235,103 @@ async def test_a_project_is_not_replaced_while_a_recording_is_transcribed(tmp_pa
         assert result["paused_for_transcription"] is True
     assert not t.transcription_in_progress(project)
     t.refuse_while_transcribing([project], "replace the contents of “Audio”")
+
+
+# Coded passages of a transcript are exported with who speaks and when the paragraph begins.
+def test_a_passage_knows_its_speaker_and_time():
+    info = t.transcript_info("small", 2, [
+        {"start": 0, "end": 26, "t0": 0.0, "t1": 4.0, "speaker": 0},
+        {"start": 27, "end": 46, "t0": 75.4, "t1": 80.0, "speaker": 1},
+        {"start": 47, "end": 60, "t0": 3725.0, "t1": 3730.0, "speaker": 1},
+    ])
+    info["speakers"] = ["Interviewer", "Respondent"]
+    assert t.passage_speaker_and_time(info, 30, 40) == ("Respondent", "0:01:15")
+    assert t.passage_speaker_and_time(info, 50, 55) == ("Respondent", "1:02:05")
+    # Across a change of speaker: both, in the order they speak; the time of the first.
+    assert t.passage_speaker_and_time(info, 10, 40) == ("Interviewer; Respondent", "0:00:00")
+    # A document without a transcript record, and a transcript without speakers.
+    assert t.passage_speaker_and_time(None, 0, 5) == ("", "")
+    plain = t.transcript_info("base", 0, [{"start": 0, "end": 9, "t0": 12.0, "t1": 15.0, "speaker": None}])
+    assert t.passage_speaker_and_time(plain, 0, 5) == ("", "0:00:12")
+    assert t.read_transcript_info("not json") is None and t.read_transcript_info(None) is None
+
+
+# Both CSV exports carry the two columns, filled for transcripts and empty elsewhere.
+@pytest.mark.asyncio
+async def test_exports_carry_speaker_and_time(tmp_path, use_data_dir):
+    import csv
+    import io
+
+    from aqda.routers import codes, codings
+
+    use_data_dir(tmp_path / "exports")
+    await db_module.init_db()
+    project = (await projects.create_project(projects.ProjectCreate(name="Audio")))["id"]
+    doc_id = await make_transcribed_recording(project)
+    await documents.rename_transcript_speakers(
+        doc_id, documents.SpeakerNames(names=["Interviewer", "Respondent"])
+    )
+    code = (await codes.create_code(codes.CodeCreate(project_id=project, name="Colleagues")))["id"]
+    await codings.create_coding(codings.CodingCreate(
+        document_id=doc_id, code_id=code, start_pos=27, end_pos=46,
+        selected_text="Von einem Kollegen.",
+    ))
+
+    async def table(response):
+        body = b"".join([chunk async for chunk in response.body_iterator])
+        return list(csv.reader(io.StringIO(body.decode("utf-8-sig"))))
+
+    for rows in (
+        await table(await export.export_csv(project)),
+        await table(await export.export_statements(project)),
+    ):
+        row = dict(zip(rows[0], rows[1]))
+        assert rows[0][-2:] == ["speaker", "time"]
+        assert (row["speaker"], row["time"]) == ("Respondent", "0:00:05")
+
+
+# Progress is reported while the work goes on, and a request to stop ends it at once.
+def test_transcription_reports_progress_and_can_be_stopped(tmp_path, monkeypatch):
+    import sys
+    import types
+
+    class Segment:
+        def __init__(self, number):
+            self.start, self.end, self.text, self.words = number * 10.0, number * 10.0 + 10, f"Sentence {number}.", None
+
+    class Info:
+        duration = 40.0
+
+    class WhisperModel:
+        def __init__(self, name, **kwargs):
+            pass
+
+        def transcribe(self, path, word_timestamps=False):
+            return (Segment(number) for number in range(4)), Info()
+
+    module = types.ModuleType("faster_whisper")
+    module.WhisperModel = WhisperModel
+    monkeypatch.setitem(sys.modules, "faster_whisper", module)
+
+    seen = []
+    text, info = t.transcribe_recording(
+        "recording.wav", "base", 0, tmp_path, report=lambda stage, fraction=None: seen.append((stage, fraction))
+    )
+    assert text == "Sentence 0. Sentence 1. Sentence 2. Sentence 3."
+    assert seen == [
+        ("loading", None), ("transcribing", 0.0), ("transcribing", 0.25), ("transcribing", 0.5),
+        ("transcribing", 0.75), ("transcribing", 1.0),
+    ]
+
+    # Stopped after the second sentence: nothing comes back.
+    heard = []
+
+    def report(stage, fraction=None):
+        heard.append(fraction)
+
+    with pytest.raises(t.TranscriptionCancelled):
+        t.transcribe_recording(
+            "recording.wav", "base", 0, tmp_path, report=report,
+            cancelled=lambda: heard.count(0.5) > 0,
+        )
+    assert 0.75 not in heard

@@ -616,16 +616,15 @@ export function CodeTree({ projectId, codes, codeSort, onCodeSortChange, memos, 
       }
       const ordered = [...siblings.slice(0, insertIdx), dragged, ...siblings.slice(insertIdx)];
 
-      // Persist only what changed: the dragged code's parent, plus any shifted sort_order.
-      ordered.forEach((c, idx) => {
-        const parentChanged = c.id === draggedId && (c.parent_id ?? null) !== newParent;
-        const orderChanged = c.sort_order !== idx;
-        if (parentChanged || orderChanged) {
-          const payload: Partial<Code> = { sort_order: idx };
-          if (c.id === draggedId) payload.parent_id = newParent;
-          updates.push(codesApi.update(c.id, payload));
-        }
-      });
+      // The new parent and the order of all siblings are saved as one change, so the
+      // order is never left half saved.
+      const moved = (dragged.parent_id ?? null) !== newParent
+        || ordered.some((c, idx) => c.sort_order !== idx);
+      if (moved) {
+        updates.push(codesApi.reorder({
+          project_id: projectId, parent_id: newParent, ordered_ids: ordered.map((c) => c.id),
+        }));
+      }
     }
     if (updates.length) {
       try {
@@ -633,7 +632,6 @@ export function CodeTree({ projectId, codes, codeSort, onCodeSortChange, memos, 
       } catch (error) {
         alert(error instanceof Error ? error.message.replace(/^\d{3}:\s*/, '') : 'Could not move the code.');
       } finally {
-        // Also after a failure: some of the changes may have been saved.
         queryClient.invalidateQueries({ queryKey: ['codes', projectId] });
       }
     }

@@ -85,6 +85,25 @@ def _usable_whisper_models() -> list[str] | None:
     return [name for name in WHISPER_MODELS if name in known]
 
 
+# The offered Whisper models that are already on this computer (downloaded before), so the
+# interface can say which ones work without an internet connection.
+def _downloaded_whisper_models() -> list[str]:
+    try:
+        from faster_whisper.utils import _MODELS
+        from huggingface_hub import try_to_load_from_cache
+    except Exception:
+        return []
+    found = []
+    for name in WHISPER_MODELS:
+        repository = _MODELS.get(name)
+        try:
+            if repository and isinstance(try_to_load_from_cache(repository, "model.bin"), str):
+                found.append(name)
+        except Exception:
+            continue
+    return found
+
+
 # Tells the Settings page whether transcription is installed and which models can be chosen.
 @router.get("/whisper")
 async def whisper_models():
@@ -93,6 +112,7 @@ async def whisper_models():
     return {
         "installed": usable is not None,
         "models": usable or [],
+        "downloaded": await asyncio.to_thread(_downloaded_whisper_models) if usable else [],
         # Speaker turns need one more library; older installations of the extension lack it.
         "speaker_labels": usable is not None
         and await asyncio.to_thread(speaker_labels_installed),
