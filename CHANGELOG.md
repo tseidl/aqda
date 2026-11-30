@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.9.0
+
+### New features
+- **Transcripts with speakers and times** — say how many people speak in a recording and the
+  transcript gets one paragraph per speaker turn. Every paragraph shows when it starts; a
+  click plays the recording from there, and the player stays in view while you scroll. Name
+  the speakers ("Interviewer", "Respondent") under the player: the names sit beside the text,
+  so renaming never moves a coded passage. Finding the speakers also runs on your own
+  computer, without an account or key. See the new guide
+  [Transcribing recordings](https://github.com/tseidl/aqda/blob/main/docs/transcription.md).
+- **Choice of Whisper model** — above the Transcribe button and in Settings: `tiny`, `base`
+  (still the default), `small`, `medium`, `large-v3-turbo` and `large-v3`. Until now every
+  recording was transcribed with `base`, which makes many mistakes outside English.
+- **Transcribe again** — a recording can get a new transcript, for example with a larger model.
+  AQDA says how many coded passages on the old transcript will be removed, asks first, makes
+  a backup, and keeps memos on passages with a note quoting the passage.
+- **Finding codes** — the Codes tab has a "Find a code…" box and an A–Z button (a view; your
+  own order is kept). In the window for coding a passage, the box for narrowing the list is
+  always there; Enter applies the first match, and if nothing matches, the typed text becomes
+  the name of a new code.
+
+### Improvements
+- **One order for codes everywhere** — the window for coding a passage and the code dropdowns
+  list codes as the Codes tab does, child codes indented under their parent. Names are sorted
+  without regard to capital letters or accents ("Ärger" next to "anger", not after "Zorn").
+- **A new code goes to the end of a hand-made order** — instead of somewhere near the top.
+- **Clear messages when transcription fails** — including what to do about it.
+
+### Bug fixes
+- **Transcription failed on fresh installations** — since the end of September 2026, installing
+  the audio extension brought an audio library (PyAV 19) that the transcription cannot work
+  with, so every transcription failed without a clear message. The extension now installs a
+  version that works. To repair an existing installation, run
+  `pipx runpip aqda install "av<19"` and start AQDA again.
+- **Pressing Enter in the empty filter of the coding window no longer applies the first code
+  in the list.**
+
+### Updating
+- To get speaker turns in an installation that already has the audio extension, run
+  `pipx runpip aqda install sherpa-onnx` once and start AQDA again.
+- Collaborators on 0.8.0 or older can open projects from 0.9.0, but their AQDA drops the times
+  and speakers of transcripts when it passes a project on; the text and codings are kept.
+
 ## 0.8.0
 
 ### New features
