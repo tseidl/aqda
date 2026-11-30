@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.9.1
+
+Fixes for the transcription and code-finding features of 0.9.0, found in a review on the day
+of its release. If you installed 0.9.0, please update.
+
+### Bug fixes
+- **A second transcription could remove coded passages** — if a recording was transcribed
+  twice at the same time (for example after reloading the page during a long transcription),
+  the one that finished later replaced the transcript and removed what had been coded on it
+  in the meantime. A recording that is being transcribed can no longer be started again, and
+  a finished transcript never replaces an existing one unless you asked for that.
+- **"Transcribe again" removed codings in the code trash without saying so** — passages whose
+  code was in the trash (or whose model run was removed) could still be restored, but a new
+  transcript deleted them for good, without a backup, while the confirmation said "Nothing is
+  coded". They are now counted in the confirmation, and a backup is made.
+- **Short interjections went to the wrong speaker** — a very short sentence ("Mhm.") inside a
+  long turn could be given to another speaker.
+- **Times beside a transcript sat half a line too high in Safari.**
+- **Renaming two speakers in quick succession** (Tab from one field to the next) could undo
+  the first name.
+- **The Whisper model shown was not always the one used** — the model picked above the
+  Transcribe button now goes along with the transcription itself.
+- **New codes made while coding a passage were always violet** — they now get the next colour
+  of your colour scheme, like codes made in the Codes tab. Pressing Enter twice no longer
+  makes two codes, and a name typed for one passage is no longer offered for the next.
+- **"Transcribe again" failed on a transcript with speakers** when the installation lacks the
+  part that finds speaker turns; it now transcribes without them.
+- **Moving a code next to one whose parent is in the trash failed.**
+- **The box for finding codes could disappear** while still filtering the list.
+- **Choices and messages carried over** from one recording to the next one opened.
+- **The analysis export (.json) held a transcript's times and speakers as text** instead of
+  as data.
+
+### Improvements
+- **The models for speaker turns are downloaded before Whisper starts**, so a missing internet
+  connection is noticed at once and not after a long transcription.
+- **Recordings are transcribed one at a time**; a second one waits its turn.
+- **A shared project is not updated from a collaborator while one of its recordings is being
+  transcribed**; the exchange continues on its own afterwards.
+- **Finding codes ignores accents** — typing "arger" finds "Ärger".
+
 ## 0.9.0
 
 ### New features
