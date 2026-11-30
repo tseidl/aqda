@@ -9,6 +9,7 @@ from pydantic import BaseModel
 
 from aqda import db as db_module
 from aqda.db import get_db, touch_project
+from aqda.services.coding_runs import next_code_color
 from aqda.services.coding_fields import field_answers_by_id, find_duplicate_coding
 
 router = APIRouter()
@@ -21,7 +22,8 @@ class CodeCreate(BaseModel):
     name: str
     parent_id: int | None = None
     description: str = ""
-    color: str = "#6366f1"
+    # Without a colour the code gets the next one of the chosen colour scheme.
+    color: str | None = None
 
 
 class CodeUpdate(BaseModel):
@@ -99,10 +101,11 @@ async def create_code(data: CodeCreate):
             )
         ).fetchone()
         sort_order = last["position"] + 1 if last["position"] > 0 else 0
+        color = data.color or await next_code_color(db, data.project_id)
         cursor = await db.execute(
             "INSERT INTO code (project_id, parent_id, name, description, color, sort_order) "
             "VALUES (?, ?, ?, ?, ?, ?)",
-            (data.project_id, data.parent_id, data.name, data.description, data.color,
+            (data.project_id, data.parent_id, data.name, data.description, color,
              sort_order),
         )
         await touch_project(db, data.project_id)

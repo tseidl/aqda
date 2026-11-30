@@ -530,7 +530,7 @@ export function SettingsPage() {
             {someModelsNeedUpdate(whisper) && (
               <p className="text-xs text-amber-700">
                 The installed transcription extension is too old for some models. To update it, run{' '}
-                <code className="bg-amber-50 px-1 py-0.5 rounded">pipx runpip aqda install --upgrade faster-whisper</code>{' '}
+                <code className="bg-amber-50 px-1 py-0.5 rounded">pipx runpip aqda install --upgrade faster-whisper "av&lt;19"</code>{' '}
                 in a terminal and start AQDA again.
               </p>
             )}

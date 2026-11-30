@@ -586,45 +586,56 @@ export function CodeTree({ projectId, codes, codeSort, onCodeSortChange, memos, 
     // Can't drop a code into itself or its own subtree (server also rejects cycles).
     if (targetId != null && (!target || isInSubtree(codes, targetId, draggedId))) return;
 
+    // A code restored while its parent is still in the trash is shown at the top level;
+    // for placing codes it counts as a top-level code.
+    const ids = new Set(codes.map((c) => c.id));
+    const parentOf = (c: Code): number | null =>
+      c.parent_id != null && ids.has(c.parent_id) ? c.parent_id : null;
+
     const newParent: number | null =
-      pos === 'inside' ? (target ? target.id : null) : target ? (target.parent_id ?? null) : null;
-
-    // Sorted by name, a code's place among its siblings is not the researcher's to choose:
-    // dragging only moves it under another code (or to the top level).
-    if (codeSort === 'name') {
-      if ((dragged.parent_id ?? null) !== newParent) {
-        await codesApi.update(dragged.id, { parent_id: newParent });
-        queryClient.invalidateQueries({ queryKey: ['codes', projectId] });
-      }
-      return;
-    }
-
-    // Destination siblings in current display order, excluding the dragged code.
+      pos === 'inside' ? (target ? target.id : null) : target ? parentOf(target) : null;
     const siblings = codes
-      .filter((c) => (c.parent_id ?? null) === newParent && c.id !== draggedId)
+      .filter((c) => parentOf(c) === newParent && c.id !== draggedId)
       .sort((a, b) => compareSiblings(a, b, 'manual'));
 
-    let insertIdx = siblings.length;
-    if (pos !== 'inside' && target) {
-      const ti = siblings.findIndex((c) => c.id === target.id);
-      if (ti >= 0) insertIdx = pos === 'before' ? ti : ti + 1;
-    }
-    const ordered = [...siblings.slice(0, insertIdx), dragged, ...siblings.slice(insertIdx)];
-
-    // Persist only what changed: the dragged code's parent, plus any shifted sort_order.
     const updates: Promise<unknown>[] = [];
-    ordered.forEach((c, idx) => {
-      const parentChanged = c.id === draggedId && (c.parent_id ?? null) !== newParent;
-      const orderChanged = c.sort_order !== idx;
-      if (parentChanged || orderChanged) {
-        const payload: Partial<Code> = { sort_order: idx };
-        if (c.id === draggedId) payload.parent_id = newParent;
-        updates.push(codesApi.update(c.id, payload));
+    if (codeSort === 'name') {
+      // Sorted by name, a code's place among its siblings is not the researcher's to
+      // choose: dragging only moves it under another code (or to the top level). It joins
+      // the end of siblings that have an own order, as a new code would.
+      if ((dragged.parent_id ?? null) !== newParent) {
+        const last = Math.max(0, ...siblings.map((c) => c.sort_order));
+        updates.push(codesApi.update(dragged.id, { parent_id: newParent, sort_order: last > 0 ? last + 1 : 0 }));
       }
-    });
+    } else {
+      // Destination siblings in current display order, with the dragged code put in.
+      let insertIdx = siblings.length;
+      if (pos !== 'inside' && target) {
+        const ti = siblings.findIndex((c) => c.id === target.id);
+        if (ti >= 0) insertIdx = pos === 'before' ? ti : ti + 1;
+      }
+      const ordered = [...siblings.slice(0, insertIdx), dragged, ...siblings.slice(insertIdx)];
+
+      // Persist only what changed: the dragged code's parent, plus any shifted sort_order.
+      ordered.forEach((c, idx) => {
+        const parentChanged = c.id === draggedId && (c.parent_id ?? null) !== newParent;
+        const orderChanged = c.sort_order !== idx;
+        if (parentChanged || orderChanged) {
+          const payload: Partial<Code> = { sort_order: idx };
+          if (c.id === draggedId) payload.parent_id = newParent;
+          updates.push(codesApi.update(c.id, payload));
+        }
+      });
+    }
     if (updates.length) {
-      await Promise.all(updates);
-      queryClient.invalidateQueries({ queryKey: ['codes', projectId] });
+      try {
+        await Promise.all(updates);
+      } catch (error) {
+        alert(error instanceof Error ? error.message.replace(/^\d{3}:\s*/, '') : 'Could not move the code.');
+      } finally {
+        // Also after a failure: some of the changes may have been saved.
+        queryClient.invalidateQueries({ queryKey: ['codes', projectId] });
+      }
     }
   };
 
@@ -689,7 +700,7 @@ export function CodeTree({ projectId, codes, codeSort, onCodeSortChange, memos, 
             </button>
           </div>
         </div>
-        {codes.length > 0 && (
+        {(codes.length > 0 || filtering) && (
           <div className="relative mx-2 mb-2">
             <Search size={12} className="absolute left-2 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none" />
             <input

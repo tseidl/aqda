@@ -35,3 +35,28 @@ async def test_new_code_goes_to_the_end_of_an_own_order(tmp_path, use_data_dir):
             codes.CodeCreate(project_id=project, name=name, parent_id=created["Emotions"])
         )
         assert child["sort_order"] == 0
+
+
+# A code made without a colour (the window for coding a passage does that) gets the next
+# colour of the chosen colour scheme, not always the same one.
+@pytest.mark.asyncio
+async def test_a_code_without_a_colour_gets_the_next_of_the_scheme(tmp_path, use_data_dir):
+    from aqda.routers import settings
+    from aqda.services.coding_runs import CODE_COLOR_SCHEMES
+
+    use_data_dir(tmp_path / "colours")
+    await db_module.init_db()
+    project = (await projects.create_project(projects.ProjectCreate(name="Colours")))["id"]
+    await settings.update_settings(
+        [settings.SettingUpdate(key="color_scheme", value="Color-blind safe")]
+    )
+    scheme = CODE_COLOR_SCHEMES["Color-blind safe"]
+    made = [
+        (await codes.create_code(codes.CodeCreate(project_id=project, name=name)))["color"]
+        for name in ["One", "Two", "Three"]
+    ]
+    assert made == scheme[:3]
+    chosen = await codes.create_code(
+        codes.CodeCreate(project_id=project, name="Four", color="#123456")
+    )
+    assert chosen["color"] == "#123456"

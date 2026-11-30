@@ -599,6 +599,12 @@ async def export_json(project_id: int):
     docs_meta = []
     for document in documents:
         metadata = {key: value for key, value in document.items() if key != "content"}
+        # Times and speakers of a transcript are stored as JSON text; export them as data.
+        if metadata.get("transcript_info"):
+            try:
+                metadata["transcript_info"] = json.loads(metadata["transcript_info"])
+            except ValueError:
+                metadata["transcript_info"] = None
         metadata["variables"] = variables.get(document["id"], {})
         docs_meta.append(metadata)
 

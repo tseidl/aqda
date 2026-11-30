@@ -149,3 +149,89 @@ async def test_transcript_times_survive_export_and_import(tmp_path, use_data_dir
     copies = await documents.list_documents(imported)
     assert len(copies) == 1
     assert (await documents.get_document(copies[0]["id"]))["transcript_info"] == original
+
+
+# A sentence without duration ("Mhm.") inside a long turn belongs to that turn, not to a
+# short turn of someone else that happens to start close by.
+def test_a_sentence_without_duration_stays_with_the_turn_it_lies_in():
+    units = [t.Unit(5.0, 5.0, "Yes."), t.Unit(30.0, 30.0, "Later.")]
+    t.assign_speakers(units, [(0.0, 20.0, 0), (5.2, 5.8, 1), (22.0, 25.0, 1)])
+    assert [u.speaker for u in units] == [0, 1]
+
+
+# Something that is not the expected archive (a cut-off download, a network's login page)
+# is refused with the message for speaker models, and nothing is kept.
+def test_a_broken_archive_is_refused(tmp_path, monkeypatch):
+    class Response:
+        content = b"<html>Please log in</html>"
+
+        def raise_for_status(self):
+            pass
+
+    monkeypatch.setattr(t.httpx, "get", lambda *args, **kwargs: Response())
+    monkeypatch.setattr(t, "SPEAKER_MODELS", {"segmentation.onnx": {
+        "url": "https://example.invalid/models.tar.bz2", "member": "folder/model.onnx",
+        "sha256": "0" * 64,
+    }})
+    with pytest.raises(t.TranscriptionError):
+        t.ensure_speaker_models(tmp_path / "models")
+    assert list((tmp_path / "models").iterdir()) == []
+
+
+# The speaker models are fetched before Whisper starts: without them (no internet on first
+# use) a long transcription would be thrown away at the end.
+def test_speaker_models_are_fetched_before_whisper_runs(tmp_path, monkeypatch):
+    import sys
+    import types
+
+    started = []
+
+    class WhisperModel:
+        def __init__(self, name, **kwargs):
+            started.append(name)
+
+    module = types.ModuleType("faster_whisper")
+    module.WhisperModel = WhisperModel
+    monkeypatch.setitem(sys.modules, "faster_whisper", module)
+    monkeypatch.setattr(t, "speaker_labels_installed", lambda: True)
+
+    def no_internet(folder):
+        raise t.TranscriptionError("The models for speaker turns could not be downloaded")
+
+    monkeypatch.setattr(t, "ensure_speaker_models", no_internet)
+    with pytest.raises(t.TranscriptionError):
+        t.transcribe_recording("recording.wav", "base", 2, tmp_path / "models")
+    assert started == []
+
+
+# While a recording is transcribed, its project is not replaced by a collaborator's version:
+# that would re-create the recording under a new ID and the transcript would have no place.
+@pytest.mark.asyncio
+async def test_a_project_is_not_replaced_while_a_recording_is_transcribed(tmp_path, use_data_dir):
+    from aqda.services import shared_projects
+
+    use_data_dir(tmp_path / "busy")
+    await db_module.init_db()
+    project = (await projects.create_project(projects.ProjectCreate(name="Audio")))["id"]
+    db = await db_module.get_db()
+    try:
+        await db.execute(
+            "UPDATE project SET shared_folder=? WHERE id=?", (str(tmp_path / "shared"), project)
+        )
+        await db.commit()
+    finally:
+        await db.close()
+
+    assert not t.transcription_in_progress(project)
+    with t.transcription_running(project):
+        with t.transcription_running(project):
+            pass
+        assert t.transcription_in_progress(project)  # the outer one is still going
+        with pytest.raises(HTTPException) as refused:
+            t.refuse_while_transcribing([project], "replace the contents of “Audio”")
+        assert refused.value.status_code == 409
+        # The background exchange with the shared folder skips the project for now.
+        result = await shared_projects._sync_project(project)
+        assert result["paused_for_transcription"] is True
+    assert not t.transcription_in_progress(project)
+    t.refuse_while_transcribing([project], "replace the contents of “Audio”")

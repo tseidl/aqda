@@ -1,7 +1,7 @@
 import { useState, useRef, useCallback, useMemo, useEffect, useLayoutEffect } from 'react';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { X, Tag, Sparkles, ChevronDown, ChevronRight, ChevronUp, Plus, Trash2, Loader2, StickyNote, EyeOff, Search, Check, RotateCcw, Minus as MinusIcon, Plus as PlusIcon } from 'lucide-react';
-import { codes as codesApi, codings as codingsApi, documents as docsApi, type Document, type Coding, type Code, type Memo } from '../api';
+import { codes as codesApi, codings as codingsApi, documents as docsApi, settings as settingsApi, type Document, type Coding, type Code, type Memo } from '../api';
 import { MentionTextarea } from './MentionTextarea';
 import { CodingAnswers, CodingFieldsForm } from './CodingFieldsForm';
 import { ActionError, invalidateAnswers, readableError, useCodingFieldsState } from './codingFields';
@@ -195,7 +195,9 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
   const [newVarKey, setNewVarKey] = useState('');
   const [newVarValue, setNewVarValue] = useState('');
   const [showAddVar, setShowAddVar] = useState(false);
-  const [transcribing, setTranscribing] = useState(false);
+  // Recordings whose transcription this window started and that have not come back yet.
+  const [transcribingIds, setTranscribingIds] = useState<Set<number>>(new Set());
+  const transcribing = transcribingIds.has(doc.id);
   const [transcribeError, setTranscribeError] = useState<string | null>(null);
   const [editingTag, setEditingTag] = useState(false);
   const [tagValue, setTagValue] = useState('');
@@ -258,9 +260,28 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
   });
 
   // "Transcribe again": what the new transcript would cost, shown for confirmation.
-  const [redoImpact, setRedoImpact] = useState<{ coding_count: number; memo_count: number } | null>(null);
-  // The question belongs to one recording; opening another document withdraws it.
-  useEffect(() => { setRedoImpact(null); setTranscribeError(null); }, [doc.id]);
+  const [redoImpact, setRedoImpact] = useState<{ coding_count: number; trashed_coding_count: number; memo_count: number } | null>(null);
+  // How many people speak in the recording about to be transcribed (1: speakers unmarked),
+  // and the Whisper model picked for it (null: the one from Settings).
+  const [speakerCount, setSpeakerCount] = useState(1);
+  const [chosenModel, setChosenModel] = useState<string | null>(null);
+  // These choices and the question belong to one recording; opening another document
+  // withdraws them. A transcription that is still running reports back only to its own.
+  const shownDocId = useRef(doc.id);
+  useEffect(() => {
+    shownDocId.current = doc.id;
+    setRedoImpact(null);
+    setTranscribeError(null);
+    setSpeakerCount(1);
+    setChosenModel(null);
+  }, [doc.id]);
+  // An installation without the library for speaker turns transcribes without them.
+  const { data: whisperStatus } = useQuery({
+    queryKey: ['whisper-models'],
+    queryFn: settingsApi.whisper,
+    enabled: doc.source_type === 'audio',
+  });
+  const canMarkSpeakers = whisperStatus?.speaker_labels !== false;
   const askTranscribeAgain = async () => {
     setTranscribeError(null);
     // Start from the number of speakers the current transcript has, so that a new
@@ -273,28 +294,39 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
     }
   };
 
-  // How many people speak in the recording about to be transcribed (1: speakers unmarked).
-  const [speakerCount, setSpeakerCount] = useState(1);
   const handleTranscribe = async (replace = false) => {
-    setTranscribing(true);
+    const id = doc.id;
+    const projectId = doc.project_id;
+    setTranscribingIds((current) => new Set(current).add(id));
     setTranscribeError(null);
     try {
-      await docsApi.transcribe(doc.id, { replace, speakers: speakerCount >= 2 ? speakerCount : 0 });
-      setRedoImpact(null);
-      queryClient.invalidateQueries({ queryKey: ['document', doc.id] });
-      queryClient.invalidateQueries({ queryKey: ['documents', doc.project_id] });
+      await docsApi.transcribe(id, {
+        replace,
+        speakers: canMarkSpeakers && speakerCount >= 2 ? speakerCount : 0,
+        model: chosenModel ?? undefined,
+      });
+      if (shownDocId.current === id) setRedoImpact(null);
+      queryClient.invalidateQueries({ queryKey: ['document', id] });
+      queryClient.invalidateQueries({ queryKey: ['documents', projectId] });
       if (replace) {
         // Codings on the old transcript are gone and passage memos were unlinked.
         queryClient.invalidateQueries({ queryKey: ['codings'] });
-        queryClient.invalidateQueries({ queryKey: ['codes', doc.project_id] });
-        queryClient.invalidateQueries({ queryKey: ['memos', doc.project_id] });
+        queryClient.invalidateQueries({ queryKey: ['codes', projectId] });
+        queryClient.invalidateQueries({ queryKey: ['memos', projectId] });
       }
     } catch (err) {
-      setTranscribeError(
-        err instanceof Error ? err.message : 'Transcription failed. Make sure faster-whisper is installed (pip install aqda[audio]).'
-      );
+      // The researcher may have opened another document in the meantime.
+      if (shownDocId.current === id) {
+        setTranscribeError(
+          err instanceof Error ? err.message.replace(/^\d{3}:\s*/, '') : 'Transcription failed. Make sure faster-whisper is installed (pip install aqda[audio]).'
+        );
+      }
     } finally {
-      setTranscribing(false);
+      setTranscribingIds((current) => {
+        const next = new Set(current);
+        next.delete(id);
+        return next;
+      });
     }
   };
 
@@ -647,7 +679,15 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
   }, [codings, passageMemos, codeableText, offsetIndex, closeMemoDraft]);
 
   // The popup's code filter and any earlier error start empty for every new selection.
-  useEffect(() => { setCodeFilter(''); setNewCodeError(null); setPendingCode(null); }, [selection]);
+  // So does the form for a new code: a name typed for one passage is not offered for the next.
+  useEffect(() => {
+    setCodeFilter('');
+    setNewCodeError(null);
+    setPendingCode(null);
+    setShowNewCodeInput(false);
+    setNewCodeName('');
+    setNewCodeDesc('');
+  }, [selection]);
 
   // Keep the passage marked while its popup is open: focusing the popup's fields removes the
   // browser's own selection. A CSS highlight paints the range without changing the text.
@@ -745,10 +785,14 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
   }, [selection, onAddMemo, memoDraft, doc.id]);
 
   // Create a new code (with optional definition) and apply it to the selection
+  // A second Enter or click while the first request is under way must not make a second code.
+  const creatingCode = useRef(false);
   const createNewCode = useCallback(async () => {
-    if (!newCodeName.trim()) return;
+    if (!newCodeName.trim() || creatingCode.current) return;
     let newCode: Code;
+    creatingCode.current = true;
     try {
+      // Without a colour the server gives the next one of the chosen colour scheme.
       newCode = await codesApi.create({
         project_id: doc.project_id,
         name: newCodeName.trim(),
@@ -757,6 +801,8 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
     } catch (error) {
       setNewCodeError(error instanceof Error ? error.message.replace(/^\d{3}:\s*/, '') : String(error));
       return;
+    } finally {
+      creatingCode.current = false;
     }
     setNewCodeError(null);
     queryClient.invalidateQueries({ queryKey: ['codes', doc.project_id] });
@@ -781,8 +827,11 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
       const base = wrap.getBoundingClientRect().top;
       const marks: MarginMark[] = [];
       transcriptInfo.paragraphs.forEach((paragraph, i) => {
+        // The box of the paragraph's first letter. Safari also reports an empty box at the
+        // end of the line before, so the letter's box is the last one, not the union.
         const at = codePointToUtf16(offsetIndex, paragraph.start);
-        const first = rangeFromOffsets(root, at, at + 1)?.getBoundingClientRect();
+        const boxes = rangeFromOffsets(root, at, codePointToUtf16(offsetIndex, paragraph.start + 1))?.getClientRects();
+        const first = boxes && boxes.length > 0 ? boxes[boxes.length - 1] : null;
         if (!first) return;
         const previous = i > 0 ? transcriptInfo.paragraphs[i - 1].speaker : null;
         const named = paragraph.speaker !== null && (i === 0 || paragraph.speaker !== previous);
@@ -1137,7 +1186,7 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
             <div className="px-4 pb-3 border-b border-gray-200 bg-white">
               {!doc.transcript && (
                 <div className="mt-1">
-                  <TranscribeModelChoice disabled={transcribing} speakers={speakerCount} onSpeakersChange={setSpeakerCount} />
+                  <TranscribeModelChoice disabled={transcribing} model={chosenModel} onModelChange={setChosenModel} speakers={speakerCount} onSpeakersChange={setSpeakerCount} />
                   <button
                     onClick={() => handleTranscribe()}
                     disabled={transcribing}
@@ -1178,6 +1227,7 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
                     </button>
                     {transcriptInfo && transcriptInfo.speakers.length > 0 && (
                       <SpeakerNames
+                        key={doc.id}
                         names={transcriptInfo.speakers}
                         onRename={async (names) => {
                           await docsApi.renameSpeakers(doc.id, names);
@@ -1192,7 +1242,7 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
               {doc.transcript && redoImpact && (
                 <div className="mt-3 p-3 border border-amber-200 bg-amber-50/60 rounded-md" data-transcribe-again>
                   <p className="text-sm font-medium text-gray-800 mb-2">Transcribe again</p>
-                  <TranscribeModelChoice disabled={transcribing} speakers={speakerCount} onSpeakersChange={setSpeakerCount} />
+                  <TranscribeModelChoice disabled={transcribing} model={chosenModel} onModelChange={setChosenModel} speakers={speakerCount} onSpeakersChange={setSpeakerCount} />
                   <p className="text-xs text-gray-700">
                     The new transcript replaces the current one.{' '}
                     {redoImpact.coding_count > 0 && (
@@ -1208,7 +1258,12 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
                         {redoImpact.memo_count} memo{redoImpact.memo_count === 1 ? '' : 's'} on passages {redoImpact.memo_count === 1 ? 'is' : 'are'} kept with the recording, with a note quoting the passage.{' '}
                       </>
                     )}
-                    {redoImpact.coding_count + redoImpact.memo_count > 0
+                    {redoImpact.trashed_coding_count > 0 && (
+                      <>
+                        {redoImpact.trashed_coding_count} removed coded passage{redoImpact.trashed_coding_count === 1 ? '' : 's'} that could still be restored (from the code trash or a removed model run) will be gone for good.{' '}
+                      </>
+                    )}
+                    {redoImpact.coding_count + redoImpact.trashed_coding_count + redoImpact.memo_count > 0
                       ? 'AQDA makes a backup first. This cannot be undone inside AQDA.'
                       : 'Nothing is coded on this transcript yet.'}
                   </p>

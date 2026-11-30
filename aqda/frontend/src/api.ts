@@ -593,9 +593,10 @@ export const documents = {
       method: 'DELETE',
     }),
   /** Transcribe a recording. One that already has a transcript needs `replace`. */
-  transcribe: (id: number, options: { replace?: boolean; speakers?: number } = {}) =>
+  transcribe: (id: number, options: { replace?: boolean; speakers?: number; model?: string } = {}) =>
     request<Document>(
-      `/documents/${id}/transcribe?replace=${options.replace ? 'true' : 'false'}&speakers=${options.speakers ?? 0}`,
+      `/documents/${id}/transcribe?replace=${options.replace ? 'true' : 'false'}&speakers=${options.speakers ?? 0}`
+        + (options.model ? `&model=${encodeURIComponent(options.model)}` : ''),
       { method: 'POST' },
     ),
   /** Name the speakers of a transcript; the text and the codings on it do not change. */
@@ -603,7 +604,7 @@ export const documents = {
     request<Document>(`/documents/${id}/transcript-speakers`, { method: 'PUT', body: JSON.stringify({ names }) }),
   /** What transcribing again would remove (codings) and unlink (passage memos). */
   transcribeImpact: (id: number) =>
-    request<{ has_transcript: boolean; coding_count: number; memo_count: number }>(`/documents/${id}/transcribe-impact`),
+    request<{ has_transcript: boolean; coding_count: number; trashed_coding_count: number; memo_count: number }>(`/documents/${id}/transcribe-impact`),
 };
 
 export const codes = {

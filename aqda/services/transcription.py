@@ -15,10 +15,18 @@ import hashlib
 import io
 import re
 import tarfile
+import tempfile
+import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
+from fastapi import HTTPException
+
+# Whisper models offered for transcription, smallest first. faster-whisper downloads a model
+# the first time it is used. The interface lists the same names (whisperModels.ts).
+WHISPER_MODELS = ["tiny", "base", "small", "medium", "large-v3-turbo", "large-v3"]
 
 # A paragraph that has run this long ends at the next sentence end, so that a long answer
 # gets more than one time in the margin. The continuation keeps its speaker.
@@ -53,6 +61,41 @@ SPEAKER_MODELS = {
 
 class TranscriptionError(Exception):
     """A failure the researcher can do something about; the message is shown as it is."""
+
+
+# Projects with a transcription under way (project ID -> how many). A collaborator's version
+# re-creates every document under a new ID, so a transcript finished after that would have
+# nowhere to go: shared-folder sync and imports that replace the project wait or refuse.
+_BUSY_PROJECTS: dict[int, int] = {}
+
+
+@contextmanager
+def transcription_running(project_id: int):
+    """Mark a project as having a transcription under way for as long as the block runs."""
+    _BUSY_PROJECTS[project_id] = _BUSY_PROJECTS.get(project_id, 0) + 1
+    try:
+        yield
+    finally:
+        left = _BUSY_PROJECTS.get(project_id, 1) - 1
+        if left > 0:
+            _BUSY_PROJECTS[project_id] = left
+        else:
+            _BUSY_PROJECTS.pop(project_id, None)
+
+
+# Whether a recording of this project is being transcribed right now.
+def transcription_in_progress(project_id: int) -> bool:
+    return _BUSY_PROJECTS.get(project_id, 0) > 0
+
+
+# Refuse ``action`` (e.g. "replace the contents of …") while a recording is being transcribed.
+def refuse_while_transcribing(project_ids, action: str) -> None:
+    if any(transcription_in_progress(project_id) for project_id in project_ids):
+        raise HTTPException(
+            409,
+            f"AQDA cannot {action} while a recording in it is being transcribed. "
+            "Try again when the transcript is there.",
+        )
 
 
 @dataclass
@@ -109,10 +152,18 @@ def assign_speakers(units: list[Unit], turns: list[tuple[float, float, int]]) ->
         if share:
             unit.speaker = max(sorted(share), key=lambda speaker: share[speaker])
             continue
+        # No overlap: a sentence without duration ("Mhm.") or one between two turns. The
+        # turn it lies in wins (distance 0), else the turn that starts or ends nearest.
         middle = (unit.start + unit.end) / 2
-        unit.speaker = min(
-            turns, key=lambda turn: min(abs(middle - turn[0]), abs(middle - turn[1]))
-        )[2]
+        unit.speaker = min(turns, key=lambda turn: _distance(middle, turn))[2]
+
+
+# How far a moment is from a turn: 0 inside it, else the gap to its nearer end.
+def _distance(moment: float, turn: tuple[float, float, int]) -> float:
+    start, end, _ = turn
+    if start <= moment <= end:
+        return 0.0
+    return min(abs(moment - start), abs(moment - end))
 
 
 # Number the speakers in the order they are first heard, so "Speaker 1" opens the recording.
@@ -167,18 +218,28 @@ def transcript_info(model: str, speaker_count: int, paragraphs: list[dict]) -> d
     }
 
 
-# Whether speaker turns can be found on this installation.
+# Whether speaker turns can be found on this installation. A library that is installed but
+# cannot be loaded (a broken or mismatched build) counts as missing.
 def speaker_labels_installed() -> bool:
     try:
         import sherpa_onnx  # noqa: F401
-    except ImportError:
+    except Exception:
         return False
     return True
+
+
+# Only one download of the speaker models at a time.
+_MODEL_DOWNLOAD = threading.Lock()
 
 
 # Make sure both speaker models are in `folder`, downloading what is missing. A file that
 # does not match its fingerprint is refused and not kept.
 def ensure_speaker_models(folder: Path) -> dict[str, Path]:
+    with _MODEL_DOWNLOAD:
+        return _ensure_speaker_models(folder)
+
+
+def _ensure_speaker_models(folder: Path) -> dict[str, Path]:
     folder.mkdir(parents=True, exist_ok=True)
     paths = {}
     for name, source in SPEAKER_MODELS.items():
@@ -196,17 +257,22 @@ def ensure_speaker_models(folder: Path) -> dict[str, Path]:
             )
         data = response.content
         if source["member"]:
-            with tarfile.open(fileobj=io.BytesIO(data), mode="r:bz2") as archive:
-                member = archive.extractfile(source["member"])
-                data = member.read() if member else b""
+            # A cut-off download or a login page of a network is not an archive.
+            try:
+                with tarfile.open(fileobj=io.BytesIO(data), mode="r:bz2") as archive:
+                    member = archive.extractfile(source["member"])
+                    data = member.read() if member else b""
+            except (tarfile.TarError, EOFError, KeyError, OSError):
+                data = b""
         if _sha256(data) != source["sha256"]:
             raise TranscriptionError(
                 "A downloaded model for speaker turns is not the file AQDA expects, so it "
                 "was not used. Transcribe without speakers, or try again later."
             )
-        partial = path.with_suffix(".part")
-        partial.write_bytes(data)
-        partial.replace(path)
+        # Written under a name of its own and then moved, so a file is never half there.
+        with tempfile.NamedTemporaryFile(dir=folder, suffix=".part", delete=False) as partial:
+            partial.write(data)
+        Path(partial.name).replace(path)
     return paths
 
 
@@ -255,6 +321,9 @@ def transcribe_recording(
             "Speaker turns need an addition to the transcription extension. To install it, "
             "run pipx runpip aqda install sherpa-onnx in a terminal and start AQDA again."
         )
+    # Fetch the speaker models first: without them (no internet on first use) the whole
+    # transcription would be thrown away at the end.
+    speaker_models = ensure_speaker_models(models_folder) if with_speakers else {}
     model = WhisperModel(model_name, device="cpu", compute_type="int8")
     # Word times are only needed to cut sentences for the speaker step; they cost time.
     segments, _info = model.transcribe(audio_path, word_timestamps=with_speakers)
@@ -273,7 +342,7 @@ def transcribe_recording(
 
     speaker_count = 0
     if with_speakers and units:
-        turns = speaker_turns(audio_path, speakers, ensure_speaker_models(models_folder))
+        turns = speaker_turns(audio_path, speakers, speaker_models)
         assign_speakers(units, turns)
         speaker_count = number_by_appearance(units)
     text, paragraphs = build_transcript(units)

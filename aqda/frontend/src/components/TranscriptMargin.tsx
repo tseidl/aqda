@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Play } from 'lucide-react';
 
 /** A paragraph's entry beside the transcript: where it sits, when it starts, who speaks. */
@@ -54,19 +54,36 @@ export function TranscriptMargin({ marks, onPlay }: { marks: MarginMark[]; onPla
 export function SpeakerNames({ names, onRename }: { names: string[]; onRename: (names: string[]) => Promise<unknown> }) {
   const [drafts, setDrafts] = useState<Record<number, string>>({});
   const [error, setError] = useState<string | null>(null);
+  // Renaming sends all names. Two fields changed in quick succession (Tab from one to the
+  // next) must not undo each other: each save starts from the names of the save before it,
+  // not from the list on screen, which is refreshed a moment later, and saves go one by one.
+  const latest = useRef(names);
+  const pending = useRef(0);
+  const queue = useRef<Promise<unknown>>(Promise.resolve());
+  useEffect(() => {
+    if (pending.current === 0) latest.current = names;
+  }, [names]);
 
-  const save = async (index: number) => {
+  const dropDraft = (index: number) =>
+    setDrafts((current) => { const next = { ...current }; delete next[index]; return next; });
+
+  const save = (index: number) => {
     const draft = drafts[index];
     if (draft === undefined) return;
     const name = draft.trim();
-    setDrafts((current) => { const next = { ...current }; delete next[index]; return next; });
-    if (!name || name === names[index]) return;
-    try {
-      await onRename(names.map((old, i) => (i === index ? name : old)));
-      setError(null);
-    } catch {
-      setError('Could not save the name.');
-    }
+    if (!name || name === latest.current[index]) { dropDraft(index); return; }
+    const before = latest.current;
+    const next = before.map((old, i) => (i === index ? name : old));
+    latest.current = next;
+    pending.current += 1;
+    queue.current = queue.current
+      .then(() => onRename(next))
+      .then(
+        () => { dropDraft(index); setError(null); },
+        // The typed name stays in its field, so it can be saved again.
+        () => { latest.current = before; setError('Could not save the name.'); },
+      )
+      .finally(() => { pending.current -= 1; });
   };
 
   return (
@@ -80,7 +97,7 @@ export function SpeakerNames({ names, onRename }: { names: string[]; onRename: (
           onBlur={() => save(index)}
           onKeyDown={(e) => {
             if (e.key === 'Enter') e.currentTarget.blur();
-            if (e.key === 'Escape') setDrafts((current) => { const next = { ...current }; delete next[index]; return next; });
+            if (e.key === 'Escape') dropDraft(index);
           }}
           maxLength={60}
           aria-label={`Name of speaker ${index + 1}`}

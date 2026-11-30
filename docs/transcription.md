@@ -46,7 +46,8 @@ As an orientation: on a fast laptop (Apple M4 Max), one hour of a German intervi
 3 minutes with `base`, 8 minutes with `small` and 15 minutes with `large-v3-turbo`. Older
 computers need several times as long.
 
-The model can also be set under **Settings → Audio Transcription**.
+The model can also be set under **Settings → Audio Transcription**. Recordings are
+transcribed one at a time; if you start a second one, it waits its turn.
 
 **People speaking.** With 2 or more, AQDA also works out who speaks when and starts a new
 paragraph at every change of speaker. Give the exact number of people who speak in the

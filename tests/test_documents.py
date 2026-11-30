@@ -339,7 +339,7 @@ async def test_transcribing_again_replaces_the_transcript_and_what_pointed_into_
         "paragraphs": [{"start": 0, "end": 49, "t0": 0.0, "t1": 10.0, "speaker": None}],
     }
     assert await documents.transcribe_impact(doc_id) == {
-        "has_transcript": True, "coding_count": 0, "memo_count": 0,
+        "has_transcript": True, "coding_count": 0, "trashed_coding_count": 0, "memo_count": 0,
     }
 
     code = await codes.create_code(codes.CodeCreate(project_id=project["id"], name="Trust"))
@@ -355,7 +355,7 @@ async def test_transcribing_again_replaces_the_transcript_and_what_pointed_into_
         project_id=project["id"], document_id=doc_id, title="Whole", content="About the recording",
     ))
     assert await documents.transcribe_impact(doc_id) == {
-        "has_transcript": True, "coding_count": 1, "memo_count": 1,
+        "has_transcript": True, "coding_count": 1, "trashed_coding_count": 0, "memo_count": 1,
     }
 
     # Without the explicit request nothing happens to the transcript or the coding.
@@ -380,4 +380,126 @@ async def test_transcribing_again_replaces_the_transcript_and_what_pointed_into_
     fake_whisper(monkeypatch, ["A third transcript."])
     third = await documents.transcribe_audio(doc_id, replace=True)
     assert third["transcript"] == "A third transcript."
-    assert third["replaced"] == {"coding_count": 0, "memo_count": 0}
+    assert third["replaced"] == {"coding_count": 0, "trashed_coding_count": 0, "memo_count": 0}
+    assert third["transcript_info"]["model"] == "base"
+
+    # The model can be given with the request; an unknown one is refused.
+    fourth = await documents.transcribe_audio(doc_id, replace=True, model="small")
+    assert fourth["transcript_info"]["model"] == "small"
+    with pytest.raises(HTTPException) as unknown:
+        await documents.transcribe_audio(doc_id, replace=True, model="../path")
+    assert unknown.value.status_code == 400
+
+
+async def make_recording(project_id: int, transcript: str | None = None) -> int:
+    db = await db_module.get_db()
+    try:
+        cursor = await db.execute(
+            "INSERT INTO document (project_id, name, content, source_type, transcript) "
+            "VALUES (?, 'Recording', 'data:audio/wav;base64,AAAA', 'audio', ?)",
+            (project_id, transcript),
+        )
+        await db.commit()
+        return cursor.lastrowid
+    finally:
+        await db.close()
+
+
+# Two transcriptions of one recording at once (a reload during a long run, a second tab):
+# the one that finishes later must not replace the transcript, or remove what was coded on
+# it in the meantime, because nobody asked for a replacement.
+@pytest.mark.asyncio
+async def test_a_late_second_transcription_does_not_replace_the_first(
+    tmp_path, use_data_dir, monkeypatch
+):
+    import sqlite3
+
+    from aqda.routers import codes, codings
+    from aqda.services import transcription
+
+    use_data_dir(tmp_path / "late")
+    await db_module.init_db()
+    project = (await projects.create_project(projects.ProjectCreate(name="Audio")))["id"]
+    doc_id = await make_recording(project)
+    code = (await codes.create_code(codes.CodeCreate(project_id=project, name="Trust")))["id"]
+    fake_whisper(monkeypatch, [])
+
+    def second_request(path, model, speakers, folder):
+        # While this request was transcribing, the first one finished and was coded.
+        con = sqlite3.connect(db_module._db_path())
+        con.execute("UPDATE document SET transcript='First transcript.' WHERE id=?", (doc_id,))
+        con.execute(
+            "INSERT INTO coding (document_id, code_id, start_pos, end_pos, selected_text) "
+            "VALUES (?, ?, 0, 5, 'First')", (doc_id, code),
+        )
+        con.commit()
+        con.close()
+        return "Second transcript.", transcription.transcript_info(model, 0, [])
+
+    monkeypatch.setattr(documents, "transcribe_recording", second_request)
+    with pytest.raises(HTTPException) as refused:
+        await documents.transcribe_audio(doc_id)
+    assert refused.value.status_code == 409
+    assert (await documents.get_document(doc_id))["transcript"] == "First transcript."
+    assert len(await codings.list_codings(document_id=doc_id)) == 1
+    # Afterwards the recording is free again, and so is its project for collaborators' updates.
+    assert doc_id not in documents._TRANSCRIBING
+    assert not transcription.transcription_in_progress(project)
+
+    # A recording that is being transcribed is not started a second time.
+    other = await make_recording(project)
+    documents._TRANSCRIBING.add(other)
+    try:
+        with pytest.raises(HTTPException) as busy:
+            await documents.transcribe_audio(other)
+        assert busy.value.status_code == 409 and "already being transcribed" in busy.value.detail
+    finally:
+        documents._TRANSCRIBING.discard(other)
+
+
+# Codings in the code trash can still be restored. A new transcript ends that, so the
+# confirmation counts them and a backup is made even when nothing else is coded.
+@pytest.mark.asyncio
+async def test_replacing_a_transcript_counts_and_backs_up_codings_in_the_trash(
+    tmp_path, use_data_dir, monkeypatch
+):
+    from aqda.routers import codes, codings
+
+    use_data_dir(tmp_path / "trash")
+    await db_module.init_db()
+    project = (await projects.create_project(projects.ProjectCreate(name="Audio")))["id"]
+    doc_id = await make_recording(project, "Old transcript text.")
+    code = (await codes.create_code(codes.CodeCreate(project_id=project, name="Trust")))["id"]
+    await codings.create_coding(codings.CodingCreate(
+        document_id=doc_id, code_id=code, start_pos=0, end_pos=3, selected_text="Old",
+    ))
+    await codes.delete_code(code)
+    assert await documents.transcribe_impact(doc_id) == {
+        "has_transcript": True, "coding_count": 0, "trashed_coding_count": 1, "memo_count": 0,
+    }
+
+    fake_whisper(monkeypatch, ["A new transcript."])
+    again = await documents.transcribe_audio(doc_id, replace=True)
+    assert again["replaced"]["trashed_coding_count"] == 1
+    assert (tmp_path / "trash" / "backups" / again["replaced"]["backup"]).exists()
+
+
+# The analysis export gives a transcript's times and speakers as data, not as text to parse.
+@pytest.mark.asyncio
+async def test_json_export_holds_transcript_times_as_data(tmp_path, use_data_dir, monkeypatch):
+    import json
+
+    from aqda.routers import export
+
+    use_data_dir(tmp_path / "json")
+    await db_module.init_db()
+    project = (await projects.create_project(projects.ProjectCreate(name="Audio")))["id"]
+    doc_id = await make_recording(project)
+    fake_whisper(monkeypatch, ["One sentence.", "Another one."])
+    await documents.transcribe_audio(doc_id)
+
+    response = await export.export_json(project)
+    chunks = [chunk async for chunk in response.body_iterator]
+    body = b"".join(c if isinstance(c, bytes) else c.encode() for c in chunks)
+    info = json.loads(body)["documents"][0]["transcript_info"]
+    assert info["model"] == "base" and info["paragraphs"][0]["t0"] == 0.0

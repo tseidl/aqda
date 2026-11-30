@@ -62,17 +62,22 @@ export function codeDepths(codes: Code[]): Map<number, number> {
   return depths;
 }
 
+// Lower case without accents, so that typing "arger" finds "Ärger", as the sorting does.
+function fold(text: string): string {
+  return text.normalize('NFD').replace(/\p{Diacritic}/gu, '').toLocaleLowerCase();
+}
+
 /** Narrow a code list to the codes whose name contains the typed text. Their parents stay
  *  in the list, so a match is shown where it sits in the hierarchy; `matches` tells the two
  *  apart. Without typed text every code is kept and every code is a match. */
 export function filterCodes(codes: Code[], typed: string): { shown: Code[]; matches: Set<number> } {
-  const needle = typed.trim().toLocaleLowerCase();
+  const needle = fold(typed.trim());
   if (!needle) return { shown: codes, matches: new Set(codes.map((c) => c.id)) };
   const byId = new Map(codes.map((c) => [c.id, c]));
   const matches = new Set<number>();
   const keep = new Set<number>();
   for (const code of codes) {
-    if (!code.name.toLocaleLowerCase().includes(needle)) continue;
+    if (!fold(code.name).includes(needle)) continue;
     matches.add(code.id);
     let current: Code | undefined = code;
     while (current && !keep.has(current.id)) {

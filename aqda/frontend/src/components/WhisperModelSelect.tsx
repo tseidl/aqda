@@ -44,8 +44,12 @@ export function WhisperInstallNote({ className }: { className?: string }) {
 
 /** Shown above the Transcribe button of a recording: which model will be used, with the
  *  choice right there, because replacing a transcript later costs the codings made on it. */
-export function TranscribeModelChoice({ disabled, speakers, onSpeakersChange }: {
+export function TranscribeModelChoice({ disabled, model, onModelChange, speakers, onSpeakersChange }: {
   disabled?: boolean;
+  /** The model picked for this recording; null means the one from Settings. The pick is sent
+   *  with the transcription itself, so what is shown here is what is used. */
+  model: string | null;
+  onModelChange: (model: string) => void;
   /** How many people speak in the recording; 1 means no speaker turns. */
   speakers: number;
   onSpeakersChange: (count: number) => void;
@@ -66,10 +70,10 @@ export function TranscribeModelChoice({ disabled, speakers, onSpeakersChange }: 
       <label className="flex items-center gap-2">
         <span className="shrink-0 font-medium text-gray-600">Model</span>
         <WhisperModelSelect
-          value={chooseMut.variables ?? current?.whisper_model ?? 'base'}
-          onChange={(model) => chooseMut.mutate(model)}
+          value={model ?? current?.whisper_model ?? 'base'}
+          onChange={(picked) => { onModelChange(picked); chooseMut.mutate(picked); }}
           status={status}
-          disabled={disabled || chooseMut.isPending}
+          disabled={disabled}
           className="min-w-0 flex-1 px-2 py-1 border border-gray-200 rounded text-xs bg-white focus:outline-none focus:ring-1 focus:ring-indigo-500"
         />
       </label>
@@ -77,7 +81,7 @@ export function TranscribeModelChoice({ disabled, speakers, onSpeakersChange }: 
         Larger models make fewer mistakes, especially in languages other than English, but take longer. A model is downloaded once, the first time it is used. You can transcribe again later with another model, but passages coded on the transcript are then lost.
         {someModelsNeedUpdate(status) && <> Some models need a newer transcription extension; see <Link to="/settings" className="text-indigo-600 hover:text-indigo-700">Settings</Link>.</>}
       </p>
-      {chooseMut.isError && <p className="mt-1 text-red-600">Could not save the choice of model.</p>}
+      {chooseMut.isError && <p className="mt-1 text-amber-700">This model is used for this recording, but could not be saved as the choice for the next ones.</p>}
       <label className="mt-2 flex items-center gap-2">
         <span className="shrink-0 font-medium text-gray-600">People speaking</span>
         <select

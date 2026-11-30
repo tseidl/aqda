@@ -10,7 +10,7 @@ from pydantic import BaseModel
 import httpx
 
 from aqda.db import get_db, DATA_DIR
-from aqda.services.transcription import speaker_labels_installed
+from aqda.services.transcription import WHISPER_MODELS, speaker_labels_installed
 
 router = APIRouter()
 
@@ -19,10 +19,6 @@ ALLOWED_SETTINGS = {
     "filename_pattern", "filename_variables", "whisper_model", "color_scheme",
     "coder_name", "think_mode", "shared_update_backups", "chunk_mode",
 }
-
-# Whisper models offered for audio transcription, smallest first. faster-whisper downloads a
-# model the first time it is used. The Settings page lists the same names.
-WHISPER_MODELS = ["tiny", "base", "small", "medium", "large-v3-turbo", "large-v3"]
 
 
 class SettingUpdate(BaseModel):
@@ -78,11 +74,12 @@ async def _get_ollama_url() -> str:
 
 
 # The offered Whisper models that the installed faster-whisper knows (an older version
-# lacks the newest ones), or None when the audio extension is not installed.
+# lacks the newest ones), or None when the audio extension is not installed or cannot be
+# loaded (a broken or mismatched build).
 def _usable_whisper_models() -> list[str] | None:
     try:
         from faster_whisper.utils import available_models
-    except ImportError:
+    except Exception:
         return None
     known = set(available_models())
     return [name for name in WHISPER_MODELS if name in known]

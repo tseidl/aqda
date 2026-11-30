@@ -17,6 +17,7 @@ from urllib.parse import quote
 from fastapi import HTTPException
 
 from aqda.db import SNAPSHOT_FORMAT, create_daily_backup, get_db, read_snapshot_format
+from aqda.services.transcription import transcription_in_progress
 from aqda.services.coding_runs import (
     RUN_PAUSE_PREFIX,
     RunInProgressError,
@@ -778,6 +779,13 @@ async def _sync_project(
     project = await _project_row(project_id)
     if not project or not project["shared_folder"]:
         return {"project_id": project_id, "linked": False}
+    if transcription_in_progress(project_id):
+        # A collaborator's version would re-create the recording under a new ID and the
+        # transcript being made would be lost. Skip this pass; the next one is seconds away.
+        return {
+            "project_id": project_id, "linked": True, "paused_for_transcription": True,
+            "imported": [], "conflicts": [], "published": None,
+        }
     waiting_for = await _run_in_progress(project_id)
     if waiting_for is not None:
         # A collaborator's version would re-create every ID under the running program,

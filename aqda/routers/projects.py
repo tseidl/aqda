@@ -19,6 +19,7 @@ from aqda.db import (
 )
 from aqda.services.coding_fields import project_has_runs_or_fields
 from aqda.services.coding_runs import refuse_while_run_in_progress
+from aqda.services.transcription import refuse_while_transcribing
 
 router = APIRouter()
 
@@ -855,6 +856,11 @@ async def import_package_bytes(
                 if action == "update":
                     await refuse_while_run_in_progress(
                         dst, [local_project["id"]],
+                        f"replace the contents of “{local_project['name']}”",
+                    )
+                    # The same holds for a recording that is being transcribed.
+                    refuse_while_transcribing(
+                        [local_project["id"]],
                         f"replace the contents of “{local_project['name']}”",
                     )
                     await _check_older_format(dst, incoming_format, local_project)
