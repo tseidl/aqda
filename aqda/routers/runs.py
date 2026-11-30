@@ -54,7 +54,8 @@ POSITION = "position"
 # A run with its counts: documents read, active codings (without those the researcher
 # accepted, which are hand codings from then on), accepted codings, refused quotes,
 # passages sent,
-# and the codings that restoring a removed run would bring back.
+# and the codings that restoring a removed run would bring back (not those whose code went
+# to the trash meanwhile: they stay there until the code is restored).
 _RUN_SELECT = (
     "SELECT r.*, "
     "(SELECT COUNT(*) FROM coding_run_document rd WHERE rd.run_id=r.id) AS documents_read, "
@@ -68,7 +69,8 @@ _RUN_SELECT = (
     "(SELECT COALESCE(SUM(rd.submitted), 0) FROM coding_run_document rd "
     "WHERE rd.run_id=r.id) AS passages_submitted, "
     "(SELECT COUNT(*) FROM coding c WHERE c.run_id=r.id AND r.deleted_at IS NOT NULL "
-    "AND c.deleted_at=r.deleted_at AND c.deletion_batch_id IS NULL) "
+    "AND c.deleted_at=r.deleted_at AND c.deletion_batch_id IS NULL "
+    "AND NOT EXISTS (SELECT 1 FROM code k WHERE k.id=c.code_id AND k.deleted_at IS NOT NULL)) "
     "AS codings_removed_with_run "
     "FROM coding_run r JOIN project p ON p.id=r.project_id "
 )
@@ -462,11 +464,14 @@ async def get_run(run_uuid: str, project_id: int | None = None):
     db = await get_db()
     try:
         run = _run_response(await _find_run(db, run_uuid, project_id))
+        # A document's count is everything of the run still in use there, accepted codings
+        # included, like the total the run itself is shown with (codings + codings_accepted).
         rows = await (
             await db.execute(
                 "SELECT rd.document_id, d.name AS document_name, rd.text_hash, "
                 "rd.processed_at, rd.submitted, rd.accepted, rd.refused, rd.raw_response, "
-                "(SELECT COUNT(*) FROM coding c WHERE c.run_id=rd.run_id "
+                "(SELECT COUNT(*) FROM coding c "
+                "WHERE (c.run_id=rd.run_id OR c.accepted_from_run_id=rd.run_id) "
                 "AND c.document_id=rd.document_id AND c.deleted_at IS NULL) AS codings "
                 "FROM coding_run_document rd JOIN document d ON d.id=rd.document_id "
                 "WHERE rd.run_id=? ORDER BY rd.processed_at, d.name, d.id",
@@ -507,6 +512,10 @@ async def submit_document(
         if document["exclude_from_ai"]:
             raise HTTPException(
                 409, "This document is excluded from AI features, so a model run cannot code it."
+            )
+        if document["source_type"] == "image":
+            raise HTTPException(
+                422, "This document is an image and has no text, so a model run cannot code it."
             )
         text = codeable_text(document)
         current_hash = text_hash(text)

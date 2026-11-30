@@ -121,8 +121,12 @@ class CodeOrder(BaseModel):
     project_id: int
     # The parent all listed codes sit under afterwards; None is the top level.
     parent_id: int | None = None
-    # The codes under that parent, in the order they are to be shown.
+    # The codes shown under that parent, in the order they are to be shown.
     ordered_ids: list[int]
+    # The code that was dragged. Only its parent changes; the others are only renumbered.
+    # (A code shown at the top level may still belong to a parent in the trash, and has to
+    # keep that link for when the parent is restored.)
+    moved_id: int | None = None
 
 
 @router.post("/reorder")
@@ -160,14 +164,13 @@ async def reorder_codes(data: CodeOrder):
                 raise HTTPException(404, "Code not found")
             if code["project_id"] != data.project_id:
                 raise HTTPException(400, "All codes must belong to the same project")
-            if code["parent_id"] != data.parent_id and await _would_create_cycle(
-                db, code_id, data.parent_id
-            ):
+            parent = data.parent_id if code_id == data.moved_id else code["parent_id"]
+            if parent != code["parent_id"] and await _would_create_cycle(db, code_id, parent):
                 raise HTTPException(400, "Cannot set parent: would create a circular hierarchy")
-            if code["parent_id"] != data.parent_id or code["sort_order"] != position:
+            if parent != code["parent_id"] or code["sort_order"] != position:
                 await db.execute(
                     "UPDATE code SET parent_id=?, sort_order=? WHERE id=?",
-                    (data.parent_id, position, code_id),
+                    (parent, position, code_id),
                 )
                 changed = True
         if changed:
@@ -249,7 +252,7 @@ async def delete_code(code_id: int):
         rows = await (
             await db.execute(
                 "WITH RECURSIVE subtree(id) AS ("
-                "SELECT id FROM code WHERE id=? UNION ALL "
+                "SELECT id FROM code WHERE id=? UNION "
                 "SELECT c.id FROM code c JOIN subtree s ON c.parent_id=s.id"
                 ") SELECT id FROM subtree",
                 (code_id,),
@@ -361,7 +364,7 @@ async def code_delete_impact(code_id: int):
         row = await (
             await db.execute(
                 "WITH RECURSIVE subtree(id) AS ("
-                "SELECT id FROM code WHERE id=? UNION ALL "
+                "SELECT id FROM code WHERE id=? UNION "
                 "SELECT c.id FROM code c JOIN subtree s ON c.parent_id=s.id "
                 "WHERE c.deleted_at IS NULL"
                 ") SELECT COUNT(*) AS code_count, "
@@ -631,9 +634,12 @@ async def merge_code(code_id: int, data: CodeMerge):
             "UPDATE code_deletion_batch SET root_code_id=? WHERE root_code_id=?",
             (target_id, code_id),
         )
+        # A run whose "Proposed by ..." code is merged away no longer has one. The target
+        # must not take that role: later runs would leave it and its child codes out as
+        # another run's proposals, and the run's further new codes would land in it.
         await db.execute(
-            "UPDATE coding_run SET proposed_parent_code_id=? WHERE proposed_parent_code_id=?",
-            (target_id, code_id),
+            "UPDATE coding_run SET proposed_parent_code_id=NULL WHERE proposed_parent_code_id=?",
+            (code_id,),
         )
         await db.execute("DELETE FROM code WHERE id=?", (code_id,))
         await touch_project(db, project_id)

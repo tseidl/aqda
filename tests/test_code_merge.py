@@ -172,8 +172,10 @@ async def test_merge_moves_codings_memos_and_children_including_trashed(
     assert trashed_child in [row["id"] for row in await codes.list_deleted_codes(pid)]
     assert await rows("SELECT id FROM coding WHERE code_id=?", (source,)) == []
     assert await rows("SELECT id FROM memo WHERE code_id=?", (source,)) == []
+    # A run that collected its new codes under the source has no such code any more; the
+    # target does not become one.
     run = (await rows("SELECT * FROM coding_run WHERE id=?", (run_id,)))[0]
-    assert run["proposed_parent_code_id"] == target
+    assert run["proposed_parent_code_id"] is None
 
     # Restoring the trashed child brings it back under the target, with its coding.
     restored = await codes.restore_code(trashed_child)
@@ -421,7 +423,7 @@ async def test_merged_project_survives_export_and_import(tmp_path, use_data_dir)
     await codes.merge_code(source, codes.CodeMerge(target_id=target))
     expected = await project_content(pid)
     assert [m["coding_start"] for m in expected["memos"] if m["title"] == "On the duplicate"] == [0]
-    assert expected["runs"] == [{"label": "Run 1", "parent": "Target"}]
+    assert expected["runs"] == [{"label": "Run 1", "parent": None}]
     assert kept
 
     package, _, _ = await build_aqda_snapshot(pid)
@@ -443,6 +445,52 @@ async def test_merged_project_survives_export_and_import(tmp_path, use_data_dir)
     assert {row["name"] for row in await codes.list_codes(new_id)} == {
         "Target", "Child", "Trashed child"
     }
+
+
+@pytest.mark.asyncio
+async def test_merging_a_runs_code_for_new_codes_leaves_the_target_an_ordinary_code(
+    tmp_path, use_data_dir
+):
+    """Merging "Proposed by ..." into a code of the codebook must not hide that code and
+    its child codes from later runs, nor send the run's further new codes there."""
+    from aqda.examples.model_coding import codes_for_run
+    from aqda.routers import runs
+
+    use_data_dir(tmp_path / "proposed")
+    await db_module.init_db()
+    p = await setup_project()
+    pid, doc = p["id"], p["doc_id"]
+    economy = await new_code(pid, "Economy")
+    await new_code(pid, "Jobs", parent_id=economy)
+    run = await runs.create_run(
+        runs.RunCreate(project_id=pid, label="Open pass", allow_new_codes=True)
+    )
+
+    # Submit one passage under a new code; return the run as listed afterwards.
+    async def propose(quote: str, name: str) -> dict:
+        result = await runs.submit_document(run["uuid"], doc, runs.DocumentSubmission(
+            passages=[{"quote": quote, "new_code": {"name": name}}]
+        ))
+        assert result["counts"]["accepted"] == 1
+        return (await runs.list_runs(pid, include_removed=True))[0]
+
+    proposed_by = (await propose("Alice says hello.", "Greeting"))["proposed_parent_code_id"]
+    assert proposed_by is not None
+    await codes.merge_code(proposed_by, codes.CodeMerge(target_id=economy))
+
+    listed = await runs.list_runs(pid, include_removed=True)
+    assert listed[0]["proposed_parent_code_id"] is None
+    # Another run (and a dry run) still gets the whole codebook, the merged-in code included.
+    seen = codes_for_run(await codes.list_codes(pid), listed, None)
+    assert sorted(code["name"] for code in seen) == ["Economy", "Greeting", "Jobs"]
+
+    # The run's next new code goes under a "Proposed by ..." code of its own again.
+    again = (await propose("Bob says no.", "Refusal"))["proposed_parent_code_id"]
+    assert again not in (None, economy)
+    by_name = {code["name"]: code for code in await codes.list_codes(pid)}
+    assert by_name["Refusal"]["parent_id"] == again
+    assert by_name["Greeting"]["parent_id"] == economy
+    assert by_name[f"Proposed by {run['label']}"]["id"] == again
 
 
 @pytest.mark.asyncio

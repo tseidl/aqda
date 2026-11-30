@@ -62,9 +62,12 @@ type DndCtx = {
 /** True if nodeId is ancestorId itself or sits within ancestorId's subtree. */
 function isInSubtree(codes: Code[], nodeId: number, ancestorId: number): boolean {
   const byId = new Map(codes.map((c) => [c.id, c]));
+  // A parent loop (possible only in a damaged imported project) must not hang the walk.
+  const seen = new Set<number>();
   let cur: number | null = nodeId;
-  while (cur != null) {
+  while (cur != null && !seen.has(cur)) {
     if (cur === ancestorId) return true;
+    seen.add(cur);
     cur = byId.get(cur)?.parent_id ?? null;
   }
   return false;
@@ -429,7 +432,7 @@ function CodeDescriptionEditor({ code, projectId, codes, memos, onJumpToMention 
         </button>
       </div>
 
-      {summaryLoading && <GenerationProgress className="mt-2" />}
+      {summaryLoading && <GenerationProgress className="mt-2" group="summary" />}
 
       {summaryText && !summaryLoading && (
         <div className="mt-2 p-2.5 bg-purple-50 border border-purple-100 rounded-md">
@@ -622,7 +625,8 @@ export function CodeTree({ projectId, codes, codeSort, onCodeSortChange, memos, 
         || ordered.some((c, idx) => c.sort_order !== idx);
       if (moved) {
         updates.push(codesApi.reorder({
-          project_id: projectId, parent_id: newParent, ordered_ids: ordered.map((c) => c.id),
+          project_id: projectId, parent_id: newParent, moved_id: dragged.id,
+          ordered_ids: ordered.map((c) => c.id),
         }));
       }
     }

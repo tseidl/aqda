@@ -19,7 +19,11 @@ function describe(progress: Progress | null, seconds: number): string {
 
 /** Progress of a running model answer: a moving bar and a line saying what is happening.
  *  Render it only while the answer is awaited. */
-export function GenerationProgress({ className = '' }: { className?: string }) {
+export function GenerationProgress({ className = '', group = 'panel' }: {
+  className?: string;
+  /** Whose answer is awaited: a tool of the AI tab, or Summarize Theme in the Codes tab. */
+  group?: 'panel' | 'summary';
+}) {
   const [progress, setProgress] = useState<Progress | null>(null);
   const [seconds, setSeconds] = useState(0);
 
@@ -28,13 +32,13 @@ export function GenerationProgress({ className = '' }: { className?: string }) {
     const timer = setInterval(async () => {
       setSeconds(Math.floor((Date.now() - started) / 1000));
       try {
-        setProgress(await ai.generationProgress());
+        setProgress(await ai.generationProgress(group));
       } catch {
         // keep the last known state
       }
     }, 1000);
     return () => clearInterval(timer);
-  }, []);
+  }, [group]);
 
   return (
     <div className={className}>

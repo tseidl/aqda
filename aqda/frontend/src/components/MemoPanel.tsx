@@ -41,6 +41,23 @@ function MemoDetail({ memo, codes, memos, projectId, onBack, onNavigate, onJumpT
   // The memo as last loaded from the server, for naming a kept edit.
   const latestMemo = useRef(memo);
   // State is seeded from the memo on mount; MemoPanel remounts this via key on memo switch.
+  // The memo's text as last received from the server. When it changes and nothing was typed
+  // since the previous one, the editor takes the new text over. The list this editor opens
+  // from can be a moment old (a memo opened again right after a save), and the server adds
+  // a note to a memo when its document is deleted or transcribed again; without this, the
+  // next keystroke would save the older text over the newer one.
+  const [serverText, setServerText] = useState({ title: memo.title, content: memo.content });
+  // What was typed last and is not known to be saved yet (null: nothing). Comparing the
+  // text alone is not enough: typing something and taking it back leaves the text as it
+  // was while a save of the taken-back version is still to come.
+  const [unsaved, setUnsaved] = useState<{ title: string; content: string } | null>(null);
+  if (memo.title !== serverText.title || memo.content !== serverText.content) {
+    setServerText({ title: memo.title, content: memo.content });
+    if (unsaved === null) {
+      setTitle(memo.title);
+      setContent(memo.content);
+    }
+  }
 
   useEffect(() => { latestMemo.current = memo; }, [memo]);
   useEffect(() => {
@@ -61,6 +78,12 @@ function MemoDetail({ memo, codes, memos, projectId, onBack, onNavigate, onJumpT
       .then(
         () => {
           dropMemoDraft(memoDraftKey(latestMemo.current));
+          if (mounted.current) {
+            // Saved, unless something else was typed in the meantime.
+            setUnsaved((typed) => (
+              typed && typed.title === edit.title && typed.content === edit.content ? null : typed
+            ));
+          }
           if (mounted.current) setSaveFailed(false);
           queryClient.invalidateQueries({ queryKey: ['memos', projectId] });
         },
@@ -94,6 +117,7 @@ function MemoDetail({ memo, codes, memos, projectId, onBack, onNavigate, onJumpT
   });
 
   const scheduleSave = (t: string, c: string) => {
+    setUnsaved({ title: t, content: c });
     clearTimeout(saveTimer.current);
     pendingSave.current = { title: t, content: c };
     saveTimer.current = setTimeout(() => {
@@ -109,6 +133,7 @@ function MemoDetail({ memo, codes, memos, projectId, onBack, onNavigate, onJumpT
     setOwnsDraft(true);
     setTitle(keptDraft.title);
     setContent(keptDraft.content);
+    setUnsaved({ title: keptDraft.title, content: keptDraft.content });
     clearTimeout(saveTimer.current);
     pendingSave.current = null;
     save({ title: keptDraft.title, content: keptDraft.content });
@@ -358,7 +383,7 @@ export function MemoPanel({
                 )}
                 {memo.content && (
                   <p className="text-xs text-gray-400 mt-0.5 truncate ml-5">
-                    {memo.content.slice(0, 60)}
+                    {[...memo.content].slice(0, 60).join('')}
                   </p>
                 )}
               </button>

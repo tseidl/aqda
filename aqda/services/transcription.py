@@ -93,14 +93,24 @@ def transcription_in_progress(project_id: int) -> bool:
     return _BUSY_PROJECTS.get(project_id, 0) > 0
 
 
-# Refuse ``action`` (e.g. "replace the contents of …") while a recording is being transcribed.
-def refuse_while_transcribing(project_ids, action: str) -> None:
-    if any(transcription_in_progress(project_id) for project_id in project_ids):
-        raise HTTPException(
+class TranscriptionInProgressError(HTTPException):
+    """A step that would replace a project while one of its recordings is transcribed.
+
+    Background sync catches it and tries again on its next pass.
+    """
+
+    def __init__(self, action: str):
+        super().__init__(
             409,
             f"AQDA cannot {action} while a recording in it is being transcribed. "
             "Try again when the transcript is there.",
         )
+
+
+# Refuse ``action`` (e.g. "replace the contents of …") while a recording is being transcribed.
+def refuse_while_transcribing(project_ids, action: str) -> None:
+    if any(transcription_in_progress(project_id) for project_id in project_ids):
+        raise TranscriptionInProgressError(action)
 
 
 @dataclass
@@ -325,7 +335,9 @@ def _sha256(data: bytes) -> str:
 
 # Who speaks when: [(start, end, speaker)] in seconds, for a known number of speakers.
 # Without that number the result is useless (dozens of "speakers"), so it is required.
-# ``on_progress(done, total)`` is called as the work advances; returning True stops it.
+# ``on_progress(done, total)`` is called as the work advances. The library cannot be stopped
+# midway (it ignores what its callback returns; tested with sherpa-onnx 2.0.3), so a request
+# to stop takes effect when this step is done.
 def speaker_turns(
     audio_path: str, speakers: int, models: dict[str, Path], on_progress=None
 ) -> list[tuple[float, float, int]]:
@@ -353,9 +365,8 @@ def speaker_turns(
     if on_progress is None:
         result = diarization.process(audio)
     else:
-        # The library stops when its callback returns something other than 0.
         result = diarization.process(
-            audio, callback=lambda done, total: 1 if on_progress(done, total) else 0
+            audio, callback=lambda done, total: on_progress(done, total) or 0
         )
     return [(turn.start, turn.end, turn.speaker) for turn in result.sort_by_start_time()]
 
@@ -378,6 +389,7 @@ def transcribe_recording(
         if cancelled():
             raise TranscriptionCancelled()
 
+    stop_if_cancelled()
     with_speakers = speakers >= 2
     if with_speakers and not speaker_labels_installed():
         raise TranscriptionError(
@@ -405,6 +417,8 @@ def transcribe_recording(
         segments.append(segment)
         if duration:
             report("transcribing", min(1.0, segment.end / duration))
+    # Also after the last sentence: Whisper can work on trailing silence for a while.
+    stop_if_cancelled()
     if with_speakers:
         units = sentence_units([
             [Word(word.start, word.end, word.word) for word in segment.words or []]
@@ -422,9 +436,8 @@ def transcribe_recording(
     if with_speakers and units:
         report("speakers", 0.0)
 
-        def speakers_progress(done: int, total: int) -> bool:
+        def speakers_progress(done: int, total: int) -> None:
             report("speakers", done / total if total else None)
-            return cancelled()
 
         turns = speaker_turns(audio_path, speakers, speaker_models, speakers_progress)
         stop_if_cancelled()

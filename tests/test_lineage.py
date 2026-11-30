@@ -1,0 +1,151 @@
+"""Which incoming version counts as an update of a project, and which as a conflict."""
+
+import pytest
+
+import aqda.db as db_module
+from aqda.routers import projects
+
+
+async def classify(project_id: int, head: str, revision: int, incoming: list[dict]) -> str:
+    db = await db_module.get_db()
+    try:
+        local = await (await db.execute("SELECT * FROM project WHERE id=?", (project_id,))).fetchone()
+        return await projects._classify_same_lineage(db, local, head, revision, incoming)
+    finally:
+        await db.close()
+
+
+def snapshot(snapshot_id: str, parent: str | None, revision: int) -> dict:
+    return {"snapshot_id": snapshot_id, "parent_snapshot_id": parent, "revision": revision}
+
+
+# A project that took over a colleague's version in a conflict still holds the snapshots of
+# the version it gave up. A later version built on the given-up one is a conflict with the
+# current version, not an update of it.
+@pytest.mark.asyncio
+async def test_a_version_built_on_an_abandoned_one_is_a_conflict(tmp_path, use_data_dir):
+    use_data_dir(tmp_path / "lineage")
+    await db_module.init_db()
+    project = (await projects.create_project(projects.ProjectCreate(name="Shared")))["id"]
+    db = await db_module.get_db()
+    try:
+        # S1 is the common start; S2 was this researcher's own version, given up for the
+        # colleague's S3, which is the current one. Both have revision 2.
+        for snapshot_id, parent, revision in [("S1", None, 1), ("S2", "S1", 2), ("S3", "S1", 2)]:
+            await db.execute(
+                "INSERT INTO project_snapshot (snapshot_id, project_id, parent_snapshot_id, "
+                "revision, created_at) VALUES (?, ?, ?, ?, '2026-01-01 00:00:00')",
+                (snapshot_id, project, parent, revision),
+            )
+        await db.execute(
+            "UPDATE project SET revision=2, head_snapshot_id='S3' WHERE id=?", (project,)
+        )
+        await db.commit()
+    finally:
+        await db.close()
+
+    start = snapshot("S1", None, 1)
+    # Built on the current version: an update.
+    assert await classify(project, "S5", 3, [start, snapshot("S3", "S1", 2), snapshot("S5", "S3", 3)]) == "update"
+    # Built on the given-up version: a conflict.
+    assert await classify(project, "S4", 3, [start, snapshot("S2", "S1", 2), snapshot("S4", "S2", 3)]) == "conflict"
+    # The given-up version itself is not "already here".
+    assert await classify(project, "S2", 2, [start, snapshot("S2", "S1", 2)]) == "conflict"
+    # The current version and its ancestors are.
+    assert await classify(project, "S3", 2, [start, snapshot("S3", "S1", 2)]) == "unchanged"
+    assert await classify(project, "S1", 1, [start]) == "local_newer"
+
+
+# A project file that holds a view or trigger was not written by AQDA and is refused: a view
+# named like a table could make reading the file run any query, also one that never ends.
+@pytest.mark.asyncio
+async def test_a_project_file_with_a_view_is_refused(tmp_path, use_data_dir):
+    import sqlite3
+
+    from fastapi import HTTPException
+
+    from aqda.routers import export
+
+    use_data_dir(tmp_path / "unsafe")
+    await db_module.init_db()
+    project = (await projects.create_project(projects.ProjectCreate(name="Honest")))["id"]
+    package, _, _ = await export.build_aqda_snapshot(project)
+    crafted = tmp_path / "crafted.aqda"
+    crafted.write_bytes(package)
+    con = sqlite3.connect(crafted)
+    con.execute("CREATE VIEW sneaky AS SELECT 1")
+    con.commit()
+    con.close()
+
+    use_data_dir(tmp_path / "receiver")
+    await db_module.init_db()
+    with pytest.raises(HTTPException) as refused:
+        await projects.import_package_bytes(crafted.read_bytes())
+    assert refused.value.status_code == 400 and "not a project file" in refused.value.detail
+    # The untouched file is still welcome.
+    assert (await projects.import_package_bytes(package))["imported"]
+
+
+# Codes whose parents form a loop in an imported file come in at the top level, and steps
+# that walk through child codes (deleting a code) end.
+@pytest.mark.asyncio
+async def test_codes_in_a_parent_loop_are_imported_at_the_top_level(tmp_path, use_data_dir):
+    import sqlite3
+
+    from aqda.routers import codes, export
+
+    use_data_dir(tmp_path / "loop")
+    await db_module.init_db()
+    project = (await projects.create_project(projects.ProjectCreate(name="Loop")))["id"]
+    a = (await codes.create_code(codes.CodeCreate(project_id=project, name="A")))["id"]
+    b = (await codes.create_code(codes.CodeCreate(project_id=project, name="B", parent_id=a)))["id"]
+    await codes.create_code(codes.CodeCreate(project_id=project, name="C", parent_id=b))
+    package, _, _ = await export.build_aqda_snapshot(project)
+    crafted = tmp_path / "loop.aqda"
+    crafted.write_bytes(package)
+    con = sqlite3.connect(crafted)
+    ids = dict(con.execute("SELECT name, id FROM code").fetchall())
+    con.execute("UPDATE code SET parent_id=? WHERE id=?", (ids["B"], ids["A"]))  # A under B under A
+    con.commit()
+    con.close()
+    assert projects._codes_in_parent_loops(
+        [{"id": 1, "parent_id": 2}, {"id": 2, "parent_id": 1}, {"id": 3, "parent_id": 2}]
+    ) == {1, 2}
+
+    use_data_dir(tmp_path / "receiver")
+    await db_module.init_db()
+    imported = (await projects.import_package_bytes(crafted.read_bytes()))["imported"][0]["id"]
+    listed = {c["name"]: c for c in await codes.list_codes(imported)}
+    assert listed["A"]["parent_id"] is None and listed["B"]["parent_id"] is None
+    assert listed["C"]["parent_id"] == listed["B"]["id"]  # C was not part of the loop
+    await codes.delete_code(listed["B"]["id"])  # ends; takes C along
+    assert [c["name"] for c in await codes.list_codes(imported)] == ["A"]
+
+
+# A virtual table in a project file is refused like a view.
+@pytest.mark.asyncio
+async def test_a_project_file_with_a_virtual_table_is_refused(tmp_path, use_data_dir):
+    import sqlite3
+
+    from fastapi import HTTPException
+
+    from aqda.routers import export
+
+    use_data_dir(tmp_path / "virtual")
+    await db_module.init_db()
+    project = (await projects.create_project(projects.ProjectCreate(name="Honest")))["id"]
+    package, _, _ = await export.build_aqda_snapshot(project)
+    crafted = tmp_path / "crafted.aqda"
+    crafted.write_bytes(package)
+    con = sqlite3.connect(crafted)
+    try:
+        con.execute("CREATE VIRTUAL TABLE sneaky USING fts5(body)")
+    except sqlite3.OperationalError:
+        pytest.skip("this SQLite has no FTS5 to build a virtual table with")
+    con.commit()
+    con.close()
+    use_data_dir(tmp_path / "receiver")
+    await db_module.init_db()
+    with pytest.raises(HTTPException) as refused:
+        await projects.import_package_bytes(crafted.read_bytes())
+    assert refused.value.status_code == 400

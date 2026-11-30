@@ -34,6 +34,16 @@ function publish(next: MemoDraft[]) {
   listeners.forEach((listener) => listener());
 }
 
+// Another tab of AQDA keeps or drops edits in the same storage; follow it, so that saving
+// here does not write an older list over that tab's kept edits.
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (event) => {
+    if (event.key !== STORAGE_KEY) return;
+    snapshot = readStored();
+    listeners.forEach((listener) => listener());
+  });
+}
+
 /** Identity of a memo that survives a collaborator's version replacing its ID. */
 export const memoDraftKey = (memo: {
   project_id: number; created_at: string; modified_at: string; title: string;

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { keepPreviousData, useMutation, useQuery } from '@tanstack/react-query';
 import { Loader2, Table, X } from 'lucide-react';
 import { documents, type TableImportResult, type TablePreview } from '../api';
@@ -60,7 +60,9 @@ export function TableImportDialog({ projectId, file, onClose, onImported }: Prop
           <div className="p-5">
             <p className="rounded-md bg-red-50 p-3 text-sm text-red-700">{preview.error.message}</p>
             {/* A sheet without usable rows should not trap the researcher on that sheet. */}
-            {skipRows !== null && skipRows > 0 && (
+            {/* Also when AQDA chose the number itself (null), as for survey exports; but only
+                when skipping is what left no rows, not for a file that cannot be read. */}
+            {skipRows !== 0 && /after skipping/.test(preview.error.message) && (
               <button onClick={() => setSkipRows(0)} className="mt-3 mr-4 text-sm text-indigo-600 hover:underline">
                 Skip no rows
               </button>
@@ -126,6 +128,9 @@ function TableChoices({
     onSuccess: (result) => { onBusyChange(false); onImported(result); },
     onError: () => onBusyChange(false),
   });
+  // If this part of the dialog goes away while an import runs, the dialog must not stay
+  // locked for good.
+  useEffect(() => () => onBusyChange(false), [onBusyChange]);
 
   const toggle = (column: string) => setDropped((prev) => {
     const next = new Set(prev);
@@ -142,7 +147,7 @@ function TableChoices({
           {preview.sheets.length > 1 && (
             <label className="block flex-1 text-xs font-medium text-gray-600">
               Sheet
-              <select value={preview.sheet ?? ''} onChange={(e) => onSheetChange(e.target.value)} className={selectClass}>
+              <select value={preview.sheet ?? ''} onChange={(e) => onSheetChange(e.target.value)} disabled={importMut.isPending} className={selectClass}>
                 {preview.sheets.map((s) => <option key={s} value={s}>{s}</option>)}
               </select>
             </label>
@@ -153,6 +158,7 @@ function TableChoices({
               type="number"
               min={0}
               value={skipRows}
+              disabled={importMut.isPending}
               onChange={(e) => onSkipRowsChange(Math.max(0, Math.floor(Number(e.target.value) || 0)))}
               className="mt-1 block w-24 rounded-md border border-gray-300 px-2 py-1.5 text-sm focus:outline-none focus:ring-1 focus:ring-indigo-500"
             />

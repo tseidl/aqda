@@ -188,6 +188,17 @@ def _occurrences(haystack: str, needle: str) -> list[int]:
     return found
 
 
+# Tell whether a place in the tolerant form lies inside one character of the original
+# text: between the parts one character became (a ligature, a decomposed accent or Hangul
+# syllable), before a mark that continues a character, or right after a joiner.
+def _inside_character(folded: str, starts: list[int], index: int) -> bool:
+    if index <= 0 or index >= len(folded):
+        return False
+    if starts[index - 1] == starts[index]:
+        return True
+    return _is_continuation(folded[index]) or folded[index - 1] == _ZERO_WIDTH_JOINER
+
+
 class AnchorText:
     """A document text prepared for placing many quotes (the tolerant form is built once)."""
 
@@ -225,6 +236,8 @@ class AnchorText:
     def _tolerant_matches(self, folded_quote: str) -> list[tuple[int, int]]:
         folded, starts, ends, _ = self._tolerant()
         spans = []
+        # The same spans as a set: a short quote can occur many thousands of times.
+        seen = set()
         for begin in _occurrences(folded, folded_quote):
             finish = begin + len(folded_quote)
             # A match must not split what one original character became (a ligature or a
@@ -246,7 +259,8 @@ class AnchorText:
                 continue
             if tolerant_form(self.text[start:end]) != folded_quote:
                 continue
-            if (start, end) not in spans:
+            if (start, end) not in seen:
+                seen.add((start, end))
                 spans.append((start, end))
         return spans
 
@@ -272,21 +286,28 @@ class AnchorText:
             return Anchor(reason=CONTEXT_MISMATCH.format(count=len(spans)))
         return Anchor(reason=AMBIGUOUS.format(count=len(spans)))
 
-    # Tell whether the text right before and after a span matches the given context.
+    # Tell whether the text right before and after a span matches the given context. Like
+    # the quote, the context must cover whole characters of the document: "cafe" is not
+    # the beginning of "café".
     def _context_fits(self, span: tuple[int, int], before_form: str, after_form: str) -> bool:
-        folded, _, _, positions = self._tolerant()
+        folded, starts, _, positions = self._tolerant()
         start, end = span
         if before_form:
             stop = positions[start]
             while stop > 0 and folded[stop - 1] == " ":
                 stop -= 1
-            if stop < len(before_form) or folded[stop - len(before_form):stop] != before_form:
+            first = stop - len(before_form)
+            if first < 0 or folded[first:stop] != before_form:
+                return False
+            if _inside_character(folded, starts, first):
                 return False
         if after_form:
             begin = positions[end]
             while begin < len(folded) and folded[begin] == " ":
                 begin += 1
             if folded[begin:begin + len(after_form)] != after_form:
+                return False
+            if _inside_character(folded, starts, begin + len(after_form)):
                 return False
         return True
 

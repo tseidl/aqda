@@ -54,14 +54,15 @@ export function TranscriptMargin({ marks, onPlay }: { marks: MarginMark[]; onPla
 export function SpeakerNames({ names, onRename }: { names: string[]; onRename: (names: string[]) => Promise<unknown> }) {
   const [drafts, setDrafts] = useState<Record<number, string>>({});
   const [error, setError] = useState<string | null>(null);
-  // Renaming sends all names. Two fields changed in quick succession (Tab from one to the
-  // next) must not undo each other: each save starts from the names of the save before it,
-  // not from the list on screen, which is refreshed a moment later, and saves go one by one.
-  const latest = useRef(names);
+  // Renaming sends all names. Saves go one after the other, and each builds its list at
+  // the moment it runs, from the names the server has confirmed: so two fields changed in
+  // quick succession (Tab from one to the next) do not undo each other, and a save that
+  // failed does not slip into the next one.
+  const confirmed = useRef(names);
   const pending = useRef(0);
   const queue = useRef<Promise<unknown>>(Promise.resolve());
   useEffect(() => {
-    if (pending.current === 0) latest.current = names;
+    if (pending.current === 0) confirmed.current = names;
   }, [names]);
 
   const dropDraft = (index: number) =>
@@ -71,17 +72,26 @@ export function SpeakerNames({ names, onRename }: { names: string[]; onRename: (
     const draft = drafts[index];
     if (draft === undefined) return;
     const name = draft.trim();
-    if (!name || name === latest.current[index]) { dropDraft(index); return; }
-    const before = latest.current;
-    const next = before.map((old, i) => (i === index ? name : old));
-    latest.current = next;
+    if (!name) { dropDraft(index); return; }
+    // Leave the field as typed unless it still shows exactly what was saved.
+    const settle = () => setDrafts((current) => {
+      if (current[index] !== draft) return current;
+      const rest = { ...current };
+      delete rest[index];
+      return rest;
+    });
     pending.current += 1;
     queue.current = queue.current
-      .then(() => onRename(next))
+      .then(async () => {
+        if (confirmed.current[index] === name) return;
+        const next = confirmed.current.map((old, i) => (i === index ? name : old));
+        await onRename(next);
+        confirmed.current = next;
+      })
       .then(
-        () => { dropDraft(index); setError(null); },
+        () => { settle(); setError(null); },
         // The typed name stays in its field, so it can be saved again.
-        () => { latest.current = before; setError('Could not save the name.'); },
+        () => setError('Could not save the name.'),
       )
       .finally(() => { pending.current -= 1; });
   };

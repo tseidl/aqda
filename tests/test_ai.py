@@ -21,7 +21,7 @@ def test_finalize_suggestions_snaps_then_filters_duplicates_and_coded_spans():
         # Snaps to the third sentence, which already carries this code.
         {"document_id": 1, "start_pos": 47, "end_pos": 60, "text": "hird one clos", "similarity": 0.7},
         {"document_id": 1, "start_pos": 66, "end_pos": 70, "text": "urth", "similarity": 0.6},
-        # No document text available: returned unchanged.
+        # No document text any more (deleted or excluded from AI meanwhile): dropped.
         {"document_id": 2, "start_pos": 0, "end_pos": 5, "text": "hello", "similarity": 0.5},
     ]
     existing = {1: [(50, 55)]}
@@ -31,9 +31,8 @@ def test_finalize_suggestions_snaps_then_filters_duplicates_and_coded_spans():
     assert [(r["start_pos"], r["end_pos"], r["text"]) for r in final] == [
         (21, 45, "Second sentence follows."),
         (64, 79, "Fourth is last."),
-        (0, 5, "hello"),
     ]
-    assert [r["similarity"] for r in final] == [0.9, 0.6, 0.5]
+    assert [r["similarity"] for r in final] == [0.9, 0.6]
     assert len(_finalize_suggestions(results, texts.get, existing, top_k=1)) == 1
 
 
@@ -455,7 +454,7 @@ async def test_generation_joins_a_streamed_answer(monkeypatch):
     assert progress["active"] is False and progress["words"] == 3
     assert ai._count_words("ds here.", *ai._count_words("Two wor", 0, False)) == (3, True)
     # Where the time went, for the line under the answer.
-    assert ai._last_generation == {
+    assert ai._last_generation["panel"] == {
         "load_seconds": 2.0, "prompt_tokens": 40, "prompt_seconds": 0.5,
         "answer_tokens": 9, "answer_seconds": 1.5, "total_seconds": 4.0, "reasoned": True,
     }
@@ -614,3 +613,277 @@ async def test_cancel_does_not_wait_for_the_first_word(monkeypatch):
         await asyncio.wait_for(running, timeout=3)
     assert cancelled.value.status_code == 409
     assert closed == [True]
+
+
+async def _project_with_documents(tmp_path, use_data_dir, texts, name="Review"):
+    """A project with one text document per given text, named doc-0.txt, doc-1.txt, ..."""
+    use_data_dir(tmp_path / "review")
+    await db_module.init_db()
+    project = await projects.create_project(projects.ProjectCreate(name=name))
+    docs = [
+        await documents.upload_document(
+            project_id=project["id"],
+            file=UploadFile(filename=f"doc-{number}.txt", file=io.BytesIO(text.encode())),
+        )
+        for number, text in enumerate(texts)
+    ]
+    return project, docs
+
+
+def _recording_embed(seen):
+    """A stand-in for Ollama's embedding that notes every text it is given."""
+    async def embed(text, model, ollama_url):
+        seen.extend([text] if isinstance(text, str) else text)
+        return [1.0, 0.0] if isinstance(text, str) else [[1.0, 0.0] for _ in text]
+
+    return embed
+
+
+# Topic Search may add a code's definition to the query only for a code of this project
+# that is not in the trash.
+@pytest.mark.asyncio
+async def test_search_refuses_a_code_in_the_trash_or_of_another_project(
+    tmp_path, use_data_dir, monkeypatch,
+):
+    project, _ = await _project_with_documents(tmp_path, use_data_dir, ["Some interview text."])
+    kept = await codes.create_code(codes.CodeCreate(
+        project_id=project["id"], name="Trust", description="Kept definition",
+    ))
+    trashed = await codes.create_code(codes.CodeCreate(
+        project_id=project["id"], name="Old", description="Trashed definition",
+    ))
+    await codes.delete_code(trashed["id"])
+    other = await projects.create_project(projects.ProjectCreate(name="Other"))
+    foreign = await codes.create_code(codes.CodeCreate(
+        project_id=other["id"], name="Secret", description="Foreign definition",
+    ))
+    seen = []
+    monkeypatch.setattr(ai, "_ollama_embed", _recording_embed(seen))
+
+    # Run a search of the first project with the given code.
+    async def search(code_id):
+        return await ai.find_similar(ai.SimilarSearchRequest(
+            project_id=project["id"], query="theme", code_id=code_id, embedding_model="m",
+        ))
+
+    for code in (trashed, foreign):
+        with pytest.raises(HTTPException) as refused:
+            await search(code["id"])
+        assert refused.value.status_code == 404
+    assert not any("definition" in text for text in seen)
+    assert len(await search(kept["id"])) == 1
+    assert "Trust: Kept definition\ntheme" in seen
+
+
+# A document excluded or deleted while a Code Suggest run is under way must not come back
+# as a suggestion: Apply would code a document the researcher took out.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["excluded", "deleted"])
+async def test_suggestions_skip_a_document_taken_out_during_the_run(
+    tmp_path, use_data_dir, monkeypatch, change,
+):
+    project, docs = await _project_with_documents(
+        tmp_path, use_data_dir, ["A passage that stays.", "A passage that goes."],
+    )
+    code = await codes.create_code(codes.CodeCreate(project_id=project["id"], name="Theme"))
+    seen = []
+    record = _recording_embed(seen)
+
+    # The exclusion is saved while Ollama embeds the query, after the documents were listed.
+    async def embed(text, model, ollama_url):
+        if change == "excluded" and isinstance(text, str):
+            await documents.set_ai_exclusions(documents.AiExclusionUpdate(
+                project_id=project["id"], excluded_ids=[docs[1]["id"]],
+                listed_ids=[doc["id"] for doc in docs],
+            ))
+        return await record(text, model, ollama_url)
+
+    real_search = ai._search_embeddings
+
+    # The deletion happens after the passages were found, before their text is read.
+    def search(*args):
+        found = real_search(*args)
+        if change == "deleted":
+            conn = ai._sync_db()
+            conn.execute("DELETE FROM document WHERE id=?", (docs[1]["id"],))
+            conn.commit()
+            conn.close()
+        return found
+
+    monkeypatch.setattr(ai, "_ollama_embed", embed)
+    monkeypatch.setattr(ai, "_search_embeddings", search)
+    suggestions = await ai.suggest_codings(ai.AutoCodeRequest(
+        project_id=project["id"], code_id=code["id"], embedding_model="m",
+    ))
+    assert [s["document_name"] for s in suggestions] == ["doc-0.txt"]
+
+
+# One embedding request covers several short documents. When one of them is deleted while
+# Ollama works, the passages of the others must still be stored and found.
+@pytest.mark.asyncio
+async def test_document_deleted_during_embedding_costs_only_its_own_passages(
+    tmp_path, use_data_dir, monkeypatch,
+):
+    project, docs = await _project_with_documents(
+        tmp_path, use_data_dir, ["First answer.", "Second answer.", "Third answer."],
+    )
+    batches = []
+
+    async def embed(text, model, ollama_url):
+        if isinstance(text, str):
+            return [1.0, 0.0]
+        batches.append(len(text))
+        await documents.delete_document(docs[1]["id"])
+        return [[1.0, 0.0] for _ in text]
+
+    monkeypatch.setattr(ai, "_ollama_embed", embed)
+    request = ai.SimilarSearchRequest(
+        project_id=project["id"], query="answer", embedding_model="m", top_k=50,
+    )
+    found = await ai.find_similar(request)
+    assert sorted(r["document_name"] for r in found) == ["doc-0.txt", "doc-2.txt"]
+    assert batches == [3]
+    await ai.find_similar(request)
+    assert batches == [3]  # ... and they were stored, so the next search embeds nothing
+
+
+# A cancelled search keeps running until Ollama answers its current request. When it then
+# stops, it must not switch off or overwrite the progress of a search started after it.
+@pytest.mark.asyncio
+async def test_cancelled_search_leaves_the_progress_of_the_next_search_alone(
+    tmp_path, use_data_dir, monkeypatch,
+):
+    import asyncio
+
+    project, _ = await _project_with_documents(tmp_path, use_data_dir, ["Some interview text."])
+    waiting = [asyncio.Event(), asyncio.Event()]
+    release = [asyncio.Event(), asyncio.Event()]
+    calls = 0
+
+    # Each search waits inside its embedding request until the test lets it go on.
+    async def embed(text, model, ollama_url):
+        nonlocal calls
+        if isinstance(text, str):
+            return [1.0, 0.0]
+        number = calls
+        calls += 1
+        waiting[number].set()
+        await release[number].wait()
+        return [[1.0, 0.0] for _ in text]
+
+    monkeypatch.setattr(ai, "_ollama_embed", embed)
+    request = ai.SimilarSearchRequest(
+        project_id=project["id"], query="theme", embedding_model="m",
+    )
+    first = asyncio.ensure_future(ai.find_similar(request))
+    await asyncio.wait_for(waiting[0].wait(), timeout=3)
+    await ai.cancel_ai_task()
+    second = asyncio.ensure_future(ai.find_similar(request))
+    await asyncio.wait_for(waiting[1].wait(), timeout=3)
+
+    release[0].set()
+    with pytest.raises(HTTPException) as cancelled:
+        await asyncio.wait_for(first, timeout=3)
+    assert cancelled.value.status_code == 409
+    progress = await ai.embedding_progress()
+    assert (progress["active"], progress["current"], progress["total"]) == (True, 1, 1)
+
+    release[1].set()
+    assert len(await asyncio.wait_for(second, timeout=3)) == 1
+    assert (await ai.embedding_progress())["active"] is False
+
+
+# Text without sentence marks (some transcripts, scanned pages) has no sentence to snap to;
+# a suggestion must then stay a passage instead of growing into the whole document.
+def test_snapping_to_sentences_is_limited_in_text_without_sentence_marks():
+    from aqda.routers.ai import _snap_to_sentences
+
+    text = ("word " * 2000).strip()
+    # A passage of whole words stays as it is; one cut inside words is completed to words.
+    assert _snap_to_sentences(text, 5000, 5499) == (5000, 5499)
+    assert _snap_to_sentences(text, 5002, 5497) == (5000, 5499)
+    # Without spaces there are no words either: the passage is returned unchanged.
+    assert _snap_to_sentences("字" * 3000, 1000, 1500) == (1000, 1500)
+
+    # A sentence boundary within reach is still used, on each side separately.
+    near = "word " * 400 + "the passage goes on. Next " + "word " * 400
+    start = near.index("the passage")
+    assert _snap_to_sentences(near, start, start + 11) == (start, near.index("on.") + 3)
+    opening = "Start. " + "word " * 400
+    assert _snap_to_sentences(opening, 107, 116) == (7, 116)  # the sentence starts 100 back
+    assert _snap_to_sentences(opening, 1007, 1016) == (1007, 1016)  # ... 1,000 back
+
+
+# top_k=-1 once returned all results but the last, and 0 one suggestion.
+@pytest.mark.parametrize("top_k", [0, -1])
+def test_number_of_results_must_be_at_least_one(top_k):
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        ai.SimilarSearchRequest(project_id=1, query="theme", top_k=top_k)
+    with pytest.raises(ValidationError):
+        ai.AutoCodeRequest(project_id=1, code_id=1, top_k=top_k)
+
+
+# httpx gives a read timeout no text; the researcher must still read what happened.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("silent_on", ["documents", "query", "consistency"])
+async def test_embedding_timeout_has_a_readable_message(
+    tmp_path, use_data_dir, monkeypatch, silent_on,
+):
+    import json
+
+    project, docs = await _project_with_documents(tmp_path, use_data_dir, ["One. Two. Three."])
+    code = await codes.create_code(codes.CodeCreate(project_id=project["id"], name="Theme"))
+    for start, text in [(0, "One."), (5, "Two.")]:
+        await codings.create_coding(codings.CodingCreate(
+            document_id=docs[0]["id"], code_id=code["id"],
+            start_pos=start, end_pos=start + 4, selected_text=text,
+        ))
+
+    # Ollama stays silent for the query (one text) or for the passages (a list of texts).
+    def handler(request):
+        texts = json.loads(request.content)["input"]
+        if isinstance(texts, str) == (silent_on == "query"):
+            raise httpx.ReadTimeout("")
+        return httpx.Response(200, json={"embeddings": [[1.0, 0.0] for _ in texts]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        monkeypatch.setattr(ai, "_get_http_client", lambda: client)
+        with pytest.raises(HTTPException) as timed_out:
+            if silent_on == "consistency":
+                await ai.consistency_check(ai.ConsistencyCheckRequest(
+                    project_id=project["id"], embedding_model="m",
+                ))
+            else:
+                await ai.find_similar(ai.SimilarSearchRequest(
+                    project_id=project["id"], query="theme", embedding_model="m",
+                ))
+    assert timed_out.value.status_code == 502
+    assert "did not respond" in timed_out.value.detail
+    assert not timed_out.value.detail.rstrip().endswith(":")
+
+
+# "Summarize Theme" in the Codes tab runs beside the AI tab's tools: Cancel in the AI tab
+# does not stop it, and each of the two has its own progress display.
+@pytest.mark.asyncio
+async def test_cancel_in_the_ai_tab_leaves_a_running_summary_alone():
+    import time
+
+    summary = ai._begin_cancellable_task(summary=True)
+    panel = ai._begin_cancellable_task()
+    try:
+        await ai.cancel_ai_task()
+        ai._check_cancelled(summary)  # goes on
+        with pytest.raises(HTTPException):
+            ai._check_cancelled(panel)
+        assert (ai._group_of(summary), ai._group_of(panel)) == ("summary", "panel")
+
+        ai._generation_progress["summary"].update(
+            active=True, phase="writing", words=3, started=time.monotonic()
+        )
+        assert (await ai.generation_progress("summary"))["phase"] == "writing"
+        assert (await ai.generation_progress())["active"] is False
+    finally:
+        ai._summary_tasks.discard(summary)
+        ai._generation_progress["summary"].update(active=False, phase="", words=0)

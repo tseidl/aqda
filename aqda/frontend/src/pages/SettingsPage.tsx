@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { ArrowLeft, RefreshCw, Check, FolderOpen, Power, AlertTriangle, Trash2 } from 'lucide-react';
@@ -37,9 +37,14 @@ export function SettingsPage() {
     refetchInterval: 5000,
   });
 
+  // Fill in the saved location once. Without the "once", clearing the field to type another
+  // folder put the saved one straight back.
+  const filledSharedPath = useRef(false);
   useEffect(() => {
-    if (!sharedPath && sharedStatus?.root) setSharedPath(sharedStatus.root);
-  }, [sharedPath, sharedStatus?.root]);
+    if (filledSharedPath.current || !sharedStatus?.root) return;
+    filledSharedPath.current = true;
+    setSharedPath((current) => current || sharedStatus.root);
+  }, [sharedStatus?.root]);
 
   const chooseSharedMut = useMutation({
     mutationFn: shared.chooseFolder,

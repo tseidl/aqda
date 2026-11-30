@@ -23,6 +23,7 @@ import { TableImportDialog } from '../components/TableImportDialog';
 import { RUN_PAUSE_PREFIX } from '../components/coderLayers';
 import { orderCodes, type CodeSort } from '../components/codeOrder';
 import { useStoredState } from '../components/storedState';
+import { keepMemoDraft } from '../components/memoDrafts';
 
 type Tab = 'codes' | 'documents' | 'memos' | 'segments' | 'ai';
 
@@ -246,6 +247,19 @@ export function ProjectView() {
     return docs;
   }, [docList, docFilter, docSort, docSearch, docVarFilters]);
 
+  // Selected documents that are shown right now. Deleting acts on these only: a document
+  // hidden by the search or a filter since it was selected must not be deleted unseen
+  // (documents have no trash).
+  const shownSelectedIds = useMemo(
+    () => filteredDocs.filter((d: Doc) => selectedDocIds.has(d.id)).map((d: Doc) => d.id),
+    [filteredDocs, selectedDocIds],
+  );
+  // Only documents that still exist count as "selected but hidden": one deleted elsewhere,
+  // or re-created under a new ID by a collaborator's version, is simply gone.
+  const hiddenSelected = docList.filter((d: Doc) => selectedDocIds.has(d.id)).length
+    - shownSelectedIds.length;
+  const allShownSelected = filteredDocs.length > 0 && shownSelectedIds.length === filteredDocs.length;
+
   // Variable keys -> sorted (value, count) pairs across all docs, for the filter rows.
   // Keys with more than 25 distinct values (IDs, dates) are not offered as filters.
   const docVarOptions = useMemo(() => {
@@ -336,15 +350,21 @@ export function ProjectView() {
     onSuccess: (_, deletedId) => {
       invalidateAfterDocumentDelete();
       if (selectedDocId === deletedId) setSelectedDocId(null);
+      setSelectedDocIds((current) => {
+        if (!current.has(deletedId)) return current;
+        const rest = new Set(current);
+        rest.delete(deletedId);
+        return rest;
+      });
     },
     onError: (error: Error) => alert(error.message),
   });
 
   const bulkDeleteMut = useMutation({
     mutationFn: (ids: number[]) => documents.deleteBulk(ids),
-    onSuccess: () => {
+    onSuccess: (_result, ids) => {
       invalidateAfterDocumentDelete();
-      if (selectedDocId && selectedDocIds.has(selectedDocId)) setSelectedDocId(null);
+      if (selectedDocId && ids.includes(selectedDocId)) setSelectedDocId(null);
       setSelectedDocIds(new Set());
       setSelectionMode(false);
     },
@@ -376,8 +396,10 @@ export function ProjectView() {
   const renameDocMut = useMutation({
     mutationFn: ({ id, name }: { id: number; name: string }) =>
       documents.update(id, { name }),
-    onSuccess: () => {
+    onSuccess: (_, vars) => {
       queryClient.invalidateQueries({ queryKey: ['documents', projectId] });
+      // The open document shows its own copy of the name.
+      queryClient.invalidateQueries({ queryKey: ['document', vars.id] });
       setRenamingDocId(null);
     },
   });
@@ -396,6 +418,8 @@ export function ProjectView() {
     mutationFn: () => documents.parseVariables(projectId),
     onSuccess: (result) => {
       queryClient.invalidateQueries({ queryKey: ['documents', projectId] });
+      // The open document shows its own copy of the variables.
+      queryClient.invalidateQueries({ queryKey: ['document'] });
       alert(`Parsed variables for ${result.updated} of ${result.total} documents.`);
     },
   });
@@ -417,10 +441,10 @@ export function ProjectView() {
       setCollaborationNotice(
         item === 'coding'
           ? 'This project changed while you were selecting text, probably because a collaborator\'s version arrived. Nothing was saved from that selection; please select the passage again.'
-          : 'This project changed while you were writing that passage memo, probably because a collaborator\'s version arrived. The memo was not saved; please reselect the passage and try again.'
+          : 'This project changed while you were writing that passage memo, probably because a collaborator\'s version arrived. The memo was not saved; its text is kept in the Memos tab, where you can copy it. Please reselect the passage and try again.'
       );
     } else {
-      setCollaborationNotice(`AQDA could not save the ${item}. ${details}`);
+      setCollaborationNotice(`AQDA could not save the ${item}. ${details}${item === 'memo' ? ' Its text is kept in the Memos tab, where you can copy it.' : ''}`);
     }
     queryClient.invalidateQueries({ queryKey: ['documents', projectId] });
     queryClient.invalidateQueries({ queryKey: ['codes', projectId] });
@@ -457,7 +481,13 @@ export function ProjectView() {
   const createMemoMut = useMutation({
     mutationFn: memos.create,
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['memos', projectId] }),
-    onError: (error) => {
+    onError: (error, memo) => {
+      // The passage memo could not be saved; keep what was written, so it can be copied
+      // from the Memos tab instead of being lost.
+      keepMemoDraft({
+        key: `unsaved-passage-memo:${Date.now()}`, projectId,
+        title: memo.title ?? '', content: memo.content ?? '',
+      });
       showInFlightSaveError(error, 'memo');
       queryClient.invalidateQueries({ queryKey: ['memos', projectId] });
     },
@@ -467,7 +497,9 @@ export function ProjectView() {
   const handleAddMemo = useCallback(
     (documentId: number, startPos: number, endPos: number, text: string, title?: string, content?: string) => {
       const trimmed = text.trim();
-      const snippet = trimmed.length > 50 ? trimmed.slice(0, 50) + '…' : trimmed;
+      // Cut by characters, not by code units: half of an emoji makes a text that cannot be stored.
+      const letters = [...trimmed];
+      const snippet = letters.length > 50 ? letters.slice(0, 50).join('') + '…' : trimmed;
       const note = (content ?? '').trim();
       createMemoMut.mutate({
         project_id: projectId,
@@ -1039,20 +1071,20 @@ export function ProjectView() {
                     <div className="flex items-center gap-2 px-2 pb-2 mb-1 border-b border-gray-100">
                       <button
                         onClick={() => {
-                          if (selectedDocIds.size === filteredDocs.length) {
-                            setSelectedDocIds(new Set());
-                          } else {
-                            setSelectedDocIds(new Set(filteredDocs.map((d: Doc) => d.id)));
-                          }
+                          // Both ways only the documents shown are touched.
+                          const shown = new Set(filteredDocs.map((d: Doc) => d.id));
+                          setSelectedDocIds((current) => allShownSelected
+                            ? new Set([...current].filter((id) => !shown.has(id)))
+                            : new Set([...current, ...shown]));
                         }}
                         className="text-[11px] text-indigo-600 hover:text-indigo-800"
                       >
-                        {selectedDocIds.size === filteredDocs.length ? 'Deselect all' : 'Select all'}
+                        {allShownSelected ? 'Deselect all' : 'Select all'}
                       </button>
-                      {selectedDocIds.size > 0 && (
+                      {shownSelectedIds.length > 0 && (
                         <button
                           onClick={async () => {
-                            const ids = Array.from(selectedDocIds);
+                            const ids = shownSelectedIds;
                             if (await confirmDocumentDelete(ids, `Delete ${countOf(ids.length, 'document')}?`)) {
                               bulkDeleteMut.mutate(ids);
                             }
@@ -1060,8 +1092,13 @@ export function ProjectView() {
                           disabled={bulkDeleteMut.isPending}
                           className="text-[11px] text-red-600 hover:text-red-800 flex items-center gap-1"
                         >
-                          <Trash2 size={11} /> Delete {selectedDocIds.size}
+                          <Trash2 size={11} /> Delete {shownSelectedIds.length}
                         </button>
+                      )}
+                      {hiddenSelected > 0 && (
+                        <span className="text-[11px] text-gray-400" title="Documents you selected that the search or filter is hiding. They are not deleted; clear the search or filter to see them.">
+                          {hiddenSelected} more selected, not shown
+                        </span>
                       )}
                       <button
                         onClick={() => { setSelectionMode(false); setSelectedDocIds(new Set()); }}

@@ -124,7 +124,7 @@ run proposed.
 | `--api-key-env NAME` | The environment variable that holds the key of an online service |
 | `--no-json-mode`, `--no-temperature` | Leave out two request settings that some services refuse (see below) |
 
-Documents you excluded from AI features (**AI → Exclude documents…**) are skipped.
+Documents you excluded from AI features (**AI → Exclude documents…**) are skipped. Images are left out too, because they have no text, and so are recordings without a transcript.
 
 ### 4. Review in AQDA
 

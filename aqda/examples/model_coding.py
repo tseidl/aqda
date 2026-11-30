@@ -264,6 +264,17 @@ def parse_answer(content: str) -> list | None:
             return [normalise_passage(passage) for passage in parsed["passages"]]
         if isinstance(parsed, list):
             return [normalise_passage(passage) for passage in parsed]
+    # A bare list with words around it ("Here are the passages: [...]"). It counts only if
+    # it opens before any object and holds nothing but objects, so a list inside a single
+    # passage (its code path) or a footnote like [1] is not taken for the passages.
+    start, end = content.find("["), content.rfind("]")
+    if 0 <= start < end and not 0 <= content.find("{") < start:
+        try:
+            parsed = json.loads(content[start:end + 1])
+        except ValueError:
+            return None
+        if isinstance(parsed, list) and all(isinstance(passage, dict) for passage in parsed):
+            return [normalise_passage(passage) for passage in parsed]
     return None
 
 
@@ -280,7 +291,12 @@ def normalise_passage(passage):
     path = result.get("code_path", passage.get("code"))
     if isinstance(path, str):
         path = [name.strip() for name in path.split(">") if name.strip()]
-    if path is not None and "code_id" not in result and "new_code" not in result:
+    other_code = "code_id" in result or "new_code" in result
+    if not path and other_code:
+        # Models copy "code_path" from the example and leave it empty when they propose a
+        # new code; AQDA would refuse the passage for naming a code in two ways.
+        result.pop("code_path", None)
+    elif path is not None and not other_code:
         result["code_path"] = path
     return result
 
@@ -288,6 +304,16 @@ def normalise_passage(passage):
 # ---------------------------------------------------------------------------
 # 4. The run: one request per document
 # ---------------------------------------------------------------------------
+
+# The kinds of document that have text to code: plain text, the text of a PDF, and the
+# transcript of a recording.
+TEXT_KINDS = ("text", "pdf", "audio")
+
+
+# Tell whether a document from GET /api/documents is of a kind that has text.
+def has_text_kind(document: dict) -> bool:
+    return (document.get("source_type") or "text") in TEXT_KINDS
+
 
 # What the program says about the reasoning setting when a run starts.
 REASONING_NOTES = {
@@ -352,11 +378,17 @@ def main(argv=None) -> int:
         return 2
     aqda = Aqda(args.aqda)
 
-    # The documents to code: not excluded from AI, in name order.
-    documents = [
+    # The documents to code: not excluded from AI, in name order. Images are left out, as
+    # they have no text; a recording is read once it has a transcript (checked in the loop,
+    # because the list of documents does not say).
+    listed = [
         document for document in aqda.get(f"/documents?project_id={args.project}")
         if not document.get("exclude_from_ai")
     ]
+    documents = [document for document in listed if has_text_kind(document)]
+    left_out = [document["name"] for document in listed if not has_text_kind(document)]
+    if left_out:
+        print("Left out, because an image has no text to code: " + ", ".join(left_out))
     if args.limit is not None:
         documents = documents[:args.limit]
     fields = aqda.get(f"/coding-fields?project_id={args.project}")
@@ -420,7 +452,10 @@ def main(argv=None) -> int:
             prefix = f"[{number}/{len(documents)}] {document['name']}:"
             text = aqda.get(f"/documents/{document['id']}/text")
             if not text["text"].strip():
-                print(f"{prefix} no text, skipped")
+                if document.get("source_type") == "audio":
+                    print(f"{prefix} not transcribed yet, skipped")
+                else:
+                    print(f"{prefix} no text, skipped")
                 continue
             # Read the codebook again for every document, so the model sees the codes it
             # proposed so far and reuses them instead of proposing a near-duplicate each
@@ -480,6 +515,12 @@ def main(argv=None) -> int:
     except KeyboardInterrupt:
         status = "stopped"
         print("\nInterrupted; marking the run as stopped.")
+    except Exception as exc:
+        # The run is incomplete: it must not be recorded as finished. The error is raised
+        # again after the run is marked, so it is still shown in full.
+        status = "stopped"
+        print(f"\nAn error ended the run ({exc!r}); marking the run as stopped.")
+        raise
     finally:
         if status is not None:
             try:

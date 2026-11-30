@@ -148,10 +148,18 @@ async def update_coding_field(field_id: int, data: CodingFieldUpdate):
             await _check_name_free(db, current["project_id"], changes["name"], field_id)
 
         converted: list[tuple[str, int]] = []
+        # Answers of removed codings (removed one by one, or with a code that is in the
+        # trash) that do not fit the new kind. They must not block the change: nobody can
+        # see or edit them. They are dropped; if such a coding is restored, it comes back
+        # without that answer.
+        orphaned: list[tuple[int]] = []
         if "kind" in changes:
             rows = await (
                 await db.execute(
-                    "SELECT rowid, value FROM coding_field_value WHERE field_id=?", (field_id,)
+                    "SELECT v.rowid AS value_rowid, v.value, cg.deleted_at IS NOT NULL AS removed "
+                    "FROM coding_field_value v JOIN coding cg ON cg.id=v.coding_id "
+                    "WHERE v.field_id=?",
+                    (field_id,),
                 )
             ).fetchall()
             unreadable = 0
@@ -159,10 +167,13 @@ async def update_coding_field(field_id: int, data: CodingFieldUpdate):
                 try:
                     value = normalize_field_value(changes["kind"], current["name"], row["value"])
                 except CodingFieldError:
-                    unreadable += 1
+                    if row["removed"]:
+                        orphaned.append((row["value_rowid"],))
+                    else:
+                        unreadable += 1
                     continue
                 if value != row["value"]:
-                    converted.append((value, row["rowid"]))
+                    converted.append((value, row["value_rowid"]))
             if unreadable:
                 raise HTTPException(
                     409,
@@ -177,6 +188,7 @@ async def update_coding_field(field_id: int, data: CodingFieldUpdate):
         await db.executemany(
             "UPDATE coding_field_value SET value=? WHERE rowid=?", converted
         )
+        await db.executemany("DELETE FROM coding_field_value WHERE rowid=?", orphaned)
         await touch_project(db, current["project_id"])
         await db.commit()
         return await _field_response(db, field_id)

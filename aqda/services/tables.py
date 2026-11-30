@@ -54,6 +54,9 @@ def _clean_headers(raw: list[str]) -> list[str]:
 
 def _shape(rows: list[list[str]]) -> tuple[list[str], list[list[str]]]:
     """Split off the header row and give every row below it exactly one cell per column."""
+    # Empty rows above the header are not the header.
+    first = next((i for i, row in enumerate(rows) if any(cell for cell in row)), len(rows))
+    rows = rows[first:]
     # Trailing empty columns (common in Excel exports) are dropped.
     width = max((len(r) for r in rows), default=0)
     while width and all(len(r) < width or not r[width - 1] for r in rows):
@@ -84,12 +87,26 @@ def _read_delimited(text: str, ext: str) -> list[list[str]]:
         except csv.Error:
             delimiter = ","
     reader = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter)
-    return [[_cell_text(cell) for cell in row] for row in reader]
+    raw = list(reader)
+    if delimiter == "\t" and any("\t" in cell and "\n" in cell for row in raw for cell in row):
+        # Tab-separated files often come without any quoting. A cell that merely begins with
+        # a quotation mark then swallows the following rows, tabs and line ends included,
+        # which is how it shows: a cell holding both a line end and a tab. In such a file
+        # quotation marks are ordinary characters and every line is a row.
+        reader = csv.reader(
+            io.StringIO(text, newline=""), delimiter=delimiter, quoting=csv.QUOTE_NONE
+        )
+        raw = list(reader)
+    return [[_cell_text(cell) for cell in row] for row in raw]
 
 
 def xlsx_sheet_names(content: bytes) -> list[str]:
-    """List the worksheet names of an .xlsx file."""
-    return _open_workbook(content).sheetnames
+    """List the names of an .xlsx file's table sheets (chart sheets hold no rows)."""
+    workbook = _open_workbook(content)
+    try:
+        return [sheet.title for sheet in workbook.worksheets]
+    finally:
+        workbook.close()
 
 
 def _open_workbook(content: bytes):
@@ -109,9 +126,12 @@ def _read_xlsx(content: bytes, sheet: str | None) -> list[list[str]]:
     """Read one worksheet (the first if none is named) as rows of cell text."""
     workbook = _open_workbook(content)
     try:
-        if sheet is not None and sheet not in workbook.sheetnames:
+        tables = {ws.title: ws for ws in workbook.worksheets}
+        if not tables:
+            raise ValueError("The spreadsheet has no sheet with a table.")
+        if sheet is not None and sheet not in tables:
             raise ValueError(f"The spreadsheet has no sheet named “{sheet}”.")
-        ws = workbook[sheet] if sheet is not None else workbook.worksheets[0]
+        ws = tables[sheet] if sheet is not None else workbook.worksheets[0]
         rows = [[_cell_text(v) for v in row] for row in ws.iter_rows(values_only=True)]
     finally:
         workbook.close()

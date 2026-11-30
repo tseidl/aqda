@@ -14,12 +14,16 @@ import time
 from collections.abc import Callable
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 import httpx
 
 from aqda.db import get_db, _db_path
+from aqda.routers.settings import clean_ollama_url
 
 router = APIRouter()
+
+# Longest wait for Ollama's answer to one embedding request (generation sets its own limit).
+EMBED_TIMEOUT_SECONDS = 120
 
 # Shared HTTP client for Ollama calls (avoids creating new connections per request)
 _http_client: httpx.AsyncClient | None = None
@@ -28,7 +32,7 @@ _http_client: httpx.AsyncClient | None = None
 def _get_http_client() -> httpx.AsyncClient:
     global _http_client
     if _http_client is None or _http_client.is_closed:
-        _http_client = httpx.AsyncClient(timeout=120.0)
+        _http_client = httpx.AsyncClient(timeout=float(EMBED_TIMEOUT_SECONDS))
     return _http_client
 
 
@@ -40,6 +44,29 @@ OLLAMA_KEEP_ALIVE = "30m"
 # Track embedding progress for the UI
 _embedding_progress: dict = {"active": False, "current": 0, "total": 0, "doc_name": ""}
 
+# The search whose progress is shown: the one started last. An older search (cancelled, but
+# still waiting for Ollama's answer to its current request) can then neither overwrite the
+# numbers nor switch the display off when it stops.
+_progress_task = 0
+
+
+def _start_embedding_progress(task: int, total: int) -> None:
+    """Hand the progress display to ``task``, starting from zero."""
+    global _progress_task
+    if task < _progress_task:
+        # An older search (cancelled, but still on its way) must not take the display back
+        # from a newer one.
+        return
+    _progress_task = task
+    _embedding_progress.update(active=True, current=0, total=total, doc_name="")
+
+
+def _update_embedding_progress(task: int, **fields) -> None:
+    """Change the progress display, unless a newer search has taken it over."""
+    if task == _progress_task:
+        _embedding_progress.update(fields)
+
+
 # Cancellation tokens. Each embedding task takes the next number at handler entry;
 # POST /ai/cancel marks the newest task (and thereby every older one) as cancelled,
 # so a cancel can neither be erased by a later task nor spill over onto it.
@@ -47,14 +74,30 @@ _latest_task = 0
 _cancelled_up_to = 0
 
 
-def _begin_cancellable_task() -> int:
+# Tasks of "Summarize Theme" in the Codes tab. They run beside whatever the AI tab is doing:
+# Cancel in the AI tab does not stop them, and they have a progress display of their own.
+_summary_tasks: set[int] = set()
+
+
+def _begin_cancellable_task(summary: bool = False) -> int:
     global _latest_task
     _latest_task += 1
+    if summary:
+        _summary_tasks.add(_latest_task)
     return _latest_task
 
 
+# Which progress display a task reports to: "summary" (Codes tab) or "panel" (AI tab).
+def _group_of(task: int) -> str:
+    return "summary" if task in _summary_tasks else "panel"
+
+
+def _is_cancelled(task: int) -> bool:
+    return task <= _cancelled_up_to and task not in _summary_tasks
+
+
 def _check_cancelled(task: int) -> None:
-    if task <= _cancelled_up_to:
+    if _is_cancelled(task):
         raise HTTPException(409, "Cancelled")
 
 # Source types whose text AQDA embeds for search. text/pdf embed `content`;
@@ -113,6 +156,24 @@ async def _ollama_embed(
     return data["embeddings"]
 
 
+def _embedding_failure(exc: Exception) -> HTTPException:
+    """The error for a failed embedding request, with a reason the researcher can read.
+
+    httpx gives a timeout no text, so the plain exception would end the message after
+    "Ollama embedding failed:".
+    """
+    if isinstance(exc, httpx.TimeoutException):
+        minutes = EMBED_TIMEOUT_SECONDS // 60
+        reason = (
+            f"the embedding model did not respond for {minutes} minutes, so AQDA stopped "
+            "waiting. Try again (the model may still have been loading), or check whether "
+            "Ollama is busy with something else."
+        )
+    else:
+        reason = str(exc) or type(exc).__name__
+    return HTTPException(502, f"Ollama embedding failed: {reason}")
+
+
 # Ollama silently cuts prompts that exceed its context window, so AQDA sets the window
 # explicitly and fits the passages it sends into it (see _fit_passages).
 LLM_CONTEXT_TOKENS = 8192
@@ -140,10 +201,15 @@ LLM_IDLE_TIMEOUT_SECONDS = 600
 
 # Progress of the running generation, polled by the frontend. The answer is read as a stream,
 # so AQDA can show that something is happening even though it cannot say how long it will take.
-_generation_progress: dict = {"active": False, "phase": "", "words": 0, "started": 0.0}
+# One display per group (see `_group_of`), so a summary and a task of the AI tab that run at
+# the same time do not show each other's state.
+_generation_progress: dict[str, dict] = {
+    group: {"active": False, "phase": "", "words": 0, "started": 0.0}
+    for group in ("panel", "summary")
+}
 # Where the time of the last finished generation went, as reported by Ollama (seconds and
 # token counts): loading the model, reading the prompt, and writing (reasoning included).
-_last_generation: dict = {}
+_last_generation: dict[str, dict] = {"panel": {}, "summary": {}}
 
 
 def _generation_timing(final: dict) -> dict:
@@ -197,7 +263,9 @@ async def _ollama_generate(
     done_reason = None
     words, in_word = 0, False
     reasoned = False  # Ollama reports reasoning and writing as one duration
-    _generation_progress.update(active=True, phase="waiting", words=0, started=time.monotonic())
+    progress = _generation_progress[_group_of(task)]
+    timing = _last_generation[_group_of(task)]
+    progress.update(active=True, phase="waiting", words=0, started=time.monotonic())
     try:
         async with client.stream(
             "POST", f"{ollama_url}/api/generate", json=payload, timeout=timeout
@@ -221,19 +289,19 @@ async def _ollama_generate(
                 if data.get("thinking"):
                     reasoned = True
                     if not parts:
-                        _generation_progress["phase"] = "thinking"
+                        progress["phase"] = "thinking"
                 piece = data.get("response") or ""
                 if piece:
                     parts.append(piece)
                     words, in_word = _count_words(piece, words, in_word)
-                    _generation_progress.update(phase="writing", words=words)
+                    progress.update(phase="writing", words=words)
                 done_reason = data.get("done_reason") or done_reason
                 if data.get("done"):
-                    _last_generation.clear()
-                    _last_generation.update(_generation_timing(data), reasoned=reasoned)
+                    timing.clear()
+                    timing.update(_generation_timing(data), reasoned=reasoned)
                     break
     finally:
-        _generation_progress["active"] = False
+        progress["active"] = False
     response = "".join(parts)
     if done_reason == "length":
         if not response.strip():
@@ -247,7 +315,7 @@ async def _generate_or_fail(
     prompt: str, model: str, ollama_url: str, system: str, think: bool, task: int,
 ) -> str:
     """Run a generation and turn its failures into messages a researcher can act on."""
-    _last_generation.clear()
+    _last_generation[_group_of(task)].clear()
     generation = asyncio.ensure_future(
         _ollama_generate(prompt, model, ollama_url, system, think=think, task=task)
     )
@@ -256,7 +324,7 @@ async def _generate_or_fail(
         # so the check inside the stream would only run once the answer starts.
         while not generation.done():
             await asyncio.wait({generation}, timeout=0.25)
-            if not generation.done() and task <= _cancelled_up_to:
+            if not generation.done() and _is_cancelled(task):
                 generation.cancel()  # closes the connection, which stops the model
                 await asyncio.wait({generation})
                 raise HTTPException(409, "Cancelled")
@@ -513,27 +581,55 @@ def _chunk_id(doc_id: int, start: int, end: int, model: str, text: str) -> str:
 
 
 _SENTENCE_END = (".", "!", "?", "\n")
+# How far a suggestion may grow on each side to complete its sentence: half its own length
+# (which follows the chunk size), but at least this many characters.
+SNAP_MIN_REACH = 200
+
+
+def _inside_word(text: str, pos: int) -> bool:
+    """Whether ``pos`` lies between two characters of the same word."""
+    return 0 < pos < len(text) and not text[pos - 1].isspace() and not text[pos].isspace()
 
 
 def _snap_to_sentences(text: str, start: int, end: int) -> tuple[int, int]:
     """Expand a [start, end) span outward to the nearest sentence boundaries.
 
     Keeps suggested codings from beginning mid-sentence, so 'accepting' a
-    suggestion applies a clean, readable span.
+    suggestion applies a clean, readable span. Each side grows by at most half the
+    span's length (at least SNAP_MIN_REACH characters): text without sentence marks
+    (some transcripts, scanned pages) would otherwise turn the span into the whole
+    document. A side with no sentence boundary within reach only completes the word
+    it cuts.
     """
     n = len(text)
     start = max(0, min(start, n))
     end = max(start, min(end, n))
+    reach = max((end - start) // 2, SNAP_MIN_REACH)
+    lowest, highest = max(0, start - reach), min(n, end + reach)
     # Walk the start back to just after the previous sentence terminator.
     s = start
-    while s > 0 and text[s - 1] not in _SENTENCE_END:
+    while s > lowest and text[s - 1] not in _SENTENCE_END:
         s -= 1
+    if s > 0 and text[s - 1] not in _SENTENCE_END:
+        # No sentence starts within reach: begin with a whole word instead.
+        s = start
+        while s > lowest and _inside_word(text, s):
+            s -= 1
+        if _inside_word(text, s):
+            s = start
     while s < end and text[s] in " \t\r\n":
         s += 1
     # Walk the end forward to finish the current sentence.
     e = end
-    while e < n and text[e - 1] not in _SENTENCE_END:
+    while e < highest and text[e - 1] not in _SENTENCE_END:
         e += 1
+    if e < n and text[e - 1] not in _SENTENCE_END:
+        # No sentence ends within reach: end with a whole word instead.
+        e = end
+        while e < highest and _inside_word(text, e):
+            e += 1
+        if _inside_word(text, e):
+            e = end
     while e > s and text[e - 1] in " \t\r\n":
         e -= 1
     if e <= s:
@@ -553,20 +649,22 @@ def _finalize_suggestions(
     two overlapping chunks can snap to the same sentences, so both checks must run
     on the final spans: otherwise 'Apply' would create overlapping duplicate codings.
     Document text is fetched through ``get_text`` only for documents actually
-    reached before ``top_k`` suggestions survive.
+    reached before ``top_k`` suggestions survive. A document without text by now
+    (deleted, or excluded from AI, while the search ran) gives no suggestions.
     """
     seen: set[tuple[int, int, int]] = set()
     final: list[dict] = []
     texts: dict[int, str] = {}
     for result in results:
         doc_id = result["document_id"]
-        start, end, text = result["start_pos"], result["end_pos"], result["text"]
+        start, end = result["start_pos"], result["end_pos"]
         if doc_id not in texts:
             texts[doc_id] = get_text(doc_id) or ""
         content = texts[doc_id]
-        if content:
-            start, end = _snap_to_sentences(content, start, end)
-            text = content[start:end]
+        if not content:
+            continue
+        start, end = _snap_to_sentences(content, start, end)
+        text = content[start:end]
         if not text.strip() or (doc_id, start, end) in seen:
             continue
         if any(start < c_end and end > c_start for c_start, c_end in existing.get(doc_id, [])):
@@ -595,24 +693,31 @@ async def _embed_and_store(
         raise HTTPException(503, "Cannot connect to Ollama. Make sure it is running.")
     except Exception as exc:
         # Never report a search over only the batches that happened to succeed.
-        raise HTTPException(502, f"Ollama embedding failed: {exc}")
+        raise _embedding_failure(exc)
     # A cancel that arrived during the Ollama call must not be followed by writes.
     _check_cancelled(task)
+    insert = (
+        "INSERT OR IGNORE INTO embedding_cache "
+        "(id, document_id, project_id, model, start_pos, end_pos, chunk_text, embedding) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    )
+    rows = [
+        (cid, doc_id, project_id, embed_model, chunk["start"], chunk["end"],
+         chunk["text"], _pack_embedding(embedding))
+        for (cid, doc_id, chunk), embedding in zip(batch, embeddings)
+    ]
     try:
-        conn.executemany(
-            "INSERT OR IGNORE INTO embedding_cache "
-            "(id, document_id, project_id, model, start_pos, end_pos, chunk_text, embedding) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            [
-                (cid, doc_id, project_id, embed_model, chunk["start"], chunk["end"],
-                 chunk["text"], _pack_embedding(embedding))
-                for (cid, doc_id, chunk), embedding in zip(batch, embeddings)
-            ],
-        )
-        conn.commit()
+        conn.executemany(insert, rows)
     except sqlite3.IntegrityError:
-        # A document deleted while it was being embedded; the search skips it anyway.
+        # A document was deleted while it was being embedded. The batch may hold passages
+        # of other documents too, so store it row by row and skip only the deleted one's.
         conn.rollback()
+        for row in rows:
+            try:
+                conn.execute(insert, row)
+            except sqlite3.IntegrityError:
+                continue
+    conn.commit()
 
 
 async def _embed_documents(
@@ -639,8 +744,7 @@ async def _embed_documents(
         pending: list[tuple[str, int, dict]] = []
         for i, doc in enumerate(docs):
             _check_cancelled(task)
-            _embedding_progress["current"] = i + 1
-            _embedding_progress["doc_name"] = doc["name"]
+            _update_embedding_progress(task, current=i + 1, doc_name=doc["name"])
             # Content is loaded one document at a time to save memory.
             row = conn.execute(
                 "SELECT content, transcript, source_type FROM document WHERE id=?", (doc["id"],)
@@ -732,9 +836,12 @@ async def embedding_progress():
 
 
 @router.get("/generation-progress")
-async def generation_progress():
-    """What the running generation is doing: waiting for the model, reasoning, or writing."""
-    progress = _generation_progress
+async def generation_progress(group: str = "panel"):
+    """What the running generation is doing: waiting for the model, reasoning, or writing.
+
+    ``group`` is "panel" for the AI tab's tools or "summary" for Summarize Theme.
+    """
+    progress = _generation_progress["summary" if group == "summary" else "panel"]
     seconds = int(time.monotonic() - progress["started"]) if progress["active"] else 0
     return {
         "active": progress["active"],
@@ -758,7 +865,7 @@ class SimilarSearchRequest(BaseModel):
     query: str
     code_id: int | None = None
     document_ids: list[int] | None = None
-    top_k: int = 10
+    top_k: int = Field(10, ge=1)
     embedding_model: str | None = None
     llm_model: str | None = None
 
@@ -768,7 +875,7 @@ async def find_similar(req: SimilarSearchRequest):
     """Find passages similar to a query or code description using embeddings."""
     task = _begin_cancellable_task()  # registered before the first await
     settings = await _get_settings()
-    ollama_url = settings.get("ollama_url", "http://localhost:11434")
+    ollama_url = clean_ollama_url(settings.get("ollama_url"))
     embed_model = req.embedding_model or settings.get("embedding_model", "nomic-embed-text")
     chunk_size = int(settings.get("chunk_size", "500"))
     chunk_overlap = int(settings.get("chunk_overlap", "50"))
@@ -785,13 +892,16 @@ async def find_similar(req: SimilarSearchRequest):
         db = await get_db()
         try:
             cursor = await db.execute(
-                "SELECT name, description FROM code WHERE id=?", (req.code_id,)
+                "SELECT name, description FROM code "
+                "WHERE id=? AND project_id=? AND deleted_at IS NULL",
+                (req.code_id, req.project_id),
             )
             code = await cursor.fetchone()
-            if code:
-                query_text = f"{code['name']}: {code['description']}\n{query_text}"
         finally:
             await db.close()
+        if not code:
+            raise HTTPException(404, "Code not found")
+        query_text = f"{code['name']}: {code['description']}\n{query_text}"
 
     # Get document list (without content — content loaded one at a time during embedding)
     db = await get_db()
@@ -820,15 +930,14 @@ async def find_similar(req: SimilarSearchRequest):
         return []
 
     # Ensure all documents are embedded
-    _embedding_progress["active"] = True
-    _embedding_progress["total"] = len(docs)
+    _start_embedding_progress(task, len(docs))
     try:
         await _embed_documents(
             docs, req.project_id, embed_model, ollama_url,
             chunk_size, chunk_overlap, chunk_mode, task,
         )
     finally:
-        _embedding_progress["active"] = False
+        _update_embedding_progress(task, active=False)
 
     # Embed query and search
     _check_cancelled(task)
@@ -836,8 +945,8 @@ async def find_similar(req: SimilarSearchRequest):
         query_embedding = await _ollama_embed(query_text, embed_model, ollama_url)
     except httpx.ConnectError:
         raise HTTPException(503, "Cannot connect to Ollama. Make sure it is running.")
-    except Exception as e:
-        raise HTTPException(502, f"Ollama embedding failed: {e}")
+    except Exception as exc:
+        raise _embedding_failure(exc)
 
     # Scope the search to the resolved (non-excluded, still-existing) documents so
     # cached chunks from reference/deleted docs never surface in results.
@@ -848,6 +957,21 @@ async def find_similar(req: SimilarSearchRequest):
         query_embedding, req.project_id, embed_model,
         req.top_k, search_doc_ids,
     )
+
+    # The list of documents was read before the embedding work, which can take a while. A
+    # document taken out of AI features or deleted in the meantime is left out after all.
+    db = await get_db()
+    try:
+        rows = await (
+            await db.execute(
+                "SELECT id FROM document WHERE project_id=? AND COALESCE(exclude_from_ai, 0)=0",
+                (req.project_id,),
+            )
+        ).fetchall()
+    finally:
+        await db.close()
+    still_included = {row["id"] for row in rows}
+    results = [r for r in results if r["document_id"] in still_included]
 
     # Add document names
     doc_names = {doc["id"]: doc["name"] for doc in docs}
@@ -861,7 +985,7 @@ async def find_similar(req: SimilarSearchRequest):
 class AutoCodeRequest(BaseModel):
     project_id: int
     code_id: int
-    top_k: int = 20
+    top_k: int = Field(20, ge=1)
     embedding_model: str | None = None
 
 
@@ -940,11 +1064,14 @@ async def suggest_codings(req: AutoCodeRequest):
                     (row["start_pos"], row["end_pos"])
                 )
 
+            # The document's text as it is now; None once the document is gone or was
+            # excluded from AI, which can happen while the embedding work runs.
             def get_text(doc_id: int) -> str | None:
                 row = conn.execute(
                     "SELECT CASE WHEN source_type='audio' THEN transcript ELSE content END "
-                    "AS text FROM document WHERE id=?",
-                    (doc_id,),
+                    "AS text FROM document "
+                    "WHERE id=? AND project_id=? AND COALESCE(exclude_from_ai, 0)=0",
+                    (doc_id, req.project_id),
                 ).fetchone()
                 return row["text"] if row else None
 
@@ -968,9 +1095,17 @@ class SummarizeCodeRequest(BaseModel):
 @router.post("/summarize-code")
 async def summarize_code(req: SummarizeCodeRequest):
     """Generate an LLM summary of all passages coded under a specific code."""
-    task = _begin_cancellable_task()  # registered before the first await
+    task = _begin_cancellable_task(summary=True)  # registered before the first await
+    try:
+        return await _summarize_code(req, task)
+    finally:
+        _summary_tasks.discard(task)
+
+
+# The work of summarize_code, for a task that is registered as a summary.
+async def _summarize_code(req: SummarizeCodeRequest, task: int):
     settings = await _get_settings()
-    ollama_url = settings.get("ollama_url", "http://localhost:11434")
+    ollama_url = clean_ollama_url(settings.get("ollama_url"))
     llm_model = req.llm_model or settings.get("llm_model", "")
 
     if not llm_model:
@@ -1036,7 +1171,7 @@ async def summarize_code(req: SummarizeCodeRequest):
         "summary": _plain_text(response),
         "segment_count": len(chosen),
         "total_segments": len(segments),
-        "timing": dict(_last_generation),
+        "timing": dict(_last_generation[_group_of(task)]),
     }
 
 
@@ -1076,7 +1211,7 @@ async def consistency_check(req: ConsistencyCheckRequest):
     """Check coding consistency by flagging segments that are outliers for their code."""
     task = _begin_cancellable_task()
     settings = await _get_settings()
-    ollama_url = settings.get("ollama_url", "http://localhost:11434")
+    ollama_url = clean_ollama_url(settings.get("ollama_url"))
     embed_model = req.embedding_model or settings.get("embedding_model", "nomic-embed-text")
 
     if not embed_model:
@@ -1134,7 +1269,7 @@ async def consistency_check(req: ConsistencyCheckRequest):
                     )
                 except Exception as exc:
                     # Missing segments would change the centroid and outlier scores.
-                    raise HTTPException(502, f"Ollama embedding failed: {exc}")
+                    raise _embedding_failure(exc)
 
             _check_cancelled(task)
 
@@ -1235,7 +1370,7 @@ async def suggest_hierarchy(req: HierarchySuggestRequest):
     """Ask an LLM to suggest a hierarchical grouping for the project's codebook."""
     task = _begin_cancellable_task()  # registered before the first await
     settings = await _get_settings()
-    ollama_url = settings.get("ollama_url", "http://localhost:11434")
+    ollama_url = clean_ollama_url(settings.get("ollama_url"))
     llm_model = req.llm_model or settings.get("llm_model", "")
 
     if not llm_model:
@@ -1329,7 +1464,7 @@ async def suggest_hierarchy(req: HierarchySuggestRequest):
     response = await _generate_or_fail(prompt, llm_model, ollama_url, system, think, task)
     # A suggestion cut off at the length limit may lack groups even when its JSON parses.
     coverage["answer_truncated"] = response.endswith(LENGTH_LIMIT_NOTE)
-    coverage["timing"] = dict(_last_generation)
+    coverage["timing"] = dict(_last_generation[_group_of(task)])
 
     # Parse the whole response as JSON, else the outermost {...} block within it.
     json_match = re.search(r'\{[\s\S]*\}', response)
@@ -1366,7 +1501,7 @@ async def generate_definition(req: GenerateDefinitionRequest):
     """Generate a code definition from its coded passages using an LLM."""
     task = _begin_cancellable_task()  # registered before the first await
     settings = await _get_settings()
-    ollama_url = settings.get("ollama_url", "http://localhost:11434")
+    ollama_url = clean_ollama_url(settings.get("ollama_url"))
     llm_model = req.llm_model or settings.get("llm_model", "")
 
     if not llm_model:
@@ -1448,5 +1583,5 @@ async def generate_definition(req: GenerateDefinitionRequest):
         "definition": _plain_text(response),
         "segment_count": len(chosen),
         "total_segments": len(segments),
-        "timing": dict(_last_generation),
+        "timing": dict(_last_generation[_group_of(task)]),
     }

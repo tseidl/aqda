@@ -129,6 +129,13 @@ function rangeFromOffsets(root: HTMLElement, start: number, end: number): Range 
   return null;
 }
 
+// A picture or recording is stored inside the project as a data address. Anything else in
+// its place (possible only in a crafted project file) is not loaded: an outside address
+// would tell a stranger's server that, and when, the document was opened.
+function storedMedia(content: string | undefined, kind: 'image' | 'audio'): string | undefined {
+  return content?.startsWith(`data:${kind}/`) ? content : undefined;
+}
+
 // Focus a popup field without scrolling the document to it (a stable ref callback, so it
 // runs once when the field appears).
 const focusWithoutScroll = (el: HTMLElement | null) => el?.focus({ preventScroll: true });
@@ -313,14 +320,17 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
   });
   const canMarkSpeakers = whisperStatus?.speaker_labels !== false;
   const askTranscribeAgain = async () => {
+    const id = doc.id;
     setTranscribeError(null);
     // Start from the number of speakers the current transcript has, so that a new
     // transcript does not lose its speaker turns by oversight.
     setSpeakerCount(Math.max(1, doc.transcript_info?.speakers.length ?? 1));
     try {
-      setRedoImpact(await docsApi.transcribeImpact(doc.id));
+      const impact = await docsApi.transcribeImpact(id);
+      // The answer belongs to the recording that asked; another one may be open by now.
+      if (shownDocId.current === id) setRedoImpact(impact);
     } catch (err) {
-      setTranscribeError(readableError(err));
+      if (shownDocId.current === id) setTranscribeError(readableError(err));
     }
   };
 
@@ -561,6 +571,9 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
     type Event = { pos: number; type: 'start' | 'end'; coding?: Coding; memo?: Memo; highlight?: boolean };
     const events: Event[] = [];
     for (const c of codings) {
+      // A coding without any length (left by the repair of very old positions) would never
+      // be closed again and colour the rest of the document.
+      if (c.end_pos <= c.start_pos) continue;
       events.push({ pos: c.start_pos, type: 'start', coding: c });
       events.push({ pos: c.end_pos, type: 'end', coding: c });
     }
@@ -638,6 +651,9 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
     setMemoDraft(null);
     setShowNewCodeInput(false);
     setPendingCode(null);
+    // The window listing a passage's codes belongs to the document it was opened in; left
+    // open, its Remove button would act on a coding of a document that is no longer shown.
+    setClickedCoding(null);
   }, [doc.id]);
 
   // Handle text selection or click on coded passage
@@ -1203,7 +1219,7 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
         {doc.source_type === 'image' ? (
           <div className="p-6 flex items-center justify-center">
             <img
-              src={doc.content}
+              src={storedMedia(doc.content, 'image')}
               alt={doc.name}
               className="max-w-full max-h-[80vh] object-contain rounded shadow-sm"
             />
@@ -1212,7 +1228,7 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
           <div>
             {/* Audio player; it stays in view while the transcript scrolls */}
             <div className="sticky top-0 z-30 px-4 pt-4 pb-2 bg-white">
-              <audio ref={audioRef} controls className="w-full" src={doc.content}>
+              <audio ref={audioRef} controls className="w-full" src={storedMedia(doc.content, 'audio')}>
                 Your browser does not support the audio element.
               </audio>
             </div>

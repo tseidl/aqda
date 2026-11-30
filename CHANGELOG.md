@@ -8,7 +8,8 @@ Not released yet; this section collects what the next version will contain.
 - **Transcription shows its progress and can be stopped** — while a recording is transcribed,
   AQDA shows what it is doing and how far it is (also after reloading the page, or when the
   transcription was started in another window), and **Stop** ends it without changing
-  anything.
+  anything. The step that works out who speaks cannot be interrupted; Stop then takes effect
+  when that step is done.
 - **Speaker and time in the exports** — in the CSV exports of coded segments and of
   statements, a coded passage of a transcript carries two more columns at the end: `speaker`,
   and `time`, the moment its paragraph begins in the recording. Scripts that read the files
@@ -19,6 +20,60 @@ Not released yet; this section collects what the next version will contain.
 ### Improvements
 - **Moving a code is saved as one change** — dragging a code used to save every affected
   code separately, which could leave the order half saved after a failure.
+- **Text files with Windows line endings** are stored with single line ends, so positions of
+  coded passages count the same way as in other programs that read an exported project.
+- **The analysis export (.json) explains its positions** and how a transcript's paragraphs
+  (time and speaker) relate to the coded passages.
+
+### Bug fixes
+These came out of a second, general review of the whole application.
+
+- **"Delete" in the document list could delete documents you no longer saw** — documents
+  selected before a search or filter stayed selected and were deleted along with the visible
+  ones. Deleting now acts only on the selected documents that are shown, and says how many
+  more are selected but hidden.
+- **The list of a passage's codes stayed open over another document**, where its Remove
+  button acted on the document you had left.
+- **Tab-separated files could lose rows on import** — a cell beginning with a quotation mark
+  swallowed the following rows into one document.
+- **Memos**: an editor opened again right after saving could save the older text over the
+  newer one; the text of a passage memo that could not be saved was lost (it is now kept in
+  the Memos tab for copying); a memo title cut in the middle of an emoji could not be saved.
+- **Collaboration**: after you took over a colleague's version in a conflict, a later
+  version built on the one you gave up could replace your project as if it were an update;
+  it is now shown as a concurrent version. Exports made while a colleague's version arrived
+  could lose all document variables.
+- **The analysis export (.json) contained full transcripts** although it says that documents
+  come without their text.
+- **Model runs**: the example program sent image documents to the model service as encoded
+  image data; images and untranscribed recordings are now left out. A run that ended by an
+  error was marked finished; a quote could be placed wrongly when its context ended inside
+  an accented letter; merging a run's "Proposed by …" code into one of your codes hid that
+  code from later runs; counts of coded segments in the list of runs were off.
+- **AI tools**: an Ollama address with a slash at the end broke every AI tool while the
+  status looked fine. A document excluded from AI, or deleted, while a search was running
+  could still appear among the suggestions; a document deleted during a search could make
+  the passages of other documents vanish from the results; in texts without sentence marks a
+  suggested passage could grow to the whole document; a cancelled search could switch off
+  the progress display of the next one; an empty result now says so instead of showing
+  nothing; and a timeout of the embedding model has a readable message. Cancel in the AI
+  tab no longer stops a Summarize Theme that is running in the Codes tab, and the two no
+  longer show each other's progress.
+- **Coding fields**: an answer on a removed coding could block changing a field's kind for
+  good.
+- **Spreadsheets**: chart sheets no longer break the import; empty rows above the header
+  are skipped; the import dialog could lock itself.
+- **Empty files** (typically cloud placeholders that are not downloaded) are refused with a
+  hint instead of being imported as broken recordings or pictures.
+- **Transcription** (follow-ups to 0.9.1): the question "Transcribe again" could appear on
+  a recording opened in the meantime; typing on in a speaker's name while it was being saved
+  could be wiped.
+
+### Security
+- **Project files from outside are checked more strictly** — a file with database views or
+  triggers is refused, codes whose parents form a loop are imported at the top level, and a
+  picture or recording is only loaded from inside the project file.
+- **The development server's address is no longer trusted in an installed AQDA.**
 
 ## 0.9.1
 

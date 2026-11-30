@@ -18,6 +18,7 @@ from aqda.db import (
     read_snapshot_format_async,
 )
 from aqda.services.coding_fields import project_has_runs_or_fields
+from aqda import db as db_module
 from aqda.services.coding_runs import refuse_while_run_in_progress
 from aqda.services.transcription import refuse_while_transcribing
 
@@ -257,6 +258,30 @@ async def _delete_project_contents(dst, project_id: int) -> None:
     await dst.execute("DELETE FROM code WHERE project_id=?", (project_id,))
 
 
+# Refuse a project file that holds views or triggers; see db.UNSAFE_PACKAGE_SQL.
+async def _refuse_unsafe_package(src) -> None:
+    unsafe = await (await src.execute(db_module.UNSAFE_PACKAGE_SQL)).fetchone()
+    if unsafe and unsafe[0]:
+        raise HTTPException(400, "This is not a project file written by AQDA.")
+
+
+# The codes of an imported project whose parents form a loop (A under B under A). AQDA never
+# writes that, but a damaged or crafted file can hold it, and a loop would hang every step
+# that walks from a code to its parents or children. Such codes come in at the top level.
+def _codes_in_parent_loops(source_codes) -> set[int]:
+    parents = {code["id"]: _value(code, "parent_id") for code in source_codes}
+    looped: set[int] = set()
+    for start in parents:
+        seen: list[int] = []
+        current = start
+        while current in parents and current not in seen:
+            seen.append(current)
+            current = parents[current]
+        if current in seen:
+            looped.update(seen[seen.index(current):])
+    return looped
+
+
 def _value(row, key: str, default=None):
     """Read an optional column from an aiosqlite.Row (for legacy packages)."""
     try:
@@ -316,10 +341,25 @@ async def _classify_same_lineage(
         return "conflict"
 
     cursor = await dst.execute(
-        "SELECT snapshot_id, revision FROM project_snapshot WHERE project_id=?",
+        "SELECT snapshot_id, parent_snapshot_id, revision FROM project_snapshot "
+        "WHERE project_id=?",
         (local_project["id"],),
     )
-    local_snapshots = {row["snapshot_id"]: row["revision"] for row in await cursor.fetchall()}
+    rows = {row["snapshot_id"]: row for row in await cursor.fetchall()}
+    # Only the versions this project descends from count. A project that took over a
+    # colleague's version in a conflict still holds the snapshots of the version it gave up;
+    # a later version built on those is a conflict with the current one, not an update.
+    # Projects without a recorded current version (from older AQDA) keep the old comparison.
+    head = _value(local_project, "head_snapshot_id")
+    if head in rows:
+        lineage: set[str] = set()
+        current = head
+        while current in rows and current not in lineage:
+            lineage.add(current)
+            current = rows[current]["parent_snapshot_id"]
+    else:
+        lineage = set(rows)
+    local_snapshots = {snapshot_id: rows[snapshot_id]["revision"] for snapshot_id in lineage}
 
     if incoming_head in local_snapshots:
         if local_project["revision"] == incoming_revision:
@@ -530,9 +570,10 @@ async def _copy_project_contents(
             ),
         )
         code_map[code["id"]] = cursor.lastrowid
+    looped = _codes_in_parent_loops(source_codes)
     for code in source_codes:
         parent_id = _value(code, "parent_id")
-        if parent_id in code_map:
+        if parent_id in code_map and code["id"] not in looped:
             await dst.execute(
                 "UPDATE code SET parent_id=? WHERE id=?",
                 (code_map[parent_id], code_map[code["id"]]),
@@ -556,10 +597,11 @@ async def _copy_project_contents(
 
     coding_map: dict[int, int] = {}
     if doc_map:
-        placeholders = ",".join("?" * len(doc_map))
+        # By project, not by a list of document IDs (SQLite limits the values per query).
         cursor = await src.execute(
-            f"SELECT * FROM coding WHERE document_id IN ({placeholders})",
-            list(doc_map),
+            "SELECT cg.* FROM coding cg JOIN document d ON d.id=cg.document_id "
+            "WHERE d.project_id=?",
+            (source_project_id,),
         )
         for coding in await cursor.fetchall():
             new_doc = doc_map.get(coding["document_id"])
@@ -757,6 +799,8 @@ async def import_package_bytes(
     try:
         src = await aiosqlite.connect(tmp.name)
         src.row_factory = aiosqlite.Row
+        # First statement on a file from outside: nothing in its schema is trusted.
+        await src.execute("PRAGMA trusted_schema=OFF")
         dst = await get_db()
 
         try:
@@ -764,6 +808,7 @@ async def import_package_bytes(
                 check = await (await src.execute("PRAGMA quick_check")).fetchone()
                 if not check or check[0] != "ok":
                     raise HTTPException(400, "The project snapshot is incomplete or corrupted")
+                await _refuse_unsafe_package(src)
                 try:
                     cursor = await src.execute("SELECT * FROM project WHERE deleted_at IS NULL")
                 except aiosqlite.OperationalError as exc:
@@ -994,11 +1039,14 @@ async def refresh_conflict_copy(
     try:
         src = await aiosqlite.connect(tmp.name)
         src.row_factory = aiosqlite.Row
+        # First statement on a file from outside: nothing in its schema is trusted.
+        await src.execute("PRAGMA trusted_schema=OFF")
         dst = await get_db()
 
         check = await (await src.execute("PRAGMA quick_check")).fetchone()
         if not check or check[0] != "ok":
             raise HTTPException(400, "The collaboration snapshot is incomplete or corrupted")
+        await _refuse_unsafe_package(src)
         try:
             source_project = await (
                 await src.execute(
@@ -1020,6 +1068,9 @@ async def refresh_conflict_copy(
             raise HTTPException(404, "Conflict copy no longer exists")
         await refuse_while_run_in_progress(
             dst, [target_project_id], f"update the reference copy “{target['name']}”"
+        )
+        refuse_while_transcribing(
+            [target_project_id], f"update the reference copy “{target['name']}”"
         )
         await _check_older_format(dst, incoming_format, target)
 

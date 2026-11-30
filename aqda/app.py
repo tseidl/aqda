@@ -1,5 +1,6 @@
 """FastAPI application — serves both API and the frontend SPA."""
 
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -40,8 +41,14 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="AQDA", version=__version__, lifespan=lifespan)
 
 _LOCAL_BROWSER_HOSTS = {"127.0.0.1", "localhost", "::1"}
-# The Vite development server proxies /api requests to the local app.
+# The Vite development server proxies /api requests to the local app. Its origin is accepted
+# only when AQDA is started for development (AQDA_DEV=1): in an installed AQDA, any other
+# program serving a page on that port could otherwise send it requests.
 _DEV_SERVER_PORT = 5173
+
+
+def _dev_server_allowed() -> bool:
+    return os.environ.get("AQDA_DEV") == "1"
 
 
 def _parse_port(text: str) -> int | None:
@@ -84,7 +91,10 @@ def _is_local_origin(origin: str, request_port: int | None) -> bool:
         return False
     if parts.scheme != "http" or parts.hostname not in _LOCAL_BROWSER_HOSTS:
         return False
-    return (origin_port or 80) in {request_port or 80, _DEV_SERVER_PORT}
+    allowed = {request_port or 80}
+    if _dev_server_allowed():
+        allowed.add(_DEV_SERVER_PORT)
+    return (origin_port or 80) in allowed
 
 
 @app.middleware("http")

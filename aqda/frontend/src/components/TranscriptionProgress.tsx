@@ -12,7 +12,8 @@ export interface TranscriptionState {
 // What is happening, in a researcher's words.
 function describe(state: TranscriptionState | undefined): string {
   if (!state?.running) return 'Starting…';
-  if (state.stopping) return 'Stopping…';
+  // The speaker step cannot be interrupted; stopping waits for it.
+  if (state.stopping) return state.stage === 'speakers' ? 'Stopping when this step is done…' : 'Stopping…';
   const share = state.percent === null || state.percent === undefined ? '' : `: ${state.percent} %`;
   switch (state.stage) {
     case 'waiting': return 'Waiting for another transcription to finish';
@@ -43,7 +44,7 @@ export function TranscriptionProgress({ state, onStop }: { state: TranscriptionS
         </p>
         <button
           onClick={onStop}
-          disabled={!state?.running || state.stopping}
+          disabled={!state?.running || state.stopping || state.stage === 'saving'}
           className="flex shrink-0 items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-gray-700 bg-white border border-gray-300 rounded-md hover:bg-gray-50 disabled:opacity-50"
           title="Stop the transcription; nothing is changed"
         >

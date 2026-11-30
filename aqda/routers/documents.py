@@ -201,7 +201,10 @@ def _decode_text_bytes(data: bytes) -> str:
             text = data.decode("utf-8")
         except UnicodeDecodeError:
             text = data.decode("latin-1")
-    return text.replace(chr(0xFEFF), "").replace("\x00", "")
+    text = text.replace(chr(0xFEFF), "").replace("\x00", "")
+    # One kind of line end. Windows files end lines with two characters; kept, they count
+    # as two in every position after them, which other QDA programs may read differently.
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _detect_source_type(filename: str) -> str:
@@ -234,6 +237,12 @@ async def _read_upload_text(filename: str, content_bytes: bytes) -> tuple[str, s
         raise ValueError(OLD_EXCEL_MESSAGE)
     if source_type == "table":
         raise ValueError(TABLE_MESSAGE)
+    if not content_bytes:
+        # Typically a file in a cloud folder that is listed but not downloaded yet.
+        raise ValueError(
+            "The file is empty (0 bytes). If it is kept in a cloud folder, make sure it has "
+            "been downloaded to this computer, then import it again."
+        )
     if source_type == "pdf":
         return "pdf", await _extract_pdf_text(content_bytes)
     if source_type == "docx":
@@ -379,6 +388,13 @@ async def _read_table_upload(file: UploadFile) -> tuple[str, bytes]:
     content = await file.read()
     if len(content) > MAX_UPLOAD_BYTES:
         raise HTTPException(413, f"File too large. Maximum size is {MAX_UPLOAD_BYTES // (1024*1024)} MB.")
+    if not content:
+        # Typically a file in a cloud folder that is listed but not downloaded yet.
+        raise HTTPException(
+            400,
+            "The file is empty (0 bytes). If it is kept in a cloud folder, make sure it has "
+            "been downloaded to this computer, then import it again.",
+        )
     return file.filename or "table.csv", content
 
 
@@ -1058,6 +1074,8 @@ async def transcribe_impact(document_id: int):
         await db.close()
 
 
+STOPPED_MESSAGE = "The transcription was stopped. Nothing was changed."
+
 # Recordings being transcribed right now (document IDs): a second request for one is refused.
 _TRANSCRIBING: set[int] = set()
 # How far each of them is: stage, fraction (0 to 1, or None), when it started, and whether
@@ -1098,6 +1116,9 @@ async def cancel_transcription(document_id: int):
     state = _PROGRESS.get(document_id)
     if state is None:
         return {"running": False}
+    if state["stage"] == "saving":
+        # The transcript is being put in place; from here on it cannot be taken back.
+        return {"running": True, "stopping": False}
     state["cancel"] = True
     return {"running": True, "stopping": True}
 
@@ -1129,6 +1150,25 @@ async def transcribe_audio(
     if model is not None and model not in WHISPER_MODELS:
         raise HTTPException(400, "Transcription model must be one of: " + ", ".join(WHISPER_MODELS))
 
+    # Checked and marked in one step, before anything is awaited: two requests arriving
+    # together cannot both pass.
+    if document_id in _TRANSCRIBING:
+        raise HTTPException(
+            409,
+            "This recording is already being transcribed. The transcript appears when that "
+            "is finished.",
+        )
+    _TRANSCRIBING.add(document_id)
+    try:
+        return await _transcribe_marked(document_id, replace, speakers, model)
+    finally:
+        _TRANSCRIBING.discard(document_id)
+
+
+# Transcribe a recording that is already marked as being transcribed (see transcribe_audio).
+async def _transcribe_marked(
+    document_id: int, replace: bool, speakers: int, model: str | None
+) -> dict:
     # Read what is needed and let the connection go: transcribing can take a long time.
     db = await get_db()
     try:
@@ -1142,12 +1182,6 @@ async def transcribe_audio(
         if doc["transcript"] and not replace:
             raise HTTPException(
                 409, "This recording already has a transcript. Confirm to replace it."
-            )
-        if document_id in _TRANSCRIBING:
-            raise HTTPException(
-                409,
-                "This recording is already being transcribed. The transcript appears when "
-                "that is finished.",
             )
         # content format: data:<mime>;base64,<data>
         content = doc["content"]
@@ -1173,7 +1207,6 @@ async def transcribe_audio(
     def report(stage: str, fraction: float | None = None) -> None:
         state["stage"], state["fraction"] = stage, fraction
 
-    _TRANSCRIBING.add(document_id)
     _PROGRESS[document_id] = state
     queue = _transcription_queue()
     has_turn = False
@@ -1203,7 +1236,12 @@ async def transcribe_audio(
                     db_module.DATA_DIR / "models", report, lambda: state["cancel"],
                 )
             except TranscriptionCancelled:
-                raise HTTPException(409, "The transcription was stopped. Nothing was changed.")
+                raise HTTPException(409, STOPPED_MESSAGE)
+            except asyncio.CancelledError:
+                # The request itself was abandoned (AQDA is closing): tell the work in the
+                # other thread to stop too, instead of letting it run on unseen.
+                state["cancel"] = True
+                raise
             except TranscriptionError as exc:
                 raise HTTPException(500, str(exc))
             except Exception as exc:
@@ -1218,17 +1256,25 @@ async def transcribe_audio(
                 raise HTTPException(
                     500, f'Transcription with the Whisper model "{model}" failed: {exc}'
                 )
+            # Last moment to stop: asked for during the final sentence or the speaker step,
+            # the request must not replace a transcript and what is coded on it after all.
+            # Marking the stage and reading the request happen without a pause in between,
+            # so a Stop either comes before this line or is answered with "too late".
+            if state["cancel"]:
+                raise HTTPException(409, STOPPED_MESSAGE)
+            report("saving")
             if not transcript.strip():
                 raise HTTPException(400, "Transcription produced no text")
-            report("saving")
             return await _store_transcript(document_id, transcript, info, replace)
     finally:
         if has_turn:
             queue.release()
         _PROGRESS.pop(document_id, None)
-        _TRANSCRIBING.discard(document_id)
         if tmp_path and os.path.exists(tmp_path):
-            os.unlink(tmp_path)
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass  # still open in an abandoned transcription (Windows); the system clears it
 
 
 async def _store_transcript(document_id: int, transcript: str, info: dict, replace: bool) -> dict:

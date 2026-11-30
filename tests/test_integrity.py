@@ -219,7 +219,8 @@ async def test_export_fidelity_and_api_404(tmp_path, use_data_dir):
 
 
 @pytest.mark.asyncio
-async def test_same_origin_writes_follow_the_chosen_port():
+async def test_same_origin_writes_follow_the_chosen_port(monkeypatch):
+    monkeypatch.delenv("AQDA_DEV", raising=False)
     # Browsers attach Origin to every same-origin POST, so `aqda --port 9000`
     # must accept its own origin while still rejecting other sites and ports.
     transport = httpx.ASGITransport(app=app)
@@ -240,8 +241,20 @@ async def test_same_origin_writes_follow_the_chosen_port():
         )
     assert same_origin.status_code == 404
     assert other_port.status_code == 403
-    assert dev_server.status_code == 404
+    # The development server's origin counts only when AQDA runs for development.
+    assert dev_server.status_code == 403
     assert https_origin.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_dev_server_origin_is_accepted_only_in_development(monkeypatch):
+    monkeypatch.setenv("AQDA_DEV", "1")
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:9000") as client:
+        dev_server = await client.post(
+            "/api/definitely-not-a-route", headers={"Origin": "http://localhost:5173"}
+        )
+    assert dev_server.status_code == 404
 
 
 @pytest.mark.asyncio

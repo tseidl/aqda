@@ -1,3 +1,4 @@
+import time
 import unicodedata
 
 import pytest
@@ -155,6 +156,47 @@ def test_context_that_fits_several_places_is_ambiguous():
     anchor = locate_quote(text, "yes.", before="A:")
     assert not anchor.found
     assert "3 times" in anchor.reason
+
+
+@pytest.mark.parametrize(
+    "text, context",
+    [
+        # "cafe" is only the beginning of "café" (composed or decomposed).
+        ("hello café, hello bar", {"after": "cafe"}),
+        ("hello café, hello bar", {"after": "cafe"}),
+        # A lone accent, the end of a ligature, or part of a Hangul syllable.
+        ("café hello, bar hello", {"before": "́"}),
+        ("hello ﬁsh, hello bar", {"after": "f"}),
+        ("ofﬁ hello, bar hello", {"before": "i"}),
+        ("hello 한국, hello bar", {"after": "ᄒ"}),
+        ("한 hello, bar hello", {"before": "ᆫ"}),
+    ],
+)
+def test_context_must_not_stop_inside_a_character(text, context):
+    # Context that covers only part of a character of the document fits no place, so the
+    # repeated quote is refused instead of being placed where the half character is.
+    refused = locate_quote(text, "hello", **context)
+    assert not refused.found and "matches none" in refused.reason
+
+
+def test_context_of_whole_characters_still_decides():
+    # The same places are chosen when the context gives the whole character, in either
+    # normal form or with the ligature written out.
+    assert locate_quote("hello café, hello bar", "hello", after="café").start == 0
+    assert locate_quote("hello café, hello bar", "hello", after="café").start == 0
+    assert locate_quote("hello ﬁsh, hello bar", "hello", after="fish").start == 0
+    assert locate_quote("ofﬁ hello, bar hello", "hello", before="offi").start == 4
+    assert locate_quote("hello 한국, hello bar", "hello", after="한").start == 0
+
+
+def test_a_quote_repeated_thousands_of_times_is_handled_quickly():
+    # Every place counts once; collecting them must not compare each with all the others.
+    text = "a b " * 40000
+    started = time.perf_counter()
+    anchor = locate_quote(text, "a")
+    assert not anchor.found and "40000 times" in anchor.reason
+    assert time.perf_counter() - started < 3
+    assert locate_quote(text + "c", "b", after="c").start == len(text) - 2
 
 
 def test_unique_match_ignores_context():

@@ -4,6 +4,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from aqda.db import get_db, touch_project
+from aqda.services.document_text import codeable_text
 
 router = APIRouter()
 
@@ -64,11 +65,8 @@ async def _validate_memo_references(db, data: MemoCreate) -> None:
     if data.start_pos is not None and data.end_pos is not None:
         if document is None:
             raise HTTPException(422, "Passage memos require a document")
-        text = (
-            document["transcript"] or ""
-            if document["source_type"] == "audio"
-            else document["content"] or ""
-        )
+        # The text passages refer to; an image has none.
+        text = codeable_text(document)
         if data.start_pos < 0 or data.end_pos <= data.start_pos or data.end_pos > len(text):
             raise HTTPException(422, "Memo boundaries are outside the document text")
 

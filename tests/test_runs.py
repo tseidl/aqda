@@ -946,6 +946,91 @@ async def test_position_without_quote_needs_the_text_hash(world):
     assert [item["method"] for item in result["accepted"]] == ["position"]
 
 
+# --- An image has no text to code ---------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_an_image_has_no_codeable_text_and_cannot_be_coded(world):
+    stored = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB"
+    image = await execute(
+        "INSERT INTO document (project_id, name, content, source_type) "
+        "VALUES (?, 'Photo.png', ?, 'image')",
+        (world["id"], stored),
+    )
+    # The stored picture is not text: programs get nothing to send to a model.
+    text = await documents.get_document_text(image)
+    assert (text["text"], text["length"]) == ("", 0)
+
+    # A run cannot code it, whether by a quote from the stored data or by position.
+    run = await start_run(world["id"])
+    for passage in (
+        {"quote": "iVBORw0KGgo", "code_id": world["policy"]},
+        {"start_pos": 0, "end_pos": 4, "quote": "data", "code_id": world["policy"]},
+    ):
+        with pytest.raises(HTTPException) as error:
+            await submit(run, image, [passage])
+        assert error.value.status_code == 422
+        assert "image" in error.value.detail and "no text" in error.value.detail
+    assert await rows("SELECT id FROM coding WHERE document_id=?", (image,)) == []
+    assert await rows("SELECT * FROM coding_run_document WHERE document_id=?", (image,)) == []
+    assert (await runs.get_run(run["uuid"]))["documents"] == []
+
+    # Nor can the researcher's own coding point into the stored data.
+    with pytest.raises(HTTPException) as error:
+        await codings.create_coding(codings.CodingCreate(
+            document_id=image, code_id=world["policy"],
+            start_pos=0, end_pos=4, selected_text="data",
+        ))
+    assert error.value.status_code == 422
+
+
+# --- Counts the Model runs panel shows ----------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_removed_run_counts_only_codings_that_restoring_brings_back(world):
+    run = await start_run(world["id"])
+    await submit(run, world["doc"], [
+        {"quote": "Taxes are too high.", "code_id": world["policy"]},
+        {"quote": "The state must act", "code_id": world["jobs"]},
+    ])
+    await runs.remove_run(run["uuid"])
+    [removed] = await runs.list_runs(world["id"], include_removed=True)
+    assert removed["codings_removed_with_run"] == 2
+
+    # A code that went to the trash after the run was removed keeps its coding there.
+    await codes.delete_code(world["policy"])
+    [removed] = await runs.list_runs(world["id"], include_removed=True)
+    assert removed["codings_removed_with_run"] == 1
+    restored = await runs.restore_run(run["uuid"])
+    assert restored["codings"] == 1
+    assert len(await codings.list_codings(document_id=world["doc"])) == 1
+
+
+@pytest.mark.asyncio
+async def test_document_counts_of_a_run_include_accepted_codings(world):
+    run = await start_run(world["id"])
+    result = await submit(run, world["doc"], [
+        {"quote": "Taxes are too high.", "code_id": world["policy"]},
+        {"quote": "The state must act", "code_id": world["policy"]},
+    ])
+    taxes, state = (item["coding"]["id"] for item in result["accepted"])
+    await codings.accept_coding(taxes)
+
+    # The run shows "2 coded segments (1 accepted)"; its document must show 2 as well.
+    summary = await runs.get_run(run["uuid"])
+    assert summary["codings"] + summary["codings_accepted"] == 2
+    assert [row["codings"] for row in summary["documents"]] == [2]
+
+    # Removed codings leave both counts, accepted or not.
+    await codings.delete_coding(taxes)
+    summary = await runs.get_run(run["uuid"])
+    assert summary["codings"] + summary["codings_accepted"] == 1
+    assert [row["codings"] for row in summary["documents"]] == [1]
+    await codings.delete_coding(state)
+    assert [row["codings"] for row in (await runs.get_run(run["uuid"]))["documents"]] == [0]
+
+
 # --- Sharing, resolving, and replacing imports wait for a run too -------------
 
 

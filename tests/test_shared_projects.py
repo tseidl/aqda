@@ -475,3 +475,21 @@ async def test_a_refused_reference_copy_refresh_is_retried(tmp_path, use_data_di
     await sync_project(bob)
     assert (await project_row(mirror["id"]))["description"] == "Alice 2"
     assert "Copy run" not in (await project_row(bob))["shared_sync_error"]
+
+
+# The collaboration location must name a folder: not nothing, and not an existing file.
+@pytest.mark.asyncio
+async def test_collaboration_location_must_be_a_folder(tmp_path, use_data_dir):
+    from fastapi import HTTPException
+
+    from aqda.services import shared_projects as service
+
+    use_data_dir(tmp_path / "data")
+    await db_module.init_db()
+    a_file = tmp_path / "notes.txt"
+    a_file.write_text("x")
+    for wrong in ("", "   ", str(a_file)):
+        with pytest.raises(HTTPException) as refused:
+            await service.set_shared_root(wrong)
+        assert refused.value.status_code == 400
+    assert (await service.set_shared_root(str(tmp_path / "shared"))).is_dir()

@@ -519,11 +519,22 @@ def create_backup(label: str = "backup") -> Path:
     return backup_path
 
 
+# What an AQDA project file never contains. A file that does is not one AQDA wrote: a view,
+# trigger or virtual table named like a table could make reading it run arbitrary queries
+# (for example one that never ends). Run it after PRAGMA trusted_schema=OFF, which has to be
+# the first statement on a connection to a file from outside.
+UNSAFE_PACKAGE_SQL = (
+    "SELECT COUNT(*) FROM sqlite_master WHERE type IN ('view', 'trigger') "
+    "OR (type='table' AND sql LIKE 'CREATE VIRTUAL%')"
+)
+
+
 def _existing_schema_version(path: Path) -> int | None:
     """Read a database version without creating or migrating the database."""
     if not path.exists() or path.stat().st_size == 0:
         return None
-    connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    # as_uri escapes characters such as "#" and "?" in the folder's name.
+    connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
     try:
         row = connection.execute(
             "SELECT value FROM setting WHERE key='schema_version'"

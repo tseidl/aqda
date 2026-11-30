@@ -177,6 +177,8 @@ export function AiPanel({ projectId, codes, active, onNavigate }: Props) {
   const [consistencyResults, setConsistencyResults] = useState<ConsistencyResult[]>([]);
   const [hierarchyResult, setHierarchyResult] = useState<HierarchySuggestion | null>(null);
   const [definitionResult, setDefinitionResult] = useState<{ definition: string; segment_count: number; total_segments: number; timing?: GenerationTiming } | null>(null);
+  // Said in place of the results when a search or check finished with nothing to show.
+  const [emptyNote, setEmptyNote] = useState<string | null>(null);
 
   // Model overrides
   const [llmOverride, setLlmOverride] = useState<string>('');
@@ -271,6 +273,7 @@ export function AiPanel({ projectId, codes, active, onNavigate }: Props) {
       setSuggestionCodeId(null);
       setConsistencyResults([]);
       setDefinitionResult(null);
+      setEmptyNote(null);
     }
   }, [codes, selectedCodeId]);
 
@@ -285,6 +288,18 @@ export function AiPanel({ projectId, codes, active, onNavigate }: Props) {
       setSuggestionCodeId(null);
       setConsistencyResults([]);
       setError('The project changed since these results were produced, so they were cleared. Run again for current results.');
+      return;
+    }
+    // A document excluded from AI after (or during) the run: its passages leave the list, so
+    // Apply cannot code it any more; a consistency check that used it is out of date.
+    const excluded = new Set(projectDocs.filter((d) => d.exclude_from_ai).map((d) => d.id));
+    if (similarResults.some((r) => excluded.has(r.document_id))) {
+      setSimilarResults((prev) => prev.filter((r) => !excluded.has(r.document_id)));
+      setError('Passages from documents that are now excluded from AI were removed from the results.');
+    }
+    if (consistencyResults.some((cr) => cr.outliers.some((o) => excluded.has(o.document_id)))) {
+      setConsistencyResults([]);
+      setError('A document used in this check is now excluded from AI, so the results were cleared. Run again for current results.');
     }
   }, [docsLoaded, projectDocs, similarResults, consistencyResults]);
 
@@ -327,6 +342,7 @@ export function AiPanel({ projectId, codes, active, onNavigate }: Props) {
     setConsistencyResults([]);
     setHierarchyResult(null);
     setDefinitionResult(null);
+    setEmptyNote(null);
     setError(null);
   };
 
@@ -406,6 +422,9 @@ export function AiPanel({ projectId, codes, active, onNavigate }: Props) {
             abortRef.current.signal,
           );
           setSimilarResults(res);
+          if (res.length === 0) {
+            setEmptyNote('Nothing to search. This project has no document text that is not excluded from AI.');
+          }
           break;
         }
         case 'autocode': {
@@ -416,6 +435,9 @@ export function AiPanel({ projectId, codes, active, onNavigate }: Props) {
           );
           setSimilarResults(res);
           setSuggestionCodeId(codeId);
+          if (res.length === 0) {
+            setEmptyNote('No suggestions. The passages closest to this code already carry it, or the project has no document text that is not excluded from AI.');
+          }
           break;
         }
         case 'consistency': {
@@ -424,6 +446,11 @@ export function AiPanel({ projectId, codes, active, onNavigate }: Props) {
             abortRef.current.signal,
           );
           setConsistencyResults(res.results);
+          if (res.results.length === 0) {
+            setEmptyNote(selectedCodeId
+              ? 'Nothing to check. This code needs at least two coded segments in documents that are not excluded from AI.'
+              : 'Nothing to check. A code needs at least two coded segments in documents that are not excluded from AI.');
+          }
           break;
         }
         case 'hierarchy': {
@@ -673,6 +700,10 @@ export function AiPanel({ projectId, codes, active, onNavigate }: Props) {
 
       {/* Results area */}
       <div className="mt-3 flex-1 overflow-y-auto min-h-0">
+        {emptyNote && (
+          <p className="px-1 text-xs leading-snug text-gray-500">{emptyNote}</p>
+        )}
+
         {/* Similar results (search, autocode, negative-cases) */}
         {similarResults.length > 0 && (
           <div className="space-y-1">

@@ -24,7 +24,14 @@ export function SegmentsBrowser({ projectId, codes, onNavigate }: Props) {
       queryClient.invalidateQueries({ queryKey: ['codes', projectId] });
     },
   });
-  const [filterCodeId, setFilterCodeId] = useState<number | null>(null);
+  const [chosenCodeId, setFilterCodeId] = useState<number | null>(null);
+  // A code that was deleted, merged away or re-created by a collaborator's version is no
+  // longer in the list; the filter then shows all codes, as the dropdown does.
+  const filterCodeId = chosenCodeId !== null && codes.some((c) => c.id === chosenCodeId)
+    ? chosenCodeId
+    : null;
+  // Forget the choice too, so it does not come back if the code is restored later.
+  if (chosenCodeId !== null && filterCodeId === null && codes.length > 0) setFilterCodeId(null);
   // The dropdown lists the codes as in the Codes tab, child codes indented.
   const codeDepth = useMemo(() => codeDepths(codes), [codes]);
   const [filterCoder, setFilterCoder] = useState<string>('');

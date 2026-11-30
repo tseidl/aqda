@@ -330,3 +330,38 @@ async def test_no_coding_field_is_added_to_a_project_in_the_trash(tmp_path, use_
     assert trashed.value.status_code == 404
     await projects.restore_project(project_id)
     assert (await add_field(project_id, "Actor", "text"))["name"] == "Actor"
+
+
+# An answer of a removed coding cannot be seen or edited any more, so it must not block
+# changing a field's kind; an answer of a coding in use still does.
+@pytest.mark.asyncio
+async def test_answers_of_removed_codings_do_not_block_a_change_of_kind(tmp_path, use_data_dir):
+    pid, doc, code = await setup_project(tmp_path, use_data_dir, "kind")
+    field = await add_field(pid, "Agrees", "text")
+    removed = await codings.create_coding(hello(doc, code, {"Agrees": "maybe"}))
+    await codings.delete_coding(removed["id"])
+    kept = await codings.create_coding(hello(doc, code, {"Agrees": "yes"}))
+
+    changed = await fields_router.update_coding_field(
+        field["id"], fields_router.CodingFieldUpdate(kind="yes_no")
+    )
+    assert changed["kind"] == "yes_no"
+    # The fitting answer was converted, the one of the removed coding dropped.
+    assert await scalar(
+        "SELECT value FROM coding_field_value WHERE coding_id=?", (kept["id"],)
+    ) == "1"
+    assert await scalar(
+        "SELECT COUNT(*) FROM coding_field_value WHERE coding_id=?", (removed["id"],)
+    ) == 0
+
+    # An answer in use that does not fit still stops the change.
+    other = await add_field(pid, "Actor", "text")
+    await codings.create_coding(codings.CodingCreate(
+        document_id=doc, code_id=code, start_pos=6, end_pos=9, selected_text=TEXT[6:9],
+        fields={"Actor": "Ministry"},
+    ))
+    with pytest.raises(HTTPException) as refused:
+        await fields_router.update_coding_field(
+            other["id"], fields_router.CodingFieldUpdate(kind="number")
+        )
+    assert refused.value.status_code == 409

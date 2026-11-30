@@ -16,8 +16,18 @@ from urllib.parse import quote
 
 from fastapi import HTTPException
 
-from aqda.db import SNAPSHOT_FORMAT, create_daily_backup, get_db, read_snapshot_format
-from aqda.services.transcription import transcription_in_progress
+from aqda.db import (
+    SNAPSHOT_FORMAT,
+    UNSAFE_PACKAGE_SQL,
+    create_daily_backup,
+    get_db,
+    read_snapshot_format,
+)
+from aqda.services.transcription import (
+    TranscriptionInProgressError,
+    refuse_while_transcribing,
+    transcription_in_progress,
+)
 from aqda.services.coding_runs import (
     RUN_PAUSE_PREFIX,
     RunInProgressError,
@@ -60,9 +70,13 @@ def _inspect_snapshot(path: Path) -> SnapshotInfo:
     connection = sqlite3.connect(uri, uri=True)
     connection.row_factory = sqlite3.Row
     try:
+        # First statement on a file from outside: nothing in its schema is trusted.
+        connection.execute("PRAGMA trusted_schema=OFF")
         check = connection.execute("PRAGMA quick_check").fetchone()
         if not check or check[0] != "ok":
             raise ValueError("snapshot integrity check failed")
+        if connection.execute(UNSAFE_PACKAGE_SQL).fetchone()[0]:
+            raise ValueError("not a project file written by AQDA")
         project = connection.execute(
             "SELECT id, name, lineage_id, revision, head_snapshot_id FROM project "
             "WHERE deleted_at IS NULL ORDER BY id LIMIT 1"
@@ -215,8 +229,15 @@ async def get_shared_roots() -> list[Path]:
 
 
 async def set_shared_root(path: str) -> Path:
-    root = Path(path).expanduser().resolve()
-    root.mkdir(parents=True, exist_ok=True)
+    # An empty path would mean the folder AQDA happens to be started from.
+    if not path.strip():
+        raise HTTPException(400, "Choose a folder for collaboration")
+    root = Path(path.strip()).expanduser().resolve()
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        # The path names a file, or a place where no folder can be made.
+        raise HTTPException(400, f"AQDA cannot use that as a folder: {exc}") from exc
     if not root.is_dir():
         raise HTTPException(400, "The collaboration location must be a folder")
     test_path = root / ".aqda-write-test"
@@ -830,6 +851,10 @@ async def _sync_project(
             result = await import_package_bytes(
                 await asyncio.to_thread(info.path.read_bytes), mode="auto"
             )
+        except TranscriptionInProgressError:
+            # A transcription started since the check at the top of this pass (here or in a
+            # reference copy). Nothing to report: the next pass tries again.
+            continue
         except (SnapshotFormatError, RunInProgressError) as exc:
             # An older AQDA's version would drop runs or fields, or a model run started
             # meanwhile (here or in a reference copy): keep the local project, report it,
@@ -1249,6 +1274,11 @@ async def resolve_conflict_copy(conflict_project_id: int, choice: str) -> dict:
             )
         finally:
             await db.close()
+        # Taking the reference replaces the original's documents; a transcript being made
+        # for one of them would have no place afterwards.
+        refuse_while_transcribing(
+            [original_id, conflict_project_id], "resolve this concurrent version"
+        )
         if choice == "keep_current":
             await _publish_project(original_id, force=True)
             db = await get_db()

@@ -553,3 +553,127 @@ async def test_a_transcription_shows_progress_and_can_be_stopped(
         lambda *args: ("Done.", transcription.transcript_info("base", 0, [])),
     )
     assert (await documents.transcribe_audio(doc_id))["transcript"] == "Done."
+
+
+# Windows line ends become single line ends on import, so positions count one per line end.
+def test_text_import_uses_one_kind_of_line_end():
+    assert documents._decode_text_bytes(b"One\r\nTwo\rThree\n") == "One\nTwo\nThree\n"
+
+
+# A file of 0 bytes (typically a cloud placeholder that is not downloaded) is refused with a
+# hint, also when it is a recording or a picture.
+@pytest.mark.asyncio
+async def test_an_empty_file_is_refused_with_a_hint():
+    for name in ("recording.mp3", "picture.png", "notes.txt"):
+        with pytest.raises(ValueError) as refused:
+            await documents._read_upload_text(name, b"")
+        assert "0 bytes" in str(refused.value)
+
+
+# The analysis export says it holds no source text; that includes a recording's transcript.
+@pytest.mark.asyncio
+async def test_json_export_holds_no_transcript_text(tmp_path, use_data_dir, monkeypatch):
+    import json
+
+    from aqda.routers import export
+
+    use_data_dir(tmp_path / "nosource")
+    await db_module.init_db()
+    project = (await projects.create_project(projects.ProjectCreate(name="Audio")))["id"]
+    doc_id = await make_recording(project)
+    fake_whisper(monkeypatch, ["A sentence nobody else should read."])
+    await documents.transcribe_audio(doc_id)
+    response = await export.export_json(project)
+    body = b"".join([c if isinstance(c, bytes) else c.encode() async for c in response.body_iterator])
+    assert b"nobody else should read" not in body
+    exported = json.loads(body)["documents"][0]
+    assert "transcript" not in exported and "content" not in exported
+    assert exported["transcript_info"]["paragraphs"]
+
+
+# Stop asked for while the last of the work was being done: the new transcript is not put
+# in place, so the old one and what is coded on it stay. Once the transcript is being put in
+# place, Stop is answered with "too late" instead of pretending.
+@pytest.mark.asyncio
+async def test_a_late_stop_keeps_the_old_transcript_and_its_codings(
+    tmp_path, use_data_dir, monkeypatch
+):
+    from aqda.routers import codes, codings
+    from aqda.services import transcription
+
+    use_data_dir(tmp_path / "latestop")
+    await db_module.init_db()
+    project = (await projects.create_project(projects.ProjectCreate(name="Audio")))["id"]
+    doc_id = await make_recording(project, "Old transcript text.")
+    code = (await codes.create_code(codes.CodeCreate(project_id=project, name="Trust")))["id"]
+    await codings.create_coding(codings.CodingCreate(
+        document_id=doc_id, code_id=code, start_pos=0, end_pos=3, selected_text="Old",
+    ))
+    fake_whisper(monkeypatch, [])
+
+    def finishes_while_stop_is_asked(path, model, speakers, folder, report, cancelled):
+        documents._PROGRESS[doc_id]["cancel"] = True  # Stop, during the final work
+        return "A new transcript.", transcription.transcript_info(model, 0, [])
+
+    monkeypatch.setattr(documents, "transcribe_recording", finishes_while_stop_is_asked)
+    with pytest.raises(HTTPException) as stopped:
+        await documents.transcribe_audio(doc_id, replace=True)
+    assert stopped.value.status_code == 409 and "stopped" in stopped.value.detail
+    assert (await documents.get_document(doc_id))["transcript"] == "Old transcript text."
+    assert len(await codings.list_codings(document_id=doc_id)) == 1
+
+    documents._PROGRESS[doc_id] = {"stage": "saving", "fraction": None, "started": 0.0, "cancel": False}
+    try:
+        assert await documents.cancel_transcription(doc_id) == {"running": True, "stopping": False}
+        assert documents._PROGRESS[doc_id]["cancel"] is False
+    finally:
+        documents._PROGRESS.pop(doc_id, None)
+
+
+# The model list marks the Whisper models that are already on this computer.
+@pytest.mark.asyncio
+async def test_downloaded_whisper_models_are_reported(monkeypatch):
+    import sys
+    import types
+
+    from aqda.routers import settings as settings_router
+
+    utils = types.ModuleType("faster_whisper.utils")
+    utils.available_models = lambda: ["tiny", "base", "small"]
+    utils._MODELS = {"tiny": "org/tiny", "base": "org/base", "small": "org/small"}
+    hub = types.ModuleType("huggingface_hub")
+    # Present: a path. Looked for and absent, or never looked for: not a path.
+    hub.try_to_load_from_cache = lambda repository, filename: (
+        "/cache/model.bin" if repository == "org/base" else None
+    )
+    monkeypatch.setitem(sys.modules, "faster_whisper", types.ModuleType("faster_whisper"))
+    monkeypatch.setitem(sys.modules, "faster_whisper.utils", utils)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+    monkeypatch.setattr(settings_router, "speaker_labels_installed", lambda: False)
+    status = await settings_router.whisper_models()
+    assert status["models"] == ["tiny", "base", "small"] and status["downloaded"] == ["base"]
+
+
+# A memo cannot be put on a "passage" of an image, which has no text.
+@pytest.mark.asyncio
+async def test_an_image_has_no_passages_for_memos(tmp_path, use_data_dir):
+    from aqda.routers import memos
+
+    use_data_dir(tmp_path / "imagememo")
+    await db_module.init_db()
+    project = (await projects.create_project(projects.ProjectCreate(name="Images")))["id"]
+    db = await db_module.get_db()
+    try:
+        cursor = await db.execute(
+            "INSERT INTO document (project_id, name, content, source_type) "
+            "VALUES (?, 'Picture', 'data:image/png;base64,AAAAAAAAAAAA', 'image')", (project,),
+        )
+        await db.commit()
+        image = cursor.lastrowid
+    finally:
+        await db.close()
+    with pytest.raises(HTTPException) as refused:
+        await memos.create_memo(memos.MemoCreate(
+            project_id=project, document_id=image, start_pos=0, end_pos=4, title="x",
+        ))
+    assert refused.value.status_code == 422

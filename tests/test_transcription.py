@@ -335,3 +335,35 @@ def test_transcription_reports_progress_and_can_be_stopped(tmp_path, monkeypatch
             cancelled=lambda: heard.count(0.5) > 0,
         )
     assert 0.75 not in heard
+
+
+# A request to stop that arrives during the very last sentence still stops the work: nothing
+# is handed back to be stored.
+def test_stopping_during_the_last_sentence_still_stops(tmp_path, monkeypatch):
+    import sys
+    import types
+
+    class Segment:
+        def __init__(self, number):
+            self.start, self.end, self.text, self.words = number * 10.0, number * 10.0 + 10, "Text.", None
+
+    class Info:
+        duration = 20.0
+
+    class WhisperModel:
+        def __init__(self, name, **kwargs):
+            pass
+
+        def transcribe(self, path, word_timestamps=False):
+            return (Segment(number) for number in range(2)), Info()
+
+    module = types.ModuleType("faster_whisper")
+    module.WhisperModel = WhisperModel
+    monkeypatch.setitem(sys.modules, "faster_whisper", module)
+    heard = []
+    with pytest.raises(t.TranscriptionCancelled):
+        t.transcribe_recording(
+            "recording.wav", "base", 0, tmp_path,
+            report=lambda stage, fraction=None: heard.append(fraction),
+            cancelled=lambda: 1.0 in heard,
+        )

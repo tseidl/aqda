@@ -90,6 +90,11 @@ async def _load_project_data(
     if owns_connection:
         db = await get_db()
     try:
+        if owns_connection:
+            # One view of the project for all the reads below: a collaborator's version
+            # arriving in between re-creates every record under new IDs, and documents
+            # read before it would not fit codings read after it.
+            await db.execute("BEGIN")
         cursor = await db.execute("SELECT * FROM project WHERE id=?", (project_id,))
         project = await cursor.fetchone()
         if not project:
@@ -130,9 +135,15 @@ async def _load_project_data(
             await db.close()
 
 
-async def _load_document_variables(project_id: int) -> dict[int, dict[str, str]]:
-    """Document variables keyed by document ID."""
-    db = await get_db()
+async def _load_document_variables(project_id: int, db=None) -> dict[int, dict[str, str]]:
+    """Document variables keyed by document ID.
+
+    Pass the connection the documents were read on (inside one transaction); with a
+    connection of its own the IDs may belong to a newer version of the project.
+    """
+    owns_connection = db is None
+    if owns_connection:
+        db = await get_db()
     try:
         rows = await (
             await db.execute(
@@ -143,11 +154,24 @@ async def _load_document_variables(project_id: int) -> dict[int, dict[str, str]]
             )
         ).fetchall()
     finally:
-        await db.close()
+        if owns_connection:
+            await db.close()
     variables: dict[int, dict[str, str]] = {}
     for row in rows:
         variables.setdefault(row["document_id"], {})[row["key"]] = row["value"]
     return variables
+
+
+# Load a project's data together with its document variables, as one consistent view.
+async def _load_project_data_and_variables(project_id: int):
+    db = await get_db()
+    try:
+        await db.execute("BEGIN")
+        data = await _load_project_data(project_id, db=db)
+        variables = await _load_document_variables(project_id, db=db)
+        return (*data, variables)
+    finally:
+        await db.close()
 
 
 async def _get_coder_name() -> str:
@@ -228,8 +252,9 @@ def _add_codes_xml(
 @router.get("/{project_id}/qdpx")
 async def export_qdpx(project_id: int):
     """Export project as REFI-QDA .qdpx file."""
-    project, documents, codes, codings, memos = await _load_project_data(project_id)
-    variables = await _load_document_variables(project_id)
+    project, documents, codes, codings, memos, variables = (
+        await _load_project_data_and_variables(project_id)
+    )
     default_coder = await _get_coder_name()
 
     guid_map = {}
@@ -527,6 +552,8 @@ async def export_statements(project_id: int):
     """
     db = await get_db()
     try:
+        # One view of the project for everything read here (see _load_project_data).
+        await db.execute("BEGIN")
         project = await (
             await db.execute("SELECT id, name FROM project WHERE id=?", (project_id,))
         ).fetchone()
@@ -570,9 +597,9 @@ async def export_statements(project_id: int):
                 )
             ).fetchall()
         }
+        variables = await _load_document_variables(project_id, db=db)
     finally:
         await db.close()
-    variables = await _load_document_variables(project_id)
     keys = sorted({key for document_variables in variables.values() for key in document_variables})
 
     buf = io.StringIO()
@@ -618,13 +645,21 @@ async def export_statements(project_id: int):
 @router.get("/{project_id}/json")
 async def export_json(project_id: int):
     """Export analysis-oriented project data as JSON (not an archive format)."""
-    project, documents, codes, codings, memos = await _load_project_data(project_id)
-    variables = await _load_document_variables(project_id)
+    project, documents, codes, codings, memos, variables = (
+        await _load_project_data_and_variables(project_id)
+    )
 
     docs_meta = []
     for document in documents:
-        metadata = {key: value for key, value in document.items() if key != "content"}
+        # No source text, as the format line below says: neither the document's content nor,
+        # for a recording, its transcript. Coded passages carry their own text.
+        metadata = {
+            key: value for key, value in document.items() if key not in ("content", "transcript")
+        }
         # Times and speakers of a transcript are stored as JSON text; export them as data.
+        # Their paragraphs give positions in the transcript, which is not in this file, but
+        # the codings are: a coding lies in the paragraph whose positions enclose its own,
+        # and that paragraph says who speaks and when (see "positions" below).
         if metadata.get("transcript_info"):
             try:
                 metadata["transcript_info"] = json.loads(metadata["transcript_info"])
@@ -635,6 +670,13 @@ async def export_json(project_id: int):
 
     data = {
         "format": "AQDA analysis export (documents exclude source content)",
+        "positions": (
+            "start_pos and end_pos count characters (Unicode code points) from the start of a "
+            "document's text, which this file does not contain. For a transcribed recording, "
+            "documents[].transcript_info.paragraphs use the same positions (start, end), with "
+            "the paragraph's time span in seconds (t0, t1) and its speaker (an index into "
+            "transcript_info.speakers): a coding belongs to the paragraphs that overlap it."
+        ),
         # Collaboration state describes this computer (folder paths), not the project.
         "project": {k: v for k, v in project.items() if not k.startswith("shared_")},
         "documents": docs_meta,
@@ -706,15 +748,14 @@ async def build_aqda_snapshot(project_id: int) -> tuple[bytes, dict, str]:
         project, documents, codes, codings, memos = await _load_project_data(
             project_id, include_deleted=True, db=db
         )
-        doc_ids = [d["id"] for d in documents]
-        doc_vars = []
-        if doc_ids:
-            placeholders = ",".join("?" * len(doc_ids))
-            cursor = await db.execute(
-                f"SELECT * FROM document_variable WHERE document_id IN ({placeholders})",
-                doc_ids,
-            )
-            doc_vars = [dict(r) for r in await cursor.fetchall()]
+        # By project, not by a list of document IDs: SQLite limits how many values one
+        # query can be given, and a project imported from a large table has many documents.
+        cursor = await db.execute(
+            "SELECT dv.* FROM document_variable dv JOIN document d ON d.id=dv.document_id "
+            "WHERE d.project_id=?",
+            (project_id,),
+        )
+        doc_vars = [dict(r) for r in await cursor.fetchall()]
         cursor = await db.execute(
             "SELECT snapshot_id, parent_snapshot_id, revision, created_at, created_by "
             "FROM project_snapshot WHERE project_id=? ORDER BY created_at",

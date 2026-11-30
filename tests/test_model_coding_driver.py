@@ -57,6 +57,9 @@ def test_prompt_carries_instructions_codebook_fields_and_text():
         '```json\n{"passages": [{"quote": "Q", "code_path": ["Economy", "Jobs"]}]}\n```',
         'Here you go: {"passages": [{"quote": "Q", "code_path": "Economy > Jobs"}]} Done.',
         '[{"quote": "Q", "code": "Economy > Jobs"}]',
+        # A bare list with words around it, also in a code fence.
+        'Here are the passages: [{"quote": "Q", "code_path": ["Economy", "Jobs"]}]',
+        'Sure:\n```json\n[{"quote": "Q", "code_path": ["Economy", "Jobs"]}]\n```\nDone.',
     ],
 )
 def test_answers_in_several_shapes_are_read(content):
@@ -64,10 +67,39 @@ def test_answers_in_several_shapes_are_read(content):
 
 
 @pytest.mark.parametrize(
-    "content", ["", "I cannot help with that.", '{"passages": "none"}', "{broken", None]
+    "content",
+    [
+        "", "I cannot help with that.", '{"passages": "none"}', "{broken", None,
+        # Lists that are not lists of passages: a footnote, the path inside one passage.
+        "See [1] for the codes.",
+        '{"quote": "Q", "code_path": ["Economy", "Jobs"]}',
+        '{"quote": "Q", "code_path": []}',
+    ],
 )
 def test_malformed_answers_are_reported_as_unreadable(content):
     assert driver.parse_answer(content) is None
+
+
+def test_a_list_in_prose_is_read_and_may_be_empty():
+    assert driver.parse_answer("Nothing relevant here: []") == []
+    assert driver.parse_answer(
+        'Two passages: [{"quote": "Q", "code_id": 1}, {"quote": "R", "code_id": 2}] Done.'
+    ) == [{"quote": "Q", "code_id": 1}, {"quote": "R", "code_id": 2}]
+
+
+@pytest.mark.parametrize("empty", [[], "", "  "])
+def test_an_empty_code_path_next_to_another_code_is_dropped(empty):
+    """Models fill the example's "code_path" with [] when they propose or pick a code."""
+    assert driver.normalise_passage(
+        {"quote": "Q", "code_path": empty, "new_code": {"name": "N"}}
+    ) == {"quote": "Q", "new_code": {"name": "N"}}
+    assert driver.normalise_passage(
+        {"quote": "Q", "code_path": empty, "code_id": 4}
+    ) == {"quote": "Q", "code_id": 4}
+    # A real path next to another code stays for AQDA to refuse; so does an empty one alone.
+    both = {"quote": "Q", "code_path": ["Economy"], "new_code": {"name": "N"}}
+    assert driver.normalise_passage(both) == both
+    assert "code_path" in driver.normalise_passage({"quote": "Q", "code_path": []})
 
 
 def test_empty_answer_and_odd_passages_pass_through_for_aqda_to_refuse():
@@ -176,6 +208,121 @@ def test_driver_codes_a_project_end_to_end(tmp_path, use_data_dir, monkeypatch, 
     detail = client.get(f"/api/runs/{run['uuid']}").json()
     raw = {row["document_name"]: row["raw_response"] for row in detail["documents"]}
     assert raw["B"] == answers["B"]
+
+
+# Start AQDA in-process with one project holding the given documents (name, content, kind,
+# transcript); return the test client, the project ID, and a stand-in for http_json that
+# passes AQDA requests to the app and model requests to `model(prompt)`.
+def _aqda_with_documents(tmp_path, use_data_dir, documents, model):
+    import asyncio
+
+    from fastapi.testclient import TestClient
+
+    import aqda.db as db_module
+    from aqda.app import app
+
+    use_data_dir(tmp_path / "data")
+    asyncio.run(db_module.init_db())
+    client = TestClient(app, base_url="http://127.0.0.1:8765")
+    pid = client.post("/api/projects", json={"name": "Driver"}).json()["id"]
+    client.post("/api/codes", json={"project_id": pid, "name": "Economy"})
+
+    async def add_documents():
+        db = await db_module.get_db()
+        try:
+            for name, content, kind, transcript in documents:
+                await db.execute(
+                    "INSERT INTO document (project_id, name, content, source_type, transcript) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (pid, name, content, kind, transcript),
+                )
+            await db.commit()
+        finally:
+            await db.close()
+
+    asyncio.run(add_documents())
+
+    def fake_http_json(method, url, payload=None, headers=None, timeout=60):
+        if url.startswith("http://model.test"):
+            return {"choices": [{"message": {"content": model(payload["messages"][1]["content"])}}]}
+        response = client.request(method, url.removeprefix("http://127.0.0.1:8765"), json=payload)
+        if response.status_code >= 400:
+            raise driver.RequestFailed(response.status_code, response.text)
+        return response.json()
+
+    return client, pid, fake_http_json
+
+
+def test_driver_leaves_out_documents_without_text(tmp_path, use_data_dir, monkeypatch, capsys):
+    """An image is never sent to the model; a recording is sent only once transcribed."""
+    picture = "data:image/png;base64," + "iVBORw0KGgo" * 50
+    sound = "data:audio/mpeg;base64," + "SUQzBAAAAAA" * 50
+    prompts = []
+
+    def model(prompt):
+        prompts.append(prompt)
+        quote = "We want jobs." if "Document “Interview.txt”" in prompt else "Taxes are high."
+        return json.dumps({"passages": [{"quote": quote, "code_path": ["Economy"]}]})
+
+    client, pid, fake_http_json = _aqda_with_documents(tmp_path, use_data_dir, [
+        ("Interview.txt", "We want jobs.", "text", None),
+        ("Photo.png", picture, "image", None),
+        ("Recording.mp3", sound, "audio", None),
+        ("Spoken.mp3", sound, "audio", "Taxes are high."),
+    ], model)
+    monkeypatch.setattr(driver, "http_json", fake_http_json)
+    instructions = tmp_path / "instructions.txt"
+    instructions.write_text("Code what people want.", encoding="utf-8")
+    arguments = [
+        "--project", str(pid), "--base-url", "http://model.test/v1", "--model", "m",
+        "--label", "Mixed", "--instructions", str(instructions),
+    ]
+
+    assert driver.main([*arguments, "--dry-run"]) == 0
+    dry = capsys.readouterr().out
+    assert "Dry run: 3 documents would be sent" in dry
+    assert "Left out, because an image has no text to code: Photo.png" in dry
+    assert "base64" not in dry
+
+    # The image is left out before the limit counts documents.
+    assert driver.main([*arguments, "--limit", "3"]) == 0
+    output = capsys.readouterr().out
+    assert "Left out, because an image has no text to code: Photo.png" in output
+    assert "[1/3] Interview.txt: 1 placed, 0 refused" in output
+    assert "[2/3] Recording.mp3: not transcribed yet, skipped" in output
+    assert "[3/3] Spoken.mp3: 1 placed, 0 refused" in output
+    assert len(prompts) == 2 and not any("base64" in prompt for prompt in prompts)
+    run = client.get(f"/api/runs?project_id={pid}").json()[0]
+    assert (run["status"], run["documents_read"], run["codings"]) == ("finished", 2, 2)
+
+
+def test_driver_marks_a_run_that_ends_by_an_error_as_stopped(
+    tmp_path, use_data_dir, monkeypatch, capsys
+):
+    """An error the program does not handle must not leave a half-done run "finished"."""
+
+    def model(prompt):
+        if "Document “B”" in prompt:
+            raise ValueError("the service answered with a web page, not JSON")
+        return '{"passages": [{"quote": "We want jobs.", "code_path": ["Economy"]}]}'
+
+    client, pid, fake_http_json = _aqda_with_documents(tmp_path, use_data_dir, [
+        ("A", "We want jobs.", "text", None),
+        ("B", "Taxes are high.", "text", None),
+        ("C", "Never reached.", "text", None),
+    ], model)
+    monkeypatch.setattr(driver, "http_json", fake_http_json)
+    instructions = tmp_path / "instructions.txt"
+    instructions.write_text("Code what people want.", encoding="utf-8")
+    with pytest.raises(ValueError, match="web page"):
+        driver.main([
+            "--project", str(pid), "--base-url", "http://model.test/v1", "--model", "m",
+            "--label", "Broken off", "--instructions", str(instructions),
+        ])
+    run = client.get(f"/api/runs?project_id={pid}").json()[0]
+    assert (run["status"], run["documents_read"], run["codings"]) == ("stopped", 1, 1)
+    output = capsys.readouterr().out
+    assert "marking the run as stopped" in output and "web page" in output
 
 
 def test_driver_shows_proposed_codes_to_later_documents(tmp_path, use_data_dir, monkeypatch):

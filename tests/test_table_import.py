@@ -208,3 +208,61 @@ async def test_table_import_accepts_very_long_cells(tmp_path, use_data_dir):
     assert result["imported"] == 2
     first = await documents.get_document(result["first_document_id"])
     assert first["content"] == report.strip()
+
+
+# A tab-separated file without quoting: a cell that begins with a quotation mark must not
+# swallow the rows after it. A file that does use quoting is still read as quoted.
+def test_tsv_with_a_stray_quotation_mark_keeps_its_rows():
+    from aqda.routers.documents import _decode_text_bytes
+    from aqda.services.tables import read_table
+
+    stray = 'id\ttext\n1\t"Well, I said no\n2\tSecond answer\n3\tThird "quoted" answer\n4\tFourth\n'
+    headers, rows, _ = read_table("answers.tsv", stray.encode(), _decode_text_bytes)
+    assert headers == ["id", "text"]
+    assert [row[0] for row in rows] == ["1", "2", "3", "4"]
+    assert rows[0][1] == '"Well, I said no' and rows[2][1] == 'Third "quoted" answer'
+
+    quoted = 'id\ttext\n1\t"Two lines\nin one cell"\n2\t"She said ""no"""\n'
+    _, rows, _ = read_table("answers.tsv", quoted.encode(), _decode_text_bytes)
+    assert [row[1] for row in rows] == ["Two lines\nin one cell", 'She said "no"']
+
+
+# Empty rows above the header are not taken for the header.
+def test_empty_rows_above_the_header_are_skipped():
+    from aqda.routers.documents import _decode_text_bytes
+    from aqda.services.tables import read_table
+
+    headers, rows, _ = read_table("t.csv", b",\n,\nname,text\nA,first\n", _decode_text_bytes)
+    assert headers == ["name", "text"] and rows == [["A", "first"]]
+
+
+# More shapes of tab-separated files: stray quotation marks that happen to pair up across
+# rows, a quoted file with a harmless quirk, and a tab-separated file named .csv.
+def test_tab_separated_files_with_awkward_quotation_marks():
+    from aqda.routers.documents import _decode_text_bytes
+    from aqda.services.tables import read_table
+
+    # The opening mark in row 1 and the closing one in row 3 would make one cell of three rows.
+    paired = 'id\ttext\n1\t"Start\n2\tMiddle\n3\tEnd"\n'
+    _, rows, _ = read_table("a.tsv", paired.encode(), _decode_text_bytes)
+    assert [row[0] for row in rows] == ["1", "2", "3"]
+
+    # A properly quoted file stays quoted although one cell has a space after its closing
+    # mark: its two-line cell is one cell.
+    quirk = 'id\ttext\n1\t"Hello" \n2\t"Two lines\nin one cell"\n'
+    _, rows, _ = read_table("b.tsv", quirk.encode(), _decode_text_bytes)
+    assert len(rows) == 2 and rows[1][1] == "Two lines\nin one cell"
+
+    # Tab-separated content in a file called .csv gets the same care.
+    named_csv = 'id\ttext\n1\t"Well, I said no\n2\tSecond\n3\tThird "x" y\n'
+    _, rows, _ = read_table("c.csv", named_csv.encode(), _decode_text_bytes)
+    assert [row[0] for row in rows] == ["1", "2", "3"]
+
+
+# An empty spreadsheet file (a cloud placeholder that is not downloaded) gets the same hint
+# as other empty files.
+@pytest.mark.asyncio
+async def test_an_empty_table_file_is_refused_with_a_hint():
+    with pytest.raises(HTTPException) as refused:
+        await documents._read_table_upload(upload(b"", "answers.xlsx"))
+    assert refused.value.status_code == 400 and "0 bytes" in refused.value.detail

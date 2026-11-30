@@ -620,7 +620,7 @@ export const codes = {
   update: (id: number, data: Partial<Code>) =>
     request<Code>(`/codes/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
   /** Put codes under one parent in the given order, as one change (used by drag and drop). */
-  reorder: (data: { project_id: number; parent_id: number | null; ordered_ids: number[] }) =>
+  reorder: (data: { project_id: number; parent_id: number | null; moved_id: number; ordered_ids: number[] }) =>
     request<{ changed: boolean }>('/codes/reorder', { method: 'POST', body: JSON.stringify(data) }),
   delete: (id: number) =>
     request<void>(`/codes/${id}`, { method: 'DELETE' }),
@@ -738,6 +738,9 @@ export const ai = {
     request<{ definition: string; segment_count: number; total_segments: number; timing?: GenerationTiming }>('/ai/generate-definition', { method: 'POST', body: JSON.stringify(data), signal }),
   embeddingProgress: () =>
     request<{ active: boolean; current: number; total: number; doc_name: string }>('/ai/embedding-progress'),
-  generationProgress: () => request<GenerationProgress>('/ai/generation-progress'),
+  /** Progress of a running answer: of the AI tab's tools ('panel') or of Summarize Theme
+   *  in the Codes tab ('summary'), which can run at the same time. */
+  generationProgress: (group: 'panel' | 'summary' = 'panel') =>
+    request<GenerationProgress>(`/ai/generation-progress?group=${group}`),
   cancel: () => request<{ cancelled: boolean }>('/ai/cancel', { method: 'POST' }),
 };

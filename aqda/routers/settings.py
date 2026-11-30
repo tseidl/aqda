@@ -26,8 +26,22 @@ class SettingUpdate(BaseModel):
     value: str
 
 
+# The address of Ollama as AQDA uses it: without spaces around it and without a slash at
+# the end ("http://localhost:11434/" would make every request go to "//api/…", which Ollama
+# answers with a redirect that is not followed). Empty means the usual local address.
+def clean_ollama_url(value: str | None) -> str:
+    return (value or "").strip().rstrip("/") or DEFAULT_OLLAMA_URL
+
+
+DEFAULT_OLLAMA_URL = "http://localhost:11434"
+
+
 def _validate_setting(key: str, value: str) -> str | None:
     """Return an error message if the setting value is invalid, else None."""
+    if key == "ollama_url" and value.strip():
+        address = value.strip()
+        if not re.match(r"^https?://[^\s/?#]+(/[^\s?#]*)?$", address, re.IGNORECASE):
+            return "The Ollama address must look like http://localhost:11434"
     if key == "filename_pattern" and value.strip():
         if len(value) > 500:
             return "Regex pattern too long (max 500 characters)"
@@ -68,7 +82,7 @@ async def _get_ollama_url() -> str:
     try:
         cursor = await db.execute("SELECT value FROM setting WHERE key='ollama_url'")
         row = await cursor.fetchone()
-        return row["value"] if row else "http://localhost:11434"
+        return clean_ollama_url(row["value"] if row else None)
     finally:
         await db.close()
 
@@ -146,9 +160,10 @@ async def update_settings(items: list[SettingUpdate]):
     db = await get_db()
     try:
         for item in items:
+            value = clean_ollama_url(item.value) if item.key == "ollama_url" else item.value
             await db.execute(
                 "INSERT OR REPLACE INTO setting (key, value) VALUES (?, ?)",
-                (item.key, item.value),
+                (item.key, value),
             )
         await db.commit()
         cursor = await db.execute("SELECT key, value FROM setting")
