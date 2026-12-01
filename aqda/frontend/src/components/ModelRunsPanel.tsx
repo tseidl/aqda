@@ -145,7 +145,7 @@ function RunDetails({ run, projectId, onOpenDocument }: {
                     {doc.document_name}
                   </button>
                   <span className="text-gray-400 shrink-0 ml-auto">
-                    {countOf(doc.codings, 'coded segment')}
+                    {countOf(doc.codings + doc.codings_accepted, 'coded segment')}
                     {doc.refused.length > 0 && <span className="text-amber-700"> · {doc.refused.length} refused</span>}
                   </span>
                 </div>

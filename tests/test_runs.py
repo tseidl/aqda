@@ -1007,8 +1007,10 @@ async def test_removed_run_counts_only_codings_that_restoring_brings_back(world)
     assert len(await codings.list_codings(document_id=world["doc"])) == 1
 
 
+# A run's documents count its codings like the run itself: those still the run's own, and
+# those a researcher accepted. The panel shows their sum in both places.
 @pytest.mark.asyncio
-async def test_document_counts_of_a_run_include_accepted_codings(world):
+async def test_document_counts_of_a_run_match_the_run(world):
     run = await start_run(world["id"])
     result = await submit(run, world["doc"], [
         {"quote": "Taxes are too high.", "code_id": world["policy"]},
@@ -1017,18 +1019,21 @@ async def test_document_counts_of_a_run_include_accepted_codings(world):
     taxes, state = (item["coding"]["id"] for item in result["accepted"])
     await codings.accept_coding(taxes)
 
-    # The run shows "2 coded segments (1 accepted)"; its document must show 2 as well.
-    summary = await runs.get_run(run["uuid"])
-    assert summary["codings"] + summary["codings_accepted"] == 2
-    assert [row["codings"] for row in summary["documents"]] == [2]
+    def counts(summary):
+        [document] = summary["documents"]
+        return (
+            (summary["codings"], summary["codings_accepted"]),
+            (document["codings"], document["codings_accepted"]),
+        )
+
+    # The run shows "2 coded segments (1 accepted)"; its document shows 2 as well.
+    assert counts(await runs.get_run(run["uuid"])) == ((1, 1), (1, 1))
 
     # Removed codings leave both counts, accepted or not.
     await codings.delete_coding(taxes)
-    summary = await runs.get_run(run["uuid"])
-    assert summary["codings"] + summary["codings_accepted"] == 1
-    assert [row["codings"] for row in summary["documents"]] == [1]
+    assert counts(await runs.get_run(run["uuid"])) == ((1, 0), (1, 0))
     await codings.delete_coding(state)
-    assert [row["codings"] for row in (await runs.get_run(run["uuid"]))["documents"]] == [0]
+    assert counts(await runs.get_run(run["uuid"])) == ((0, 0), (0, 0))
 
 
 # --- Sharing, resolving, and replacing imports wait for a run too -------------

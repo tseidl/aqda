@@ -5,6 +5,8 @@ import { system } from '../api';
 export function CloseAqdaButton() {
   const [closing, setClosing] = useState(false);
   const [closed, setClosed] = useState(false);
+  // Shared projects whose latest changes did not reach their folder before closing.
+  const [notSynced, setNotSynced] = useState<string[]>([]);
 
   const close = async () => {
     if (!confirm('Close AQDA? All local changes are already saved. Shared projects will be synced before shutdown.')) return;
@@ -12,6 +14,7 @@ export function CloseAqdaButton() {
     try {
       const result = await system.shutdown();
       if (!result.closing) throw new Error(result.message);
+      setNotSynced(result.not_synced ?? []);
       setClosed(true);
     } catch (error) {
       setClosing(false);
@@ -36,9 +39,16 @@ export function CloseAqdaButton() {
               <Power size={22} />
             </div>
             <h1 className="text-xl font-semibold text-gray-900 mb-2">AQDA is closed safely</h1>
-            <p className="text-sm text-gray-600">
-              Your local changes were saved and shared projects were given a final sync. You can close this browser tab.
-            </p>
+            {notSynced.length === 0 ? (
+              <p className="text-sm text-gray-600">
+                Your local changes were saved and shared projects were given a final sync. You can close this browser tab.
+              </p>
+            ) : (
+              <p className="text-sm text-gray-600">
+                Your changes are saved on this computer. The latest changes to {notSynced.map((name) => `“${name}”`).join(', ')} could
+                not be put in the shared folder now; AQDA does that the next time it runs. You can close this browser tab.
+              </p>
+            )}
           </div>
         </div>
       )}

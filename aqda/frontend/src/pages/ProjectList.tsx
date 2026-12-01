@@ -1,10 +1,14 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { useNavigate, Link } from 'react-router-dom';
 import { Plus, FolderOpen, Trash2, Settings, FileText, Tags, Upload, RotateCcw, ChevronDown, X, AlertTriangle, Cloud, RefreshCw } from 'lucide-react';
 import { projects, shared, type Project, type ProjectImportConflict } from '../api';
 import { CloseAqdaButton } from '../components/CloseAqdaButton';
 import { RUN_PAUSE_PREFIX } from '../components/coderLayers';
+import { dropMemoDraftsOfProject } from '../components/memoDrafts';
+
+// What a failed request says, without the leading status number.
+const reasonOf = (error: Error) => error.message.replace(/^\d{3}:\s*/, '');
 
 /** SQLite stores UTC timestamps as "YYYY-MM-DD HH:MM:SS"; Safari rejects that form
  *  and Chrome reads it as local time, so make the UTC marker explicit. Imported rows
@@ -31,6 +35,8 @@ export function ProjectList() {
     folder: string;
     name: string;
     relation: 'newer' | 'divergent';
+    // The copy on this computer lies in the Trash.
+    trashed: boolean;
   } | null>(null);
 
   const { data: projectList = [], isLoading } = useQuery({
@@ -66,6 +72,7 @@ export function ProjectList() {
           folder: result.folder ?? variables.folder,
           name: result.shared_name ?? result.name,
           relation: result.local_relation ?? 'newer',
+          trashed: result.local_trashed ?? false,
         });
         return;
       }
@@ -94,13 +101,28 @@ export function ProjectList() {
     },
   });
 
+  // A second Enter right after the first must not create the project twice. The mark is
+  // set at once and stays after a success (the page then opens the project): a key pressed
+  // in that moment still finds the filled form.
+  const creating = useRef(false);
   const createMut = useMutation({
     mutationFn: (data: { name: string; description: string }) => projects.create(data),
     onSuccess: (p) => {
       queryClient.invalidateQueries({ queryKey: ['projects'] });
       navigate(`/project/${p.id}`);
     },
+    onError: (error: Error) => {
+      creating.current = false;
+      alert(`The project could not be created. ${reasonOf(error)}`);
+    },
   });
+
+  // Create the project typed into the form.
+  const submitNew = () => {
+    if (!newName.trim() || creating.current) return;
+    creating.current = true;
+    createMut.mutate({ name: newName.trim(), description: newDesc });
+  };
 
   const deleteMut = useMutation({
     mutationFn: projects.delete,
@@ -108,6 +130,7 @@ export function ProjectList() {
       queryClient.invalidateQueries({ queryKey: ['projects'] });
       queryClient.invalidateQueries({ queryKey: ['projects-trash'] });
     },
+    onError: (error: Error) => alert(`The project could not be moved to the trash. ${reasonOf(error)}`),
   });
 
   const restoreMut = useMutation({
@@ -116,13 +139,17 @@ export function ProjectList() {
       queryClient.invalidateQueries({ queryKey: ['projects'] });
       queryClient.invalidateQueries({ queryKey: ['projects-trash'] });
     },
+    onError: (error: Error) => alert(`The project could not be restored. ${reasonOf(error)}`),
   });
 
   const deletePermanentMut = useMutation({
     mutationFn: ({ id, force }: { id: number; force: boolean }) => projects.deletePermanent(id, force),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['projects-trash'] }),
+    onSuccess: (_, { id }) => {
+      dropMemoDraftsOfProject(id);
+      queryClient.invalidateQueries({ queryKey: ['projects-trash'] });
+    },
     onError: (error: Error, { id, force }) => {
-      const reason = error.message.replace(/^\d{3}:\s*/, '');
+      const reason = reasonOf(error);
       // A shared project whose collaboration folder cannot be reached.
       if (!force && /^409:/.test(error.message)) {
         if (confirm(`${reason}\n\nDelete the project anyway? If the folder comes back, the last version this computer saved there stays visible to your collaborators.`)) {
@@ -138,7 +165,9 @@ export function ProjectList() {
     mutationFn: projects.importDb,
     onSuccess: (result, variables) => {
       queryClient.invalidateQueries({ queryKey: ['projects'] });
-      if (variables.mode === 'copy') {
+      // A choice for one project (keep both, or use the incoming version) settles only that
+      // one; the other projects of the file that still need a choice stay listed.
+      if (variables.mode === 'copy' || variables.mode === 'replace') {
         setPendingConflict((current) => {
           if (!current || !variables.targetLineageId) return null;
           const remaining = current.conflicts.filter(
@@ -338,6 +367,7 @@ export function ProjectList() {
                   {pendingLocalConnection.relation === 'divergent'
                     ? 'Use the shared version and archive your local data, or connect both versions for comparison. AQDA will not publish or discard either version until you choose.'
                     : 'Choose which version should become the shared project. AQDA will not combine or discard them silently.'}
+                  {pendingLocalConnection.trashed && ' The copy on this computer is in the Trash; either choice takes it out again.'}
                 </p>
                 <div className="flex flex-wrap gap-2 mt-3">
                   <button
@@ -447,9 +477,7 @@ export function ProjectList() {
               onChange={(e) => setNewName(e.target.value)}
               className="w-full px-3 py-2 border border-gray-300 rounded-md text-sm mb-2 focus:outline-none focus:ring-2 focus:ring-indigo-500"
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && newName.trim()) {
-                  createMut.mutate({ name: newName.trim(), description: newDesc });
-                }
+                if (e.key === 'Enter') submitNew();
               }}
             />
             <textarea
@@ -461,10 +489,8 @@ export function ProjectList() {
             />
             <div className="flex gap-2">
               <button
-                onClick={() => {
-                  if (newName.trim()) createMut.mutate({ name: newName.trim(), description: newDesc });
-                }}
-                disabled={!newName.trim()}
+                onClick={submitNew}
+                disabled={!newName.trim() || createMut.isPending}
                 className="px-4 py-2 bg-indigo-600 text-white rounded-md text-sm font-medium hover:bg-indigo-700 disabled:opacity-50"
               >
                 Create
@@ -575,6 +601,7 @@ export function ProjectList() {
                   <div className="flex items-center gap-1">
                     <button
                       onClick={() => restoreMut.mutate(p.id)}
+                      disabled={restoreMut.isPending}
                       className="p-2 text-gray-400 hover:text-indigo-600 rounded-lg hover:bg-indigo-50"
                       title="Restore project"
                     >
@@ -586,6 +613,7 @@ export function ProjectList() {
                           deletePermanentMut.mutate({ id: p.id, force: false });
                         }
                       }}
+                      disabled={deletePermanentMut.isPending}
                       className="p-2 text-gray-400 hover:text-red-500 rounded-lg hover:bg-red-50"
                       title="Delete permanently"
                     >

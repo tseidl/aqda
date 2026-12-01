@@ -4,7 +4,9 @@ import { Plus, Trash2, StickyNote, FileText, Pencil, AlertTriangle } from 'lucid
 import { memos as memosApi, type Memo, type Code } from '../api';
 import { MentionTextarea, MentionView } from './MentionTextarea';
 import { buildMentionCandidates, type MentionCandidate } from './mentions';
-import { dropMemoDraft, keepMemoDraft, memoDraftKey, queueMemoRequest, useMemoDrafts } from './memoDrafts';
+import {
+  dropMemoDraft, keepMemoDraft, memoDraftKey, memoForDraft, queueMemoRequest, useMemoDrafts,
+} from './memoDrafts';
 
 interface Props {
   projectId: number;
@@ -67,7 +69,17 @@ function MemoDetail({ memo, codes, memos, projectId, onBack, onNavigate, onJumpT
 
   // An edit rejected before this editor opened (e.g. before a collaborator's version replaced
   // this memo). Edits rejected while this editor is open are still on screen.
-  const keptDraft = useMemoDrafts(projectId).find((draft) => draft.key === memoDraftKey(memo));
+  const keptDraft = useMemoDrafts(projectId).find(
+    (draft) => memoForDraft(draft, memos)?.id === memo.id,
+  );
+  // Its name in the store, which differs from this memo's own after a collaborator's edit.
+  const keptDraftKey = useRef(keptDraft?.key);
+  useEffect(() => { keptDraftKey.current = keptDraft?.key; }, [keptDraft?.key]);
+  // Forget this memo's kept edit, under whichever name it is stored.
+  const dropOwnDraft = useCallback(() => {
+    dropMemoDraft(memoDraftKey(latestMemo.current));
+    if (keptDraftKey.current) dropMemoDraft(keptDraftKey.current);
+  }, []);
   const draftDiffers = Boolean(
     keptDraft && !ownsDraft && (keptDraft.title !== title || keptDraft.content !== content)
   );
@@ -77,7 +89,7 @@ function MemoDetail({ memo, codes, memos, projectId, onBack, onNavigate, onJumpT
     queueMemoRequest(() => memosApi.update(memo.id, edit))
       .then(
         () => {
-          dropMemoDraft(memoDraftKey(latestMemo.current));
+          dropOwnDraft();
           if (mounted.current) {
             // Saved, unless something else was typed in the meantime.
             setUnsaved((typed) => (
@@ -88,6 +100,7 @@ function MemoDetail({ memo, codes, memos, projectId, onBack, onNavigate, onJumpT
           queryClient.invalidateQueries({ queryKey: ['memos', projectId] });
         },
         () => {
+          dropOwnDraft();
           keepMemoDraft({ key: memoDraftKey(latestMemo.current), projectId, ...edit });
           if (mounted.current) {
             setSaveFailed(true);
@@ -95,20 +108,25 @@ function MemoDetail({ memo, codes, memos, projectId, onBack, onNavigate, onJumpT
           }
         },
       );
-  }, [memo.id, projectId, queryClient]);
+  }, [memo.id, projectId, queryClient, dropOwnDraft]);
 
+  // While the memo is being deleted, an edit that still waits is not sent: leaving the memo
+  // in that moment would otherwise save to a memo that is gone and keep the edit as a draft.
+  const deleting = useRef(false);
   const deleteMut = useMutation({
     mutationFn: () => {
       clearTimeout(saveTimer.current);
+      deleting.current = true;
       return queueMemoRequest(() => memosApi.delete(memo.id));
     },
     onSuccess: () => {
       pendingSave.current = null;
-      dropMemoDraft(memoDraftKey(latestMemo.current));
+      dropOwnDraft();
       queryClient.invalidateQueries({ queryKey: ['memos', projectId] });
-      onBack();
+      if (mounted.current) onBack();
     },
     onError: (error: Error) => {
+      deleting.current = false;
       alert(`The memo could not be deleted. ${error.message.replace(/^\d{3}:\s*/, '')}`);
       const pending = pendingSave.current;
       pendingSave.current = null;
@@ -142,6 +160,7 @@ function MemoDetail({ memo, codes, memos, projectId, onBack, onNavigate, onJumpT
   // Leaving the memo (Back, another memo) sends a save that is still waiting instead of dropping it.
   useEffect(() => () => {
     clearTimeout(saveTimer.current);
+    if (deleting.current) return;
     const pending = pendingSave.current;
     pendingSave.current = null;
     if (pending) save(pending);
@@ -154,7 +173,7 @@ function MemoDetail({ memo, codes, memos, projectId, onBack, onNavigate, onJumpT
       <div className="px-3 py-2 border-b border-gray-100 flex items-center gap-2">
         <button onClick={onBack} className="text-xs text-gray-500 hover:text-gray-700">&larr; Back</button>
         <button
-          onClick={() => { if (confirm('Delete this memo?')) deleteMut.mutate(); }}
+          onClick={() => { if (!deleteMut.isPending && confirm('Delete this memo?')) deleteMut.mutate(); }}
           className="ml-auto p-1 text-gray-400 hover:text-red-500"
         >
           <Trash2 size={13} />
@@ -240,6 +259,12 @@ export function MemoPanel({
     queryFn: () => memosApi.list({ project_id: projectId }),
   });
 
+  // A second Enter right after the first must not create the memo twice. The mark is set
+  // at once and taken back only when the form has closed (or the request failed): a key
+  // pressed right after a success still finds the filled form.
+  const creating = useRef(false);
+  useEffect(() => { if (!showNew) creating.current = false; }, [showNew]);
+
   const createMut = useMutation({
     mutationFn: (vars: { title: string; document_id: number | null }) =>
       memosApi.create({
@@ -254,13 +279,22 @@ export function MemoPanel({
       setShowNew(false);
       setNewTitle('');
     },
+    onError: (error: Error) => {
+      creating.current = false;
+      alert(`The memo could not be created. ${error.message.replace(/^\d{3}:\s*/, '')}`);
+    },
   });
+
+  const keptDrafts = useMemoDrafts(projectId);
 
   // Deleting from the list waits for earlier memo saves and forgets the memo's kept edit.
   const deleteMut = useMutation({
     mutationFn: (memo: Memo) => queueMemoRequest(() => memosApi.delete(memo.id)),
     onSuccess: (_, memo) => {
       dropMemoDraft(memoDraftKey(memo));
+      keptDrafts
+        .filter((draft) => memoForDraft(draft, memoList)?.id === memo.id)
+        .forEach((draft) => dropMemoDraft(draft.key));
       queryClient.invalidateQueries({ queryKey: ['memos', projectId] });
       onSelectMemo(null);
     },
@@ -268,10 +302,10 @@ export function MemoPanel({
   });
 
   const selectedMemo = memoList.find((m: Memo) => m.id === selectedMemoId);
-  const keptDrafts = useMemoDrafts(projectId);
 
   const submitNew = () => {
-    if (!newTitle.trim()) return;
+    if (!newTitle.trim() || creating.current) return;
+    creating.current = true;
     createMut.mutate({
       title: newTitle.trim(),
       document_id: attachToDoc && selectedDocId ? selectedDocId : null,
@@ -333,7 +367,7 @@ export function MemoPanel({
       )}
 
       {keptDrafts.map((draft) => {
-        const memo = memoList.find((m: Memo) => memoDraftKey(m) === draft.key);
+        const memo = memoForDraft(draft, memoList);
         return (
           <div key={draft.key} className="mb-2 rounded-md border border-amber-200 bg-amber-50 p-2 text-xs text-amber-900">
             <p className="flex items-start gap-1.5">
@@ -396,7 +430,7 @@ export function MemoPanel({
                   <Pencil size={12} />
                 </button>
                 <button
-                  onClick={() => { if (confirm('Delete this memo?')) deleteMut.mutate(memo); }}
+                  onClick={() => { if (!deleteMut.isPending && confirm('Delete this memo?')) deleteMut.mutate(memo); }}
                   className="p-0.5 text-gray-400 hover:text-red-500"
                   title="Delete memo"
                 >

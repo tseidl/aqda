@@ -478,6 +478,19 @@ async def touch_project(db: aiosqlite.Connection, project_id: int | None):
     )
 
 
+# SQLite takes a limited number of values in one statement (32,766 in common builds, 999
+# in older ones). Lists of record IDs that can grow with a project, such as the documents
+# of an imported table, are passed in pieces.
+ID_CHUNK = 500
+
+
+def id_chunks(ids):
+    """Yield a list of IDs in pieces small enough for one SQL statement."""
+    ids = list(ids)
+    for start in range(0, len(ids), ID_CHUNK):
+        yield ids[start:start + ID_CHUNK]
+
+
 async def touch_projects(db: aiosqlite.Connection, project_ids):
     """Touch each distinct project ID once within the caller's transaction."""
     for project_id in sorted({pid for pid in project_ids if pid is not None}):

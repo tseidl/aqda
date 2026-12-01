@@ -111,8 +111,10 @@ function TextFieldInput({ field, value, onChange, autoFocus }: {
           } else if (e.key === 'ArrowUp') {
             e.preventDefault();
             setActive((i) => (i <= 0 ? items.length - 1 : i - 1));
-          } else if (e.key === 'Enter' && active >= 0) {
+          } else if (e.key === 'Enter' && active >= 0 && active < items.length) {
             // Enter takes the highlighted suggestion; the form saves on the next Enter.
+            // (The list can get shorter under the highlight when newer suggestions arrive;
+            // then nothing is highlighted and Enter saves what was typed.)
             e.preventDefault();
             pick(items[active]);
           } else if (e.key === 'Escape') {

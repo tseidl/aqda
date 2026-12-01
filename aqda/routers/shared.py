@@ -105,6 +105,15 @@ def _backup_counts(backups: list[Path]) -> dict:
     }
 
 
+# When a backup file was last changed; 0 for one that an update's clean-up removed in the
+# moment between listing the folder and looking at the file.
+def _modified(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
 @router.get("")
 async def shared_status():
     root = await get_shared_root()
@@ -123,7 +132,7 @@ async def shared_status():
         await db.close()
     backup_dir = db_module.DATA_DIR / "backups"
     backups = (
-        sorted(backup_dir.glob("*.db"), key=lambda path: path.stat().st_mtime_ns, reverse=True)
+        sorted(backup_dir.glob("*.db"), key=_modified, reverse=True)
         if backup_dir.exists()
         else []
     )

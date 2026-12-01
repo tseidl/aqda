@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ChangeEvent, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type KeyboardEvent, type MouseEvent, type ReactNode, type SyntheticEvent } from 'react';
 import type { MentionCandidate } from './mentions';
 
 /** Render text with `@Label` mentions underlined/coloured. Mention styling only
@@ -130,10 +130,32 @@ export function MentionTextarea({
   // Focus on mount without scrolling the page (the attribute would scroll the field into view).
   useEffect(() => { if (autoFocus) taRef.current?.focus({ preventScroll: true }); }, [autoFocus]);
 
-  const detect = (v: string, caret: number) => {
+  // The reference being typed right before the caret ("@wor"), if there is one.
+  const mentionAt = (v: string, caret: number) => {
     const m = v.slice(0, caret).match(/(?:^|\s)@([^\s@]*)$/);
-    setMention(m ? { query: m[1], start: caret - m[1].length - 1 } : null);
+    return m ? { query: m[1], start: caret - m[1].length - 1 } : null;
+  };
+
+  const detect = (v: string, caret: number) => {
+    setMention(mentionAt(v, caret));
     setActiveIdx(0);  // typing filters the list, so the first match is highlighted again
+  };
+
+  // The caret moved without typing (arrow keys, a click). The list stays only while the
+  // caret is still in the reference being typed, so that Enter or Tab cannot insert a
+  // reference somewhere the caret has left; moving the caret never opens the list.
+  const handleSelect = (e: SyntheticEvent<HTMLTextAreaElement>) => {
+    if (!mention) return;
+    const ta = e.currentTarget;
+    const here = ta.selectionStart === ta.selectionEnd
+      ? mentionAt(ta.value, ta.selectionStart)
+      : null;
+    if (!here || here.start !== mention.start) {
+      setMention(null);
+    } else if (here.query !== mention.query) {
+      setMention(here);
+      setActiveIdx(0);
+    }
   };
 
   const handleChange = (e: ChangeEvent<HTMLTextAreaElement>) => {
@@ -206,7 +228,8 @@ export function MentionTextarea({
         onChange={handleChange}
         onScroll={syncScroll}
         onMouseDown={onTextareaMouseDown}
-        onBlur={onBlur}
+        onSelect={handleSelect}
+        onBlur={() => { setMention(null); onBlur?.(); }}
         onKeyDown={handleKeyDown}
         placeholder={placeholder}
         rows={fill ? undefined : rows}
@@ -217,6 +240,8 @@ export function MentionTextarea({
         <div
           ref={listRef}
           role="listbox"
+          // Using the list's scrollbar must not take the focus from the field (which closes the list).
+          onMouseDown={(e) => e.preventDefault()}
           className={`absolute left-1 right-1 z-50 max-h-44 overflow-auto bg-white border border-gray-200 rounded-md shadow-lg ${fill ? 'bottom-1' : 'top-full mt-1'}`}
         >
           {matches.map((c, i) => (

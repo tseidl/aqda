@@ -38,9 +38,12 @@ def _is_xml_char(codepoint: int) -> bool:
     )
 
 
-def _safe_xml_text(text: str) -> str:
-    """Remove characters XML 1.0 forbids entirely; ElementTree performs escaping."""
-    return "".join(char for char in text if _is_xml_char(ord(char)))
+def _safe_xml_text(text: str | None) -> str:
+    """Remove characters XML 1.0 forbids entirely; ElementTree performs escaping.
+
+    A project file written elsewhere may hold no value where AQDA writes an empty text.
+    """
+    return "".join(char for char in text or "" if _is_xml_char(ord(char)))
 
 
 def _download_headers(filename: str) -> dict[str, str]:
@@ -52,10 +55,12 @@ def _download_headers(filename: str) -> dict[str, str]:
         .replace("/", "-")
         .replace("\\", "-")
     )
-    fallback = (
-        unicodedata.normalize("NFKD", clean).encode("ascii", "ignore").decode("ascii")
-        or "aqda-export"
-    )
+    fallback = unicodedata.normalize("NFKD", clean).encode("ascii", "ignore").decode("ascii")
+    # A name without any Latin letters or digits leaves only its ending (".qdpx"), which
+    # older browsers would save as a hidden file.
+    stem, dot, ending = fallback.rpartition(".")
+    if not any(char.isalnum() for char in (stem if dot else fallback)):
+        fallback = f"aqda-export{dot}{ending}" if dot else "aqda-export"
     return {
         "Content-Disposition": (
             f'attachment; filename="{fallback}"; filename*=UTF-8\'\'{quote(clean)}'
@@ -234,12 +239,10 @@ def _add_codes_xml(
     for code in codes_tree:
         guid = _uuid()
         guid_map[("code", code["id"])] = guid
-        code_el = SubElement(parent_el, "Code", {
-            "guid": guid,
-            "name": _safe_xml_text(code["name"]),
-            "isCodable": "true",
-            "color": code["color"],
-        })
+        attributes = {"guid": guid, "name": _safe_xml_text(code["name"]), "isCodable": "true"}
+        if code["color"]:
+            attributes["color"] = code["color"]
+        code_el = SubElement(parent_el, "Code", attributes)
         if code.get("description"):
             desc = SubElement(code_el, "Description")
             desc.text = _safe_xml_text(code["description"])

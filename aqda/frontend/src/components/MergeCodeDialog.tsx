@@ -303,7 +303,7 @@ export function MergeCodeDialog({ projectId, source, codes, selectedCodeId, onSe
               </button>
               <button
                 onClick={() => mergeMut.mutate()}
-                disabled={!impactQuery.data || mergeMut.isPending}
+                disabled={!impactQuery.data || impactQuery.isFetching || mergeMut.isPending}
                 className="flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium rounded-md bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50"
               >
                 {mergeMut.isPending && <Loader2 size={14} className="animate-spin" />}

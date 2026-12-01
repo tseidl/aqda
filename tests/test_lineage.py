@@ -149,3 +149,77 @@ async def test_a_project_file_with_a_virtual_table_is_refused(tmp_path, use_data
     with pytest.raises(HTTPException) as refused:
         await projects.import_package_bytes(crafted.read_bytes())
     assert refused.value.status_code == 400
+
+
+# The backup before a colleague's version replaces a project is taken before the write
+# step. A project edited in the moment between is, in an update, no longer replaced at all;
+# when it is replaced on request, the backup is taken again so that it holds the edit.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["auto", "replace"])
+async def test_the_update_backup_is_taken_before_the_write_step(
+    tmp_path, use_data_dir, monkeypatch, mode
+):
+    from aqda.routers import projects
+    from aqda.routers.export import build_aqda_snapshot
+
+    alice_data = use_data_dir(tmp_path / "alice")
+    await db_module.init_db()
+    alice = await projects.create_project(projects.ProjectCreate(name="Study"))
+    baseline, _, _ = await build_aqda_snapshot(alice["id"])
+    bob_data = use_data_dir(tmp_path / "bob")
+    await db_module.init_db()
+    bob = (await projects.import_package_bytes(baseline))["imported"][0]
+    use_data_dir(alice_data)
+    await projects.update_project(alice["id"], projects.ProjectUpdate(description="Alice 1"))
+    newer, _, _ = await build_aqda_snapshot(alice["id"])
+    use_data_dir(bob_data)
+
+    backup = projects.create_shared_update_backup
+    calls = []
+
+    def backup_with_an_edit_meanwhile(keep):
+        import sqlite3
+
+        other = sqlite3.connect(bob_data / "aqda.db", timeout=0)
+        try:
+            # A write step in progress keeps every other connection from writing.
+            other.execute("BEGIN IMMEDIATE")
+            if not calls:
+                other.execute(
+                    "UPDATE project SET revision=revision+1, description='Late edit' WHERE id=?",
+                    (bob["id"],),
+                )
+            other.execute("COMMIT")
+            calls.append("outside the write step")
+        except sqlite3.OperationalError:
+            calls.append("inside the write step")
+        finally:
+            other.close()
+        return backup(keep)
+
+    monkeypatch.setattr(projects, "create_shared_update_backup", backup_with_an_edit_meanwhile)
+    result = await projects.import_package_bytes(
+        newer, mode=mode, target_lineage_id=bob["lineage_id"] if mode == "replace" else None
+    )
+    db = await db_module.get_db()
+    try:
+        row = await (
+            await db.execute("SELECT description FROM project WHERE id=?", (bob["id"],))
+        ).fetchone()
+    finally:
+        await db.close()
+    if mode == "auto":
+        # Bob's edit turned the update into concurrent work: nothing is replaced.
+        assert calls == ["outside the write step"]
+        assert result["imported"] == [] and result["backup_path"] is None
+        assert row["description"] == "Late edit"
+    else:
+        assert calls == ["outside the write step", "inside the write step"]
+        assert row["description"] == "Alice 1"
+        import sqlite3
+
+        kept = sqlite3.connect(result["backup_path"])
+        try:
+            assert kept.execute("SELECT description FROM project").fetchone()[0] == "Late edit"
+        finally:
+            kept.close()

@@ -677,3 +677,173 @@ async def test_an_image_has_no_passages_for_memos(tmp_path, use_data_dir):
             project_id=project, document_id=image, start_pos=0, end_pos=4, title="x",
         ))
     assert refused.value.status_code == 422
+
+
+# A memo linked only to a coded passage (not also to its document) is kept with a note when
+# the document goes, and counted in what the confirmation shows. Before, it silently lost
+# its link.
+@pytest.mark.asyncio
+async def test_a_memo_linked_only_to_a_coding_survives_its_document(tmp_path, use_data_dir):
+    from aqda.routers import codes, codings, memos
+
+    use_data_dir(tmp_path / "coding-memo")
+    await db_module.init_db()
+    project = await projects.create_project(projects.ProjectCreate(name="Delete"))
+    doc = await documents.upload_document(
+        project_id=project["id"], file=upload(b"Some interview text.", "interview.txt")
+    )
+    code = await codes.create_code(codes.CodeCreate(project_id=project["id"], name="Theme"))
+    coding = await codings.create_coding(codings.CodingCreate(
+        document_id=doc["id"], code_id=code["id"], start_pos=5, end_pos=14,
+        selected_text="interview",
+    ))
+    memo = await memos.create_memo(memos.MemoCreate(
+        project_id=project["id"], coding_id=coding["id"], title="On a coding", content="Note",
+    ))
+    assert memo["document_id"] is None
+
+    impact = await documents.documents_delete_impact(documents.BulkDeleteRequest(ids=[doc["id"]]))
+    assert impact["memo_count"] == 1
+    await documents.delete_documents_bulk(documents.BulkDeleteRequest(ids=[doc["id"]]))
+    kept = (await memos.list_memos(project_id=project["id"]))[0]
+    assert kept["coding_id"] is None
+    assert kept["content"].startswith(
+        "[This memo was linked to a passage in the document “interview.txt”, deleted on "
+    )
+    assert "“interview”]\n\nNote" in kept["content"]
+
+
+# Deleting more documents than one SQL statement takes values for (a large imported table).
+@pytest.mark.asyncio
+async def test_many_documents_are_deleted_in_pieces(tmp_path, use_data_dir, monkeypatch):
+    use_data_dir(tmp_path / "many")
+    await db_module.init_db()
+    monkeypatch.setattr(db_module, "ID_CHUNK", 3)
+    project = await projects.create_project(projects.ProjectCreate(name="Many"))
+    result = await documents.upload_documents_bulk(
+        project_id=project["id"],
+        files=[upload(f"Text {n}".encode(), f"doc-{n:02d}.txt") for n in range(10)],
+    )
+    assert [d["name"] for d in result["documents"]] == [f"doc-{n:02d}.txt" for n in range(10)]
+    ids = [d["id"] for d in result["documents"]]
+    # Every stored document counted as a change of its own.
+    assert (await projects.get_project(project["id"]))["revision"] == 10
+
+    impact = await documents.documents_delete_impact(documents.BulkDeleteRequest(ids=ids[:8]))
+    assert impact["document_count"] == 8
+    await documents.delete_documents_bulk(documents.BulkDeleteRequest(ids=ids[:8]))
+    left = await documents.list_documents(project_id=project["id"])
+    assert [d["id"] for d in left] == ids[8:]
+
+
+# Files that are not text are refused whatever they are called, instead of becoming pages
+# of garbage; an AQDA project file gets a pointer to where it belongs.
+@pytest.mark.asyncio
+async def test_files_that_are_not_text_are_refused(tmp_path, use_data_dir):
+    use_data_dir(tmp_path / "binary")
+    await db_module.init_db()
+    project = await projects.create_project(projects.ProjectCreate(name="Binary"))
+    snapshot = (tmp_path / "binary" / "aqda.db").read_bytes()
+    zipped = make_docx(["inside"])
+    result = await documents.upload_documents_bulk(
+        project_id=project["id"],
+        files=[
+            upload(zipped, "responses.ods"),
+            upload(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 40, "clip.mp4"),
+            upload(snapshot, "study.aqda"),
+            upload("Plain notes, déjà vu.".encode(), "notes.md"),
+            # A file that claims UTF-16 and breaks off inside a character still opens.
+            upload(b"\xff\xfe" + "Broken".encode("utf-16-le") + b"\x00", "broken.txt"),
+        ],
+    )
+    assert sorted(d["name"] for d in result["documents"]) == ["broken.txt", "notes.md"]
+    assert {s["name"]: s["reason"] for s in result["skipped"]} == {
+        "responses.ods": documents.UNSUPPORTED_MESSAGE,
+        "clip.mp4": documents.UNSUPPORTED_MESSAGE,
+        "study.aqda": documents.PROJECT_FILE_MESSAGE,
+    }
+
+
+# A file over the size limit is refused before it is loaded, and requests about things
+# that do not exist get a plain "not found" instead of a server error.
+@pytest.mark.asyncio
+async def test_oversized_uploads_and_missing_targets_are_refused(
+    tmp_path, use_data_dir, monkeypatch
+):
+    use_data_dir(tmp_path / "limits")
+    await db_module.init_db()
+    project = await projects.create_project(projects.ProjectCreate(name="Limits"))
+    monkeypatch.setattr(documents, "MAX_UPLOAD_BYTES", 10)
+
+    class Unread(io.BytesIO):
+        def read(self, *args):
+            raise AssertionError("a file known to be too large must not be read")
+
+    big = UploadFile(filename="big.txt", file=Unread(), size=11)
+    with pytest.raises(HTTPException) as refused:
+        await documents.upload_document(project_id=project["id"], file=big)
+    assert refused.value.status_code == 413
+    # Without a stated size, the limit still applies after reading.
+    with pytest.raises(HTTPException) as refused:
+        await documents.upload_document(project_id=project["id"], file=upload(b"x" * 11, "b.txt"))
+    assert refused.value.status_code == 413
+
+    for call in (
+        lambda: documents.upload_document(project_id=9999, file=upload(b"Text", "a.txt")),
+        lambda: documents.set_variables(9999, [documents.VariableUpdate(key="k", value="v")]),
+        lambda: projects.restore_project(9999),
+    ):
+        with pytest.raises(HTTPException) as missing:
+            await call()
+        assert missing.value.status_code == 404
+
+    doc = await documents.upload_document(project_id=project["id"], file=upload(b"Text", "a.txt"))
+    with pytest.raises(HTTPException) as unnamed:
+        await documents.update_document(doc["id"], documents.DocumentUpdate(name=None))
+    assert unnamed.value.status_code == 422
+
+
+# The backup before a transcript is replaced is taken before the write step, so that other
+# saves do not wait for a copy of the whole database. If the project is edited in the
+# moment between, the backup is taken again inside the step, so that it misses nothing.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edited_meanwhile", [False, True])
+async def test_the_transcript_backup_is_taken_before_the_write_step(
+    tmp_path, use_data_dir, monkeypatch, edited_meanwhile
+):
+    from aqda.routers import codes, codings
+
+    use_data_dir(tmp_path / "backup")
+    await db_module.init_db()
+    project = (await projects.create_project(projects.ProjectCreate(name="Audio")))["id"]
+    doc_id = await make_recording(project, "Old transcript text.")
+    code = (await codes.create_code(codes.CodeCreate(project_id=project, name="Trust")))["id"]
+    await codings.create_coding(codings.CodingCreate(
+        document_id=doc_id, code_id=code, start_pos=0, end_pos=3, selected_text="Old",
+    ))
+
+    backup = db_module.create_transcript_backup
+    taken_in_write_step = []
+
+    def watched_backup():
+        # A write step in progress keeps every other connection from writing.
+        import sqlite3
+
+        other = sqlite3.connect(tmp_path / "backup" / "aqda.db", timeout=0)
+        try:
+            other.execute("BEGIN IMMEDIATE")
+            if edited_meanwhile and not taken_in_write_step:
+                other.execute("UPDATE project SET revision=revision+1 WHERE id=?", (project,))
+            other.execute("COMMIT")
+            taken_in_write_step.append(False)
+        except sqlite3.OperationalError:
+            taken_in_write_step.append(True)
+        finally:
+            other.close()
+        return backup()
+
+    monkeypatch.setattr(db_module, "create_transcript_backup", watched_backup)
+    stored = await documents._store_transcript(doc_id, "A new transcript.", {}, replace=True)
+    assert stored["transcript"] == "A new transcript."
+    assert (tmp_path / "backup" / "backups" / stored["replaced"]["backup"]).exists()
+    assert taken_in_write_step == ([False, True] if edited_meanwhile else [False])

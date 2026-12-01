@@ -24,9 +24,16 @@ Not released yet; this section collects what the next version will contain.
   coded passages count the same way as in other programs that read an exported project.
 - **The analysis export (.json) explains its positions** and how a transcript's paragraphs
   (time and speaker) relate to the coded passages.
+- **Backups no longer make other saves wait** — the backup before a colleague's version is
+  applied, or before a transcript is replaced, is a copy of the whole database and was made
+  while everything else had to wait, which could take long with many recordings.
+- **Importing many files at once** stores each document as soon as it is read, so a long PDF
+  no longer holds up other saves; a file over the size limit is refused before it is loaded.
+- **Closing AQDA** syncs shared projects before it says so, and names the projects whose
+  latest changes could not be put in the shared folder.
 
 ### Bug fixes
-These came out of a second, general review of the whole application.
+These came out of a second, general review of the whole application and its follow-up.
 
 - **"Delete" in the document list could delete documents you no longer saw** — documents
   selected before a search or filter stayed selected and were deleted along with the visible
@@ -43,6 +50,44 @@ These came out of a second, general review of the whole application.
   version built on the one you gave up could replace your project as if it were an update;
   it is now shown as a concurrent version. Exports made while a colleague's version arrived
   could lose all document variables.
+- **Collaboration status**: the notice that a colleague's concurrent version waits for your
+  choice disappeared with your next edit; it now stays until you choose, and a reference
+  copy you deleted no longer counts as waiting. "Collaboration folder is unavailable" stayed
+  after the folder was back. A colleague's version that you took over was, in a rare case,
+  not passed on to the shared folder until your next edit.
+- **Collaboration, rare cases**: opening a shared project while an older copy of it lay in
+  the Trash replaced that copy without asking, also when it held work of its own; AQDA now
+  asks, as for a project that is not in the Trash. With "Use the reference version", an edit
+  made in the very moment of the switch could end up in neither version; the switch is now
+  refused and can be repeated. A shared file that the cloud program replaced while AQDA
+  read it is left for the next pass, and one colleague's unreadable file no longer keeps the
+  others' versions from arriving.
+- **Deleting a document**: a memo linked only to a coded passage lost its link without the
+  note that says which document and passage it was about. Deleting a very large number of
+  documents at once (an imported table) could fail.
+- **Importing a file with several projects**: choosing "Use incoming version" for one
+  project dropped the question for the others.
+- **Pressing Enter twice** in quick succession created a project, a code or a memo twice.
+- **Switching between projects or documents**: going straight from one project to another
+  (after choosing between two versions) kept the first project's filters and AI results; a
+  half-filled variable or tag stayed open over the next document; the window of a passage's
+  codes kept showing a coding that had been removed elsewhere. An open document is now
+  loaded again when it was changed in another window (renamed, or given a new transcript).
+- **A filter by a document variable** that no longer existed hid every document without
+  showing why.
+- **Memos, rare cases**: an unsaved edit that AQDA had kept was no longer offered after a
+  colleague changed the same memo; deleting a memo a moment after typing in it left a kept
+  edit behind. Kept edits of a project that is deleted for good are removed from the
+  browser.
+- **Small things**: a reference typed with @ in a memo could be inserted at the wrong place
+  after moving the cursor; Enter in a coding field could clear the typed answer when the
+  suggestions changed at that moment; Merge could be pressed while its preview was still
+  loading; a document's character count counted an emoji twice.
+- **Files that are not text** (for example `.ods`, `.mp4`, or an AQDA project file dropped
+  among the documents) were imported as pages of unreadable characters; they are refused
+  with a hint.
+- **REFI-QDA export** failed for a project that came from a file with missing values, and
+  gave older browsers a file name of only ".qdpx" for a project name without Latin letters.
 - **The analysis export (.json) contained full transcripts** although it says that documents
   come without their text.
 - **Model runs**: the example program sent image documents to the model service as encoded
@@ -74,6 +119,8 @@ These came out of a second, general review of the whole application.
   triggers is refused, codes whose parents form a loop are imported at the top level, and a
   picture or recording is only loaded from inside the project file.
 - **The development server's address is no longer trusted in an installed AQDA.**
+- **Links and special files in a shared folder are not opened** as project files, and AQDA
+  no longer writes its test file for a new collaboration location under a fixed name.
 
 ## 0.9.1
 

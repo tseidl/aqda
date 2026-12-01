@@ -23,7 +23,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from aqda.db import get_db, touch_project
+from aqda.db import get_db, id_chunks, touch_project
 from aqda.routers.codings import _CODING_SELECT, _with_fields
 from aqda.services.anchoring import AnchorText, cuts_character, same_text
 from aqda.services.coding_fields import (
@@ -464,15 +464,16 @@ async def get_run(run_uuid: str, project_id: int | None = None):
     db = await get_db()
     try:
         run = _run_response(await _find_run(db, run_uuid, project_id))
-        # A document's count is everything of the run still in use there, accepted codings
-        # included, like the total the run itself is shown with (codings + codings_accepted).
+        # Counted per document as for the run as a whole: `codings` are the run's own that
+        # nobody accepted yet, `codings_accepted` those a researcher took over.
         rows = await (
             await db.execute(
                 "SELECT rd.document_id, d.name AS document_name, rd.text_hash, "
                 "rd.processed_at, rd.submitted, rd.accepted, rd.refused, rd.raw_response, "
-                "(SELECT COUNT(*) FROM coding c "
-                "WHERE (c.run_id=rd.run_id OR c.accepted_from_run_id=rd.run_id) "
-                "AND c.document_id=rd.document_id AND c.deleted_at IS NULL) AS codings "
+                "(SELECT COUNT(*) FROM coding c WHERE c.run_id=rd.run_id "
+                "AND c.document_id=rd.document_id AND c.deleted_at IS NULL) AS codings, "
+                "(SELECT COUNT(*) FROM coding c WHERE c.accepted_from_run_id=rd.run_id "
+                "AND c.document_id=rd.document_id AND c.deleted_at IS NULL) AS codings_accepted "
                 "FROM coding_run_document rd JOIN document d ON d.id=rd.document_id "
                 "WHERE rd.run_id=? ORDER BY rd.processed_at, d.name, d.id",
                 (run["id"],),
@@ -600,13 +601,13 @@ async def submit_document(
 
         coding_ids = [item.pop("coding_id") for item in accepted]
         by_id = {}
-        if coding_ids:
-            placeholders = ",".join("?" * len(coding_ids))
+        for chunk in id_chunks(coding_ids):
+            placeholders = ",".join("?" * len(chunk))
             cursor = await db.execute(
-                f"{_CODING_SELECT}WHERE cg.id IN ({placeholders})", coding_ids
+                f"{_CODING_SELECT}WHERE cg.id IN ({placeholders})", chunk
             )
             loaded = await _with_fields(db, await cursor.fetchall())
-            by_id = {coding["id"]: coding for coding in loaded}
+            by_id.update({coding["id"]: coding for coding in loaded})
         for item, coding_id in zip(accepted, coding_ids):
             item["coding"] = by_id[coding_id]
         return {

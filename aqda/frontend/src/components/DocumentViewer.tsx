@@ -654,7 +654,23 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
     // The window listing a passage's codes belongs to the document it was opened in; left
     // open, its Remove button would act on a coding of a document that is no longer shown.
     setClickedCoding(null);
+    // Half-filled forms and notes above the text belong to the previous document as well.
+    setShowAddVar(false);
+    setNewVarKey('');
+    setNewVarValue('');
+    setEditingTag(false);
+    setTagValue('');
+    setHiddenRefusal(null);
+    setAcceptError(null);
   }, [doc.id]);
+
+  // A press that began in a popup can end outside the text area, where nothing takes the
+  // mark back; without this the next selection in the text would be ignored.
+  useEffect(() => {
+    const forget = () => { popupClickRef.current = false; };
+    window.addEventListener('mouseup', forget);
+    return () => window.removeEventListener('mouseup', forget);
+  }, []);
 
   // Handle text selection or click on coded passage
   const handleMouseUp = useCallback(() => {
@@ -965,6 +981,15 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
     </div>
   );
 
+  // What the window on a clicked passage lists now: each coding and memo in its current
+  // version (edited answers, a new title). One removed since the click (here, in another
+  // window, with its model run) or hidden by the Coders control leaves the window, and
+  // the window closes when nothing is left.
+  const clickedNow = clickedCoding && {
+    codings: clickedCoding.codings.flatMap((clicked) => codings.filter((c) => c.id === clicked.id)),
+    memos: clickedCoding.memos.flatMap((clicked) => passageMemos.filter((m) => m.id === clicked.id)),
+  };
+
   return (
     <div className="h-full flex flex-col">
       {/* Document header */}
@@ -1062,9 +1087,10 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
                 "content" is a base64 data URI, so the count is meaningless — hide it. */}
             {doc.source_type !== 'image' && (
               <span className="text-xs text-gray-400">
-                {(doc.source_type === 'audio'
-                  ? (doc.transcript?.length ?? 0)
-                  : (doc.content?.length ?? 0)
+                {/* Counted in characters, as positions are: an emoji is one, not two. */}
+                {(hasSearchableText
+                  ? offsetIndex.codePointLength
+                  : doc.source_type === 'audio' ? 0 : (doc.content?.length ?? 0)
                 ).toLocaleString()} chars
               </span>
             )}
@@ -1604,7 +1630,7 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
         })()}
 
         {/* Click-on-coded-passage popup */}
-        {clickedCoding && (
+        {clickedCoding && clickedNow && clickedNow.codings.length + clickedNow.memos.length > 0 && (
           <div
             className="absolute z-50 bg-white rounded-lg shadow-xl border border-gray-200 py-2 px-1 min-w-[180px] max-w-[420px]"
             style={{
@@ -1615,17 +1641,13 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
           >
             <div className="px-2 pb-1.5 mb-1 border-b border-gray-100 flex items-center justify-between">
               <span className="text-[10px] text-gray-400 uppercase tracking-wider">
-                {clickedCoding.codings.length > 0 ? 'Applied codes' : 'Memo on this passage'}
+                {clickedNow.codings.length > 0 ? 'Applied codes' : 'Memo on this passage'}
               </span>
               <button onClick={() => setClickedCoding(null)} className="text-gray-400 hover:text-gray-600">
                 <X size={12} />
               </button>
             </div>
-            {clickedCoding.codings.map((clicked) => {
-              // The current version of the coding, so edited answers show at once; a coding
-              // hidden meanwhile (by the Coders control) leaves the list.
-              const c = codings.find((x) => x.id === clicked.id) ?? (allCodings.some((x) => x.id === clicked.id) ? null : clicked);
-              if (!c) return null;
+            {clickedNow.codings.map((c) => {
               const alsoMine = c.run_id != null && codedItMyself(c);
               // A model coding, or one accepted from a model run, says so in words on a
               // line of its own; a plain hand coding keeps the coder's name beside the code.
@@ -1691,15 +1713,12 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
               );
             })}
             {/* Memos written on the clicked passage; a click opens the memo. */}
-            {clickedCoding.memos.length > 0 && (
-              <div className={clickedCoding.codings.length > 0 ? 'mt-1 pt-1 border-t border-gray-100' : ''} data-passage-memos>
-                {clickedCoding.codings.length > 0 && (
+            {clickedNow.memos.length > 0 && (
+              <div className={clickedNow.codings.length > 0 ? 'mt-1 pt-1 border-t border-gray-100' : ''} data-passage-memos>
+                {clickedNow.codings.length > 0 && (
                   <p className="px-2 py-1 text-[10px] text-gray-400 uppercase tracking-wider">Memo on this passage</p>
                 )}
-                {clickedCoding.memos.map((clicked) => {
-                  // The memo as it is now (renamed meanwhile); a deleted memo leaves the list.
-                  const memo = passageMemos.find((m) => m.id === clicked.id);
-                  if (!memo) return null;
+                {clickedNow.memos.map((memo) => {
                   return (
                     <button
                       key={memo.id}

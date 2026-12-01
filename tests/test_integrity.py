@@ -567,3 +567,43 @@ async def test_code_trash_lists_each_deletion_with_its_contents(tmp_path, use_da
     # Restoring a code that is not deleted changes nothing.
     await codes.restore_code(child["id"])
     assert (await projects.get_project(project["id"]))["revision"] == restored_revision
+
+
+# A project file written elsewhere may hold no value where AQDA writes an empty text; the
+# REFI-QDA export must not fail on it. A project name without Latin letters keeps a usable
+# plain file name for older browsers.
+@pytest.mark.asyncio
+async def test_exports_tolerate_missing_values_and_non_latin_names(tmp_path, use_data_dir):
+    use_data_dir(tmp_path / "nulls")
+    await db_module.init_db()
+    project = await projects.create_project(projects.ProjectCreate(name="研究"))
+    db = await db_module.get_db()
+    try:
+        doc = await db.execute(
+            "INSERT INTO document (project_id, name, content) VALUES (?, 'doc', 'hello world')",
+            (project["id"],),
+        )
+        await db.execute(
+            "INSERT INTO document_variable (document_id, key, value) VALUES (?, 'age', NULL)",
+            (doc.lastrowid,),
+        )
+        await db.execute(
+            "INSERT INTO code (project_id, name, color, description) VALUES (?, 'Theme', NULL, NULL)",
+            (project["id"],),
+        )
+        await db.execute(
+            "INSERT INTO memo (project_id, title, content) VALUES (?, NULL, NULL)",
+            (project["id"],),
+        )
+        await db.commit()
+    finally:
+        await db.close()
+
+    response = await export.export_qdpx(project["id"])
+    assert len(await response_bytes(response)) > 0
+    disposition = response.headers["content-disposition"]
+    assert 'filename="aqda-export.qdpx"' in disposition
+    assert "filename*=UTF-8''%E7%A0%94%E7%A9%B6.qdpx" in disposition
+    assert (await export.export_codebook(project["id"])).status_code == 200
+    assert 'filename="Study.qdpx"' in export._download_headers("Study.qdpx")["Content-Disposition"]
+    assert 'filename="aqda-export"' in export._download_headers("研究")["Content-Disposition"]

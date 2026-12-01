@@ -171,7 +171,10 @@ async def restore_project(project_id: int):
         )
         await db.commit()
         cursor = await db.execute("SELECT * FROM project WHERE id=?", (project_id,))
-        return dict(await cursor.fetchone())
+        row = await cursor.fetchone()
+        if not row:
+            raise HTTPException(404, "Project not found")
+        return dict(row)
     finally:
         await db.close()
 
@@ -774,12 +777,17 @@ async def import_package_bytes(
     mode: str = "auto",
     target_lineage_id: str | None = None,
     copy_label: str = "conflicting copy",
+    only_if_revision: int | None = None,
 ):
     """Internal import entry point used by uploads and shared-folder sync.
 
     ``copy_label`` names a project kept beside the local one (mode "copy"): a file the
     researcher imported stays a "conflicting copy", while shared-folder sync passes the
     name its copy carries in the interface, "collaborator reference".
+
+    ``only_if_revision`` (mode "replace") refuses the replacement when the local project
+    has changed since the caller looked at it, for example since it was set aside as an
+    archive copy.
     """
     if mode not in {"auto", "copy", "replace"}:
         raise HTTPException(400, "Import mode must be 'auto', 'copy', or 'replace'")
@@ -826,97 +834,134 @@ async def import_package_bytes(
 
             incoming_format = await _check_newer_format(src)
 
-            # Reserve the write slot before inspecting local ancestry. This keeps
-            # classification, the pre-update backup, and replacement atomic with
-            # respect to every other browser request that could edit the project.
-            await dst.execute("BEGIN IMMEDIATE")
-            plans = []
-            for source_project in source_projects:
-                lineage_id = _value(source_project, "lineage_id")
-                if mode in {"copy", "replace"} and lineage_id != target_lineage_id:
-                    continue
-                incoming_revision = int(_value(source_project, "revision", 0) or 0)
-                incoming_head = _value(source_project, "head_snapshot_id")
-                snapshots = await _source_snapshots(src, source_project["id"])
-
-                local_project = None
-                if lineage_id and mode in {"auto", "replace"}:
-                    cursor = await dst.execute(
-                        "SELECT * FROM project WHERE lineage_id=?", (lineage_id,)
-                    )
-                    local_project = await cursor.fetchone()
-
-                if local_project:
-                    if mode == "replace":
-                        plans.append(("update", source_project, local_project, snapshots))
+            # Decide what happens to each project in the file (create, copy, update) and
+            # refuse what must not happen. It only reads, and is done twice: once to know
+            # whether a backup is needed, and again inside the write step, where it counts.
+            async def plan_import():
+                plans, conflicts, unchanged = [], [], []
+                for source_project in source_projects:
+                    lineage_id = _value(source_project, "lineage_id")
+                    if mode in {"copy", "replace"} and lineage_id != target_lineage_id:
                         continue
-                    if local_project["deleted_at"] is not None:
-                        latest = next(
-                            (s for s in snapshots if s["snapshot_id"] == incoming_head), {}
+                    incoming_revision = int(_value(source_project, "revision", 0) or 0)
+                    incoming_head = _value(source_project, "head_snapshot_id")
+                    snapshots = await _source_snapshots(src, source_project["id"])
+
+                    local_project = None
+                    if lineage_id and mode in {"auto", "replace"}:
+                        cursor = await dst.execute(
+                            "SELECT * FROM project WHERE lineage_id=?", (lineage_id,)
                         )
-                        conflicts.append({
-                            "id": local_project["id"],
-                            "name": local_project["name"],
-                            "incoming_name": source_project["name"],
-                            "lineage_id": lineage_id,
-                            "local_revision": local_project["revision"],
-                            "incoming_revision": incoming_revision,
-                            "incoming_coder": latest.get("created_by", ""),
-                            "trashed": True,
-                        })
-                        continue
-                    classification = await _classify_same_lineage(
-                        dst, local_project, incoming_head, incoming_revision, snapshots
-                    )
-                    if classification == "update":
-                        plans.append(("update", source_project, local_project, snapshots))
-                    elif classification in {"unchanged", "local_newer"}:
-                        unchanged.append({
-                            "id": local_project["id"],
-                            "name": local_project["name"],
-                            "lineage_id": lineage_id,
-                            "reason": classification,
-                        })
+                        local_project = await cursor.fetchone()
+
+                    if local_project:
+                        if mode == "replace":
+                            if (
+                                only_if_revision is not None
+                                and local_project["revision"] != only_if_revision
+                            ):
+                                raise HTTPException(
+                                    409,
+                                    f"“{local_project['name']}” was changed while AQDA prepared "
+                                    "this step, so nothing was replaced. Try again.",
+                                )
+                            plans.append(("update", source_project, local_project, snapshots))
+                            continue
+                        if local_project["deleted_at"] is not None:
+                            latest = next(
+                                (s for s in snapshots if s["snapshot_id"] == incoming_head), {}
+                            )
+                            conflicts.append({
+                                # How the project in the Trash relates to the incoming version
+                                # (update, unchanged, local_newer or conflict), for a caller
+                                # that may bring it back.
+                                "relation": await _classify_same_lineage(
+                                    dst, local_project, incoming_head, incoming_revision, snapshots
+                                ),
+                                "id": local_project["id"],
+                                "name": local_project["name"],
+                                "incoming_name": source_project["name"],
+                                "lineage_id": lineage_id,
+                                "local_revision": local_project["revision"],
+                                "incoming_revision": incoming_revision,
+                                "incoming_coder": latest.get("created_by", ""),
+                                "trashed": True,
+                            })
+                            continue
+                        classification = await _classify_same_lineage(
+                            dst, local_project, incoming_head, incoming_revision, snapshots
+                        )
+                        if classification == "update":
+                            plans.append(("update", source_project, local_project, snapshots))
+                        elif classification in {"unchanged", "local_newer"}:
+                            unchanged.append({
+                                "id": local_project["id"],
+                                "name": local_project["name"],
+                                "lineage_id": lineage_id,
+                                "reason": classification,
+                            })
+                        else:
+                            latest = next(
+                                (s for s in snapshots if s["snapshot_id"] == incoming_head), {}
+                            )
+                            conflicts.append({
+                                "id": local_project["id"],
+                                "name": local_project["name"],
+                                "incoming_name": source_project["name"],
+                                "lineage_id": lineage_id,
+                                "local_revision": local_project["revision"],
+                                "incoming_revision": incoming_revision,
+                                "incoming_coder": latest.get("created_by", ""),
+                                "trashed": local_project["deleted_at"] is not None,
+                            })
                     else:
-                        latest = next(
-                            (s for s in snapshots if s["snapshot_id"] == incoming_head), {}
+                        plans.append(("copy" if mode == "copy" else "create", source_project, None, snapshots))
+
+                # Checked before the backup, so a refused update leaves no trace at all.
+                # Replacing a project re-creates every record ID, which a model run in
+                # progress would not survive; a new project from the file is always fine.
+                for action, _, local_project, _ in plans:
+                    if action == "update":
+                        await refuse_while_run_in_progress(
+                            dst, [local_project["id"]],
+                            f"replace the contents of “{local_project['name']}”",
                         )
-                        conflicts.append({
-                            "id": local_project["id"],
-                            "name": local_project["name"],
-                            "incoming_name": source_project["name"],
-                            "lineage_id": lineage_id,
-                            "local_revision": local_project["revision"],
-                            "incoming_revision": incoming_revision,
-                            "incoming_coder": latest.get("created_by", ""),
-                            "trashed": local_project["deleted_at"] is not None,
-                        })
-                else:
-                    plans.append(("copy" if mode == "copy" else "create", source_project, None, snapshots))
+                        # The same holds for a recording that is being transcribed.
+                        refuse_while_transcribing(
+                            [local_project["id"]],
+                            f"replace the contents of “{local_project['name']}”",
+                        )
+                        await _check_older_format(dst, incoming_format, local_project)
+                return plans, conflicts, unchanged
 
-            # Checked before the backup, so a refused update leaves no trace at all.
-            # Replacing a project re-creates every record ID, which a model run in
-            # progress would not survive; a new project from the file is always fine.
-            for action, _, local_project, _ in plans:
-                if action == "update":
-                    await refuse_while_run_in_progress(
-                        dst, [local_project["id"]],
-                        f"replace the contents of “{local_project['name']}”",
-                    )
-                    # The same holds for a recording that is being transcribed.
-                    refuse_while_transcribing(
-                        [local_project["id"]],
-                        f"replace the contents of “{local_project['name']}”",
-                    )
-                    await _check_older_format(dst, incoming_format, local_project)
+            keep_row = await (
+                await dst.execute("SELECT value FROM setting WHERE key='shared_update_backups'")
+            ).fetchone()
+            keep = int(keep_row["value"]) if keep_row and keep_row["value"].isdigit() else 10
 
-            if any(action == "update" for action, *_ in plans):
-                keep_row = await (
-                    await dst.execute(
-                        "SELECT value FROM setting WHERE key='shared_update_backups'"
-                    )
-                ).fetchone()
-                keep = int(keep_row["value"]) if keep_row and keep_row["value"].isdigit() else 10
+            # A backup is a full copy of the database and takes a while on a large one. It
+            # is taken before the write slot, so that other saves do not wait for it. It
+            # holds everything as long as the projects to be replaced have not changed
+            # since, which the revision numbers remembered here tell.
+            early_plans, _, _ = await plan_import()
+            backed_up = {
+                local_project["id"]: local_project["revision"]
+                for action, _, local_project, _ in early_plans
+                if action == "update"
+            }
+            if backed_up:
+                backup_path = str(await asyncio.to_thread(create_shared_update_backup, keep))
+
+            # Reserve the write slot before the plan that counts is made. This keeps
+            # classification and replacement atomic with respect to every other browser
+            # request that could edit the project.
+            await dst.execute("BEGIN IMMEDIATE")
+            plans, conflicts, unchanged = await plan_import()
+            updated = [local_project for action, _, local_project, _ in plans if action == "update"]
+            if not updated:
+                backup_path = None
+            elif any(backed_up.get(row["id"]) != row["revision"] for row in updated):
+                # Something was edited in the moment between: the backup is taken again.
                 backup_path = str(await asyncio.to_thread(create_shared_update_backup, keep))
 
             for action, source_project, local_project, snapshots in plans:

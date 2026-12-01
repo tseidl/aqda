@@ -1,4 +1,4 @@
-import { useState, useMemo, useRef, useEffect, type DragEvent } from 'react';
+import { useState, useMemo, useRef, useEffect, useCallback, type DragEvent } from 'react';
 import { useMutation, useQueryClient, useQuery } from '@tanstack/react-query';
 import { ChevronRight, ChevronDown, Plus, Trash2, Pencil, Sparkles, Copy, GripVertical, RotateCcw, ListChecks, Merge, ArrowDownAZ, Search, X } from 'lucide-react';
 import { codes as codesApi, settings as settingsApi, ai, type Code, type DeletedCode, type GenerationTiming, type Memo } from '../api';
@@ -348,12 +348,26 @@ function CodeDescriptionEditor({ code, projectId, codes, memos, onJumpToMention 
     }
   }, [code.description, desc, editing]);
 
+  const { mutate: saveDescription } = updateMut;
   const handleChange = (value: string) => {
     setDesc(value);
     pendingRef.current = value;
     clearTimeout(saveTimer.current);
-    saveTimer.current = setTimeout(() => updateMut.mutate(value), 800);
+    saveTimer.current = setTimeout(() => {
+      saveTimer.current = undefined;
+      saveDescription(value);
+    }, 800);
   };
+
+  // Send an edit that still waits for its save now: when the field is left, and when
+  // another code is selected or the project is closed.
+  const flushSave = useCallback(() => {
+    if (saveTimer.current === undefined) return;
+    clearTimeout(saveTimer.current);
+    saveTimer.current = undefined;
+    if (pendingRef.current !== null) saveDescription(pendingRef.current);
+  }, [saveDescription]);
+  useEffect(() => flushSave, [flushSave]);
 
   const handleSummarize = async () => {
     setSummaryLoading(true);
@@ -401,7 +415,7 @@ function CodeDescriptionEditor({ code, projectId, codes, memos, onJumpToMention 
           onChange={handleChange}
           candidates={buildMentionCandidates(codes, memos)}
           placeholder="Define this code: what it means, when to apply it… (type @ to reference a code or memo)"
-          onBlur={() => setEditing(false)}
+          onBlur={() => { setEditing(false); flushSave(); }}
         />
       ) : (
         <MentionView
@@ -558,6 +572,12 @@ export function CodeTree({ projectId, codes, codeSort, onCodeSortChange, memos, 
   });
   const colors = COLOR_SCHEMES[currentSettings?.color_scheme ?? 'Default'] ?? COLOR_SCHEMES.Default;
 
+  // A second Enter right after the first must not create the code twice. The mark is set
+  // at once and taken back only when the form has closed (or the request failed): a key
+  // pressed right after a success still finds the filled form.
+  const creatingCode = useRef(false);
+  useEffect(() => { if (!showNew) creatingCode.current = false; }, [showNew]);
+
   const createMut = useMutation({
     mutationFn: (data: { name: string; parent_id?: number; description?: string }) =>
       codesApi.create({ project_id: projectId, color: colors[codes.length % colors.length], ...data }),
@@ -567,10 +587,15 @@ export function CodeTree({ projectId, codes, codeSort, onCodeSortChange, memos, 
       setNewDesc('');
       setShowNew(false);
     },
+    onError: (error: Error) => {
+      creatingCode.current = false;
+      alert(`The code could not be created. ${error.message.replace(/^\d{3}:\s*/, '')}`);
+    },
   });
 
   const submitNewCode = () => {
-    if (!newName.trim()) return;
+    if (!newName.trim() || creatingCode.current) return;
+    creatingCode.current = true;
     createMut.mutate({
       name: newName.trim(),
       parent_id: selectedCodeId ?? undefined,
@@ -766,7 +791,7 @@ export function CodeTree({ projectId, codes, codeSort, onCodeSortChange, memos, 
               </p>
               <button
                 onClick={submitNewCode}
-                disabled={!newName.trim()}
+                disabled={!newName.trim() || createMut.isPending}
                 className="text-xs px-2 py-1 rounded bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed shrink-0"
               >
                 Create

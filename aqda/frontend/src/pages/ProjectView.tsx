@@ -35,6 +35,16 @@ const NO_CODES: Code[] = [];
 const isTableFile = (file: File) => /\.(csv|tsv|xlsx)$/i.test(file.name);
 const identifyMemo = (m: Memo) => `${m.title}\u0000${m.created_at}`;
 
+// Whether the list of documents and the open document show the same state of a document.
+function sameListedState(listed: Doc, open: Doc): boolean {
+  const variables = (d: Doc) => JSON.stringify(
+    Object.entries(d.variables ?? {}).sort(([a], [b]) => a.localeCompare(b)),
+  );
+  return listed.modified_at === open.modified_at && listed.name === open.name
+    && (listed.label ?? '') === (open.label ?? '') && variables(listed) === variables(open)
+    && Boolean(listed.exclude_from_ai) === Boolean(open.exclude_from_ai);
+}
+
 // Plural-aware count, e.g. "1 coded segment" / "3 coded segments".
 const countOf = (n: number, noun: string) => `${n} ${noun}${n === 1 ? '' : 's'}`;
 
@@ -225,41 +235,6 @@ export function ProjectView() {
     queryFn: () => documents.list(projectId),
   });
 
-  // Filtered + sorted documents
-  const filteredDocs = useMemo(() => {
-    let docs = [...docList];
-    if (docSearch.trim()) {
-      const q = docSearch.toLowerCase();
-      docs = docs.filter((d) => d.name.toLowerCase().includes(q));
-    }
-    if (docFilter !== 'all') {
-      docs = docs.filter((d) => d.source_type === (docFilter === 'text' ? 'text' : docFilter));
-    }
-    for (const [key, value] of Object.entries(docVarFilters)) {
-      docs = docs.filter((d) => (d.variables?.[key] ?? '') === value);
-    }
-    docs.sort((a, b) => {
-      if (docSort === 'name') return a.name.localeCompare(b.name);
-      if (docSort === 'date') return (b.modified_at ?? '').localeCompare(a.modified_at ?? '');
-      if (docSort === 'type') return (a.source_type ?? '').localeCompare(b.source_type ?? '');
-      return 0;
-    });
-    return docs;
-  }, [docList, docFilter, docSort, docSearch, docVarFilters]);
-
-  // Selected documents that are shown right now. Deleting acts on these only: a document
-  // hidden by the search or a filter since it was selected must not be deleted unseen
-  // (documents have no trash).
-  const shownSelectedIds = useMemo(
-    () => filteredDocs.filter((d: Doc) => selectedDocIds.has(d.id)).map((d: Doc) => d.id),
-    [filteredDocs, selectedDocIds],
-  );
-  // Only documents that still exist count as "selected but hidden": one deleted elsewhere,
-  // or re-created under a new ID by a collaborator's version, is simply gone.
-  const hiddenSelected = docList.filter((d: Doc) => selectedDocIds.has(d.id)).length
-    - shownSelectedIds.length;
-  const allShownSelected = filteredDocs.length > 0 && shownSelectedIds.length === filteredDocs.length;
-
   // Variable keys -> sorted (value, count) pairs across all docs, for the filter rows.
   // Keys with more than 25 distinct values (IDs, dates) are not offered as filters.
   const docVarOptions = useMemo(() => {
@@ -276,6 +251,52 @@ export function ProjectView() {
       .map(([k, m]) => [k, [...m.entries()].sort((a, b) => a[0].localeCompare(b[0]))] as const)
       .sort((a, b) => a[0].localeCompare(b[0]));
   }, [docList]);
+
+  // The variable filters that are applied: those whose variable and value are still offered
+  // in the filter rows. One whose variable was removed, or got too many values to be
+  // offered, would otherwise hide documents without a row that shows why.
+  const activeVarFilters = useMemo(() => {
+    const offered = new Map(docVarOptions.map(([key, values]) => [key, values.map(([v]) => v)]));
+    return Object.fromEntries(
+      Object.entries(docVarFilters).filter(([key, value]) => offered.get(key)?.includes(value)),
+    );
+  }, [docVarFilters, docVarOptions]);
+
+  // Filtered + sorted documents
+  const filteredDocs = useMemo(() => {
+    let docs = [...docList];
+    if (docSearch.trim()) {
+      const q = docSearch.toLowerCase();
+      docs = docs.filter((d) => d.name.toLowerCase().includes(q));
+    }
+    if (docFilter !== 'all') {
+      docs = docs.filter((d) => d.source_type === (docFilter === 'text' ? 'text' : docFilter));
+    }
+    for (const [key, value] of Object.entries(activeVarFilters)) {
+      docs = docs.filter((d) => (d.variables?.[key] ?? '') === value);
+    }
+    docs.sort((a, b) => {
+      if (docSort === 'name') return a.name.localeCompare(b.name);
+      if (docSort === 'date') return (b.modified_at ?? '').localeCompare(a.modified_at ?? '');
+      if (docSort === 'type') return (a.source_type ?? '').localeCompare(b.source_type ?? '');
+      return 0;
+    });
+    return docs;
+  }, [docList, docFilter, docSort, docSearch, activeVarFilters]);
+
+  // Selected documents that are shown right now. Deleting acts on these only: a document
+  // hidden by the search or a filter since it was selected must not be deleted unseen
+  // (documents have no trash).
+  const shownSelectedIds = useMemo(
+    () => filteredDocs.filter((d: Doc) => selectedDocIds.has(d.id)).map((d: Doc) => d.id),
+    [filteredDocs, selectedDocIds],
+  );
+  // Only documents that still exist count as "selected but hidden": one deleted elsewhere,
+  // or re-created under a new ID by a collaborator's version, is simply gone.
+  const hiddenSelected = docList.filter((d: Doc) => selectedDocIds.has(d.id)).length
+    - shownSelectedIds.length;
+  const allShownSelected = filteredDocs.length > 0 && shownSelectedIds.length === filteredDocs.length;
+
 
   const { data: loadedCodes = NO_CODES, dataUpdatedAt: codesUpdatedAt } = useQuery({
     queryKey: ['codes', projectId],
@@ -298,11 +319,26 @@ export function ProjectView() {
   useSelectionRepair(selectedCodeId, setSelectedCodeId, codeList, codesUpdatedAt, identifyCode);
   useSelectionRepair(selectedMemoId, setSelectedMemoId, memoList, memosUpdatedAt, identifyMemo);
 
-  const { data: selectedDoc } = useQuery({
+  const {
+    data: selectedDoc, dataUpdatedAt: docUpdatedAt, isFetching: docFetching,
+  } = useQuery({
     queryKey: ['document', selectedDocId],
     queryFn: () => documents.get(selectedDocId!),
     enabled: !!selectedDocId,
   });
+
+  // The open document is loaded once, while the list of documents is loaded again whenever
+  // the project changes (another window, a model run, a collaborator's version). When a
+  // list loaded later shows another state of the open document (renamed, tagged, other
+  // variables, a new transcript or speaker names), the document is loaded again, so that
+  // nobody codes on a text that has been replaced.
+  useEffect(() => {
+    if (!selectedDoc || docFetching || docsUpdatedAt <= docUpdatedAt) return;
+    const listed = docList.find((d: Doc) => d.id === selectedDoc.id);
+    if (listed && !sameListedState(listed, selectedDoc)) {
+      queryClient.invalidateQueries({ queryKey: ['document', selectedDoc.id] });
+    }
+  }, [selectedDoc, docFetching, docsUpdatedAt, docUpdatedAt, docList, queryClient]);
 
   const { data: docCodings = [] } = useQuery({
     queryKey: ['codings', 'doc', selectedDocId],
@@ -1052,7 +1088,7 @@ export function ProjectView() {
                   <div className="flex items-center gap-1 px-1 mb-2">
                     <button
                       onClick={() => setShowDocControls(!showDocControls)}
-                      className={`p-1 rounded text-gray-400 hover:text-gray-600 hover:bg-gray-100 ${showDocControls ? 'bg-gray-100 text-gray-600' : ''} ${docFilter !== 'all' || Object.keys(docVarFilters).length > 0 ? 'text-indigo-600' : ''}`}
+                      className={`p-1 rounded text-gray-400 hover:text-gray-600 hover:bg-gray-100 ${showDocControls ? 'bg-gray-100 text-gray-600' : ''} ${docFilter !== 'all' || Object.keys(activeVarFilters).length > 0 ? 'text-indigo-600' : ''}`}
                       title="Filter & sort"
                     >
                       <Filter size={13} />
@@ -1143,7 +1179,7 @@ export function ProjectView() {
                         <div key={key} className="flex items-center gap-2">
                           <span className="text-[10px] text-gray-400 uppercase w-10 shrink-0 truncate" title={key}>{key}</span>
                           <select
-                            value={docVarFilters[key] ?? ''}
+                            value={activeVarFilters[key] ?? ''}
                             onChange={(e) =>
                               setDocVarFilters((prev) => {
                                 const next = { ...prev };
@@ -1152,7 +1188,7 @@ export function ProjectView() {
                                 return next;
                               })
                             }
-                            className={`text-[10px] flex-1 min-w-0 px-1 py-0.5 rounded border ${docVarFilters[key] !== undefined ? 'border-indigo-300 bg-indigo-50 text-indigo-700' : 'border-gray-200 bg-gray-50 text-gray-500'}`}
+                            className={`text-[10px] flex-1 min-w-0 px-1 py-0.5 rounded border ${activeVarFilters[key] !== undefined ? 'border-indigo-300 bg-indigo-50 text-indigo-700' : 'border-gray-200 bg-gray-50 text-gray-500'}`}
                           >
                             <option value="">any</option>
                             {values.map(([v, n]) => (
@@ -1161,7 +1197,7 @@ export function ProjectView() {
                           </select>
                         </div>
                       ))}
-                      {Object.keys(docVarFilters).length > 0 && (
+                      {Object.keys(activeVarFilters).length > 0 && (
                         <button
                           onClick={() => setDocVarFilters({})}
                           className="text-[10px] px-2 py-0.5 rounded bg-gray-50 text-gray-500 hover:bg-gray-100"

@@ -17,7 +17,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 import httpx
 
-from aqda.db import get_db, _db_path
+from aqda.db import get_db, id_chunks, _db_path
 from aqda.routers.settings import clean_ollama_url
 
 router = APIRouter()
@@ -791,20 +791,23 @@ def _search_embeddings(
     conn = _sync_db()
     try:
         if document_ids:
-            placeholders = ",".join("?" * len(document_ids))
-            cursor = conn.execute(
-                f"SELECT document_id, start_pos, end_pos, chunk_text, embedding "
-                f"FROM embedding_cache "
-                f"WHERE project_id=? AND model=? AND document_id IN ({placeholders})",
-                [project_id, embed_model] + document_ids,
-            )
+            # In pieces: a project made from a large table has more documents than one
+            # statement takes values for.
+            rows = []
+            for chunk in id_chunks(document_ids):
+                placeholders = ",".join("?" * len(chunk))
+                rows += conn.execute(
+                    f"SELECT document_id, start_pos, end_pos, chunk_text, embedding "
+                    f"FROM embedding_cache "
+                    f"WHERE project_id=? AND model=? AND document_id IN ({placeholders})",
+                    [project_id, embed_model] + chunk,
+                ).fetchall()
         else:
-            cursor = conn.execute(
+            rows = conn.execute(
                 "SELECT document_id, start_pos, end_pos, chunk_text, embedding "
                 "FROM embedding_cache WHERE project_id=? AND model=?",
                 (project_id, embed_model),
-            )
-        rows = cursor.fetchall()
+            ).fetchall()
     finally:
         conn.close()
 
@@ -907,14 +910,17 @@ async def find_similar(req: SimilarSearchRequest):
     db = await get_db()
     try:
         if req.document_ids:
-            placeholders = ",".join("?" * len(req.document_ids))
-            cursor = await db.execute(
-                f"SELECT id, name, source_type FROM document "
-                f"WHERE project_id=? AND id IN ({placeholders}) "
-                f"AND ({_EMBEDDABLE_SOURCE_SQL}) "
-                f"AND COALESCE(exclude_from_ai, 0)=0",
-                [req.project_id] + req.document_ids,
-            )
+            docs = []
+            for chunk in id_chunks(dict.fromkeys(req.document_ids)):
+                placeholders = ",".join("?" * len(chunk))
+                cursor = await db.execute(
+                    f"SELECT id, name, source_type FROM document "
+                    f"WHERE project_id=? AND id IN ({placeholders}) "
+                    f"AND ({_EMBEDDABLE_SOURCE_SQL}) "
+                    f"AND COALESCE(exclude_from_ai, 0)=0",
+                    [req.project_id] + chunk,
+                )
+                docs += await cursor.fetchall()
         else:
             cursor = await db.execute(
                 f"SELECT id, name, source_type FROM document "
@@ -922,7 +928,7 @@ async def find_similar(req: SimilarSearchRequest):
                 f"AND COALESCE(exclude_from_ai, 0)=0",
                 (req.project_id,),
             )
-        docs = await cursor.fetchall()
+            docs = await cursor.fetchall()
     finally:
         await db.close()
 

@@ -95,6 +95,8 @@ export interface OpenSharedProjectResult {
   name: string;
   needs_local_newer_choice?: boolean;
   local_relation?: 'newer' | 'divergent';
+  /** The copy on this computer lies in the Trash; either choice brings it back. */
+  local_trashed?: boolean;
   shared_name?: string;
   folder?: string;
   backup_path?: string | null;
@@ -262,7 +264,10 @@ export interface ModelRunDocument {
   submitted: number;
   accepted: number;
   refused: RefusedQuote[];
+  /** Active codings of this run in the document that nobody accepted yet. */
   codings: number;
+  /** Codings of this run in the document that a researcher accepted. */
+  codings_accepted: number;
 }
 
 export interface ModelRunDetails extends ModelRun {
@@ -496,7 +501,7 @@ export const shared = {
 };
 
 export const system = {
-  shutdown: () => request<{ closing: boolean; message: string }>('/system/shutdown', {
+  shutdown: () => request<{ closing: boolean; message: string; not_synced?: string[] }>('/system/shutdown', {
     method: 'POST',
   }),
 };

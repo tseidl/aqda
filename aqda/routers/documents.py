@@ -10,7 +10,7 @@ from fastapi import APIRouter, HTTPException, UploadFile, File, Form
 from pydantic import BaseModel
 
 import aqda.db as db_module
-from aqda.db import get_db, MAX_UPLOAD_BYTES, touch_project, touch_projects
+from aqda.db import get_db, id_chunks, MAX_UPLOAD_BYTES, touch_project, touch_projects
 from aqda.services.document_text import codeable_text, text_hash
 from aqda.services.transcription import (
     MAX_SPEAKERS,
@@ -182,9 +182,10 @@ def _decode_text_bytes(data: bytes) -> str:
     UTF-8 -> UTF-16 -> latin-1, then strip any stray BOM / NUL characters.
     """
     if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
-        text = data.decode("utf-16")
+        # A damaged file still opens, with a mark where bytes could not be read.
+        text = data.decode("utf-16", errors="replace")
     elif data[:3] == b"\xef\xbb\xbf":
-        text = data.decode("utf-8-sig")
+        text = data.decode("utf-8-sig", errors="replace")
     elif b"\x00" in data:
         # NUL bytes without a BOM -> almost certainly UTF-16. Decoding the wrong
         # endianness does not raise (it silently yields garbage), so guess from
@@ -205,6 +206,36 @@ def _decode_text_bytes(data: bytes) -> str:
     # One kind of line end. Windows files end lines with two characters; kept, they count
     # as two in every position after them, which other QDA programs may read differently.
     return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+# How files begin that are not text, whatever their name says: archives and office files,
+# databases, PDFs, pictures, sound and video. Read as text they give pages of garbage.
+_BINARY_SIGNATURES = (
+    b"PK\x03\x04", b"SQLite format 3\x00", b"%PDF-", b"\xd0\xcf\x11\xe0", b"\x89PNG",
+    b"\xff\xd8\xff", b"GIF8", b"RIFF", b"OggS", b"ID3", b"fLaC", b"\x1f\x8b", b"Rar!",
+    b"7z\xbc\xaf", b"{\\rtf",
+)
+PROJECT_FILE_MESSAGE = (
+    "This is an AQDA project file, not a document. Open it with “Import Project” on the page "
+    "that lists your projects."
+)
+
+
+# Whether a file that would be imported as plain text is in fact something else.
+def _looks_binary(data: bytes) -> bool:
+    return data.startswith(_BINARY_SIGNATURES) or data[4:8] == b"ftyp"
+
+
+# Read an uploaded file into memory, or None when it is over the size limit. The size is
+# known before reading, so a file that is too large is never loaded.
+async def _read_within_limit(file: UploadFile) -> bytes | None:
+    if file.size is not None and file.size > MAX_UPLOAD_BYTES:
+        return None
+    content = await file.read()
+    return None if len(content) > MAX_UPLOAD_BYTES else content
+
+
+TOO_LARGE_MESSAGE = f"File too large. Maximum size is {MAX_UPLOAD_BYTES // (1024*1024)} MB."
 
 
 def _detect_source_type(filename: str) -> str:
@@ -256,7 +287,20 @@ async def _read_upload_text(filename: str, content_bytes: bytes) -> tuple[str, s
         ext = '.' + filename.rsplit('.', 1)[-1].lower()
         mime = AUDIO_MIME_MAP.get(ext, 'audio/mpeg')
         return "audio", f"data:{mime};base64,{base64.b64encode(content_bytes).decode('ascii')}"
+    if content_bytes.startswith(b"SQLite format 3\x00"):
+        raise ValueError(PROJECT_FILE_MESSAGE)
+    if _looks_binary(content_bytes):
+        raise ValueError(UNSUPPORTED_MESSAGE)
     return "text", _decode_text_bytes(content_bytes)
+
+
+# Imports go into a project that exists and is not in the Trash.
+async def _require_project(db, project_id: int) -> None:
+    cursor = await db.execute(
+        "SELECT id FROM project WHERE id=? AND deleted_at IS NULL", (project_id,)
+    )
+    if not await cursor.fetchone():
+        raise HTTPException(404, "Project not found")
 
 
 @router.post("", status_code=201)
@@ -264,9 +308,9 @@ async def upload_document(
     project_id: int = Form(...),
     file: UploadFile = File(...),
 ):
-    content_bytes = await file.read()
-    if len(content_bytes) > MAX_UPLOAD_BYTES:
-        raise HTTPException(413, f"File too large. Maximum size is {MAX_UPLOAD_BYTES // (1024*1024)} MB.")
+    content_bytes = await _read_within_limit(file)
+    if content_bytes is None:
+        raise HTTPException(413, TOO_LARGE_MESSAGE)
     filename = file.filename or "untitled"
     try:
         source_type, text = await _read_upload_text(filename, content_bytes)
@@ -280,6 +324,7 @@ async def upload_document(
 
     db = await get_db()
     try:
+        await _require_project(db, project_id)
         cursor = await db.execute(
             "INSERT INTO document (project_id, name, content, source_type) VALUES (?, ?, ?, ?)",
             (project_id, filename, text, source_type),
@@ -308,6 +353,7 @@ async def upload_documents_bulk(
 ):
     db = await get_db()
     try:
+        await _require_project(db, project_id)
         # Cache filename pattern settings once for the whole batch
         cursor = await db.execute(
             "SELECT key, value FROM setting WHERE key IN ('filename_pattern', 'filename_variables')"
@@ -319,9 +365,9 @@ async def upload_documents_bulk(
         doc_ids = []
         skipped = []
         for file in files:
-            content_bytes = await file.read()
+            content_bytes = await _read_within_limit(file)
             filename = file.filename or "untitled"
-            if len(content_bytes) > MAX_UPLOAD_BYTES:
+            if content_bytes is None:
                 skipped.append({"name": filename, "reason": f"exceeds {MAX_UPLOAD_BYTES // (1024*1024)} MB limit"})
                 continue
             # Isolate per-file extraction failures (e.g. a corrupt PDF) so one bad
@@ -347,18 +393,20 @@ async def upload_documents_bulk(
             file_vars = _parse_filename_variables_cached(pattern_settings, filename)
             if file_vars:
                 await _save_doc_variables(db, doc_id, file_vars)
-        if doc_ids:
+            # Each document is stored, and counted as a change to the project, in its own
+            # step: reading the next file (a long PDF takes a while) then does not keep
+            # other saves waiting, and what is stored always matches the project's revision.
             await touch_project(db, project_id)
-        await db.commit()
-        # Fetch all inserted documents in one query
-        if doc_ids:
-            placeholders = ",".join("?" * len(doc_ids))
+            await db.commit()
+        for chunk in id_chunks(doc_ids):
+            placeholders = ",".join("?" * len(chunk))
             cursor = await db.execute(
                 f"SELECT id, project_id, name, source_type, created_at, modified_at "
-                f"FROM document WHERE id IN ({placeholders}) ORDER BY name",
-                doc_ids,
+                f"FROM document WHERE id IN ({placeholders})",
+                chunk,
             )
-            results = [dict(r) for r in await cursor.fetchall()]
+            results.extend(dict(r) for r in await cursor.fetchall())
+        results.sort(key=lambda document: document["name"])
         return {"documents": results, "skipped": skipped}
     finally:
         await db.close()
@@ -385,9 +433,9 @@ def _table_preview_sync(
 
 async def _read_table_upload(file: UploadFile) -> tuple[str, bytes]:
     """Read an uploaded spreadsheet, enforcing the upload size limit."""
-    content = await file.read()
-    if len(content) > MAX_UPLOAD_BYTES:
-        raise HTTPException(413, f"File too large. Maximum size is {MAX_UPLOAD_BYTES // (1024*1024)} MB.")
+    content = await _read_within_limit(file)
+    if content is None:
+        raise HTTPException(413, TOO_LARGE_MESSAGE)
     if not content:
         # Typically a file in a cloud folder that is listed but not downloaded yet.
         raise HTTPException(
@@ -529,21 +577,39 @@ def _deleted_document_note(name: str, passage: str | None) -> str:
     )
 
 
-async def _detach_memos(db, placeholders: str, ids: list[int]) -> None:
+# The memos that belong to documents: linked to one directly, or only through a coded
+# passage in it (AQDA's own windows always set both; a file from elsewhere may not).
+_DOCUMENT_MEMOS = (
+    "FROM memo m LEFT JOIN coding c ON c.id=m.coding_id "
+    "WHERE COALESCE(m.document_id, c.document_id) IN ({marks})"
+)
+
+
+async def _detach_memos(db, ids: list[int]) -> None:
     """Keep memos written about deleted documents, noting at the top what they were linked to."""
-    rows = await (
-        await db.execute(
-            "SELECT m.id, m.content, m.start_pos, m.end_pos, d.name, d.content AS text, "
-            "d.transcript, d.source_type FROM memo m JOIN document d ON d.id=m.document_id "
-            f"WHERE m.document_id IN ({placeholders})",
-            ids,
-        )
-    ).fetchall()
+    rows = []
+    for chunk in id_chunks(ids):
+        marks = ",".join("?" * len(chunk))
+        rows += await (
+            await db.execute(
+                "SELECT m.id, m.content, m.start_pos, m.end_pos, m.document_id, "
+                "c.selected_text, d.name, d.content AS text, d.transcript, d.source_type "
+                + _DOCUMENT_MEMOS.format(marks=marks).replace(
+                    "WHERE", "JOIN document d ON d.id=COALESCE(m.document_id, c.document_id) WHERE"
+                ),
+                chunk,
+            )
+        ).fetchall()
     for row in rows:
         passage = None
-        if row["start_pos"] is not None and row["end_pos"] is not None:
+        if (
+            row["document_id"] is not None
+            and row["start_pos"] is not None
+            and row["end_pos"] is not None
+        ):
             text = row["transcript"] if row["source_type"] == "audio" else row["text"]
             passage = (text or "")[row["start_pos"]:row["end_pos"]].strip() or None
+        passage = passage or (row["selected_text"] or "").strip() or None
         note = _deleted_document_note(row["name"], passage)
         content = f"{note}\n\n{row['content']}" if row["content"] else note
         await db.execute(
@@ -560,21 +626,22 @@ async def documents_delete_impact(data: BulkDeleteRequest):
         return {"document_count": 0, "coding_count": 0, "memo_count": 0}
     db = await get_db()
     try:
-        placeholders = ",".join("?" * len(data.ids))
-        row = await (
-            await db.execute(
-                f"SELECT (SELECT COUNT(*) FROM document WHERE id IN ({placeholders})) AS docs, "
-                f"(SELECT COUNT(*) FROM coding WHERE document_id IN ({placeholders}) "
-                "AND deleted_at IS NULL) AS codings, "
-                f"(SELECT COUNT(*) FROM memo WHERE document_id IN ({placeholders})) AS memos",
-                [*data.ids, *data.ids, *data.ids],
-            )
-        ).fetchone()
-        return {
-            "document_count": row["docs"],
-            "coding_count": row["codings"],
-            "memo_count": row["memos"],
-        }
+        counts = {"document_count": 0, "coding_count": 0, "memo_count": 0}
+        for chunk in id_chunks(dict.fromkeys(data.ids)):
+            marks = ",".join("?" * len(chunk))
+            row = await (
+                await db.execute(
+                    f"SELECT (SELECT COUNT(*) FROM document WHERE id IN ({marks})) AS docs, "
+                    f"(SELECT COUNT(*) FROM coding WHERE document_id IN ({marks}) "
+                    "AND deleted_at IS NULL) AS codings, "
+                    f"(SELECT COUNT(*) {_DOCUMENT_MEMOS.format(marks=marks)}) AS memos",
+                    [*chunk, *chunk, *chunk],
+                )
+            ).fetchone()
+            counts["document_count"] += row["docs"]
+            counts["coding_count"] += row["codings"]
+            counts["memo_count"] += row["memos"]
+        return counts
     finally:
         await db.close()
 
@@ -655,16 +722,21 @@ async def delete_documents_bulk(data: BulkDeleteRequest):
         return
     db = await get_db()
     try:
-        placeholders = ",".join("?" * len(data.ids))
-        cursor = await db.execute(
-            f"SELECT DISTINCT project_id FROM document WHERE id IN ({placeholders})", data.ids
-        )
-        project_ids = [row["project_id"] for row in await cursor.fetchall()]
-        await _detach_memos(db, placeholders, data.ids)
-        await db.execute(f"DELETE FROM document WHERE id IN ({placeholders})", data.ids)
-        await db.execute(
-            f"DELETE FROM document_variable WHERE document_id IN ({placeholders})", data.ids
-        )
+        ids = list(dict.fromkeys(data.ids))
+        project_ids: set[int] = set()
+        for chunk in id_chunks(ids):
+            marks = ",".join("?" * len(chunk))
+            cursor = await db.execute(
+                f"SELECT DISTINCT project_id FROM document WHERE id IN ({marks})", chunk
+            )
+            project_ids.update(row["project_id"] for row in await cursor.fetchall())
+        await _detach_memos(db, ids)
+        for chunk in id_chunks(ids):
+            marks = ",".join("?" * len(chunk))
+            await db.execute(f"DELETE FROM document WHERE id IN ({marks})", chunk)
+            await db.execute(
+                f"DELETE FROM document_variable WHERE document_id IN ({marks})", chunk
+            )
         await touch_projects(db, project_ids)
         await db.commit()
     finally:
@@ -736,6 +808,8 @@ async def update_document(document_id: int, data: DocumentUpdate):
         for field, val in fields.items():
             if field not in ALLOWED_DOCUMENT_FIELDS:
                 continue
+            if field == "name" and val is None:
+                raise HTTPException(422, "A document needs a name")
             if current[field] == val:
                 continue
             updates.append(f"{field}=?")
@@ -762,7 +836,7 @@ async def delete_document(document_id: int):
     try:
         cursor = await db.execute("SELECT project_id FROM document WHERE id=?", (document_id,))
         row = await cursor.fetchone()
-        await _detach_memos(db, "?", [document_id])
+        await _detach_memos(db, [document_id])
         await db.execute("DELETE FROM document WHERE id=?", (document_id,))
         if row:
             await touch_project(db, row["project_id"])
@@ -786,6 +860,8 @@ async def set_variables(document_id: int, items: list[VariableUpdate]):
     try:
         cursor = await db.execute("SELECT project_id FROM document WHERE id=?", (document_id,))
         doc = await cursor.fetchone()
+        if not doc:
+            raise HTTPException(404, "Document not found")
         current = await _get_doc_variables(db, document_id)
         changed = False
         for item in items:
@@ -1277,6 +1353,18 @@ async def _transcribe_marked(
                 pass  # still open in an abandoned transcription (Windows); the system clears it
 
 
+# The backup before a transcript with codings or memos is replaced; without it, no change.
+async def _transcript_backup():
+    try:
+        return await asyncio.to_thread(db_module.create_transcript_backup)
+    except Exception:
+        raise HTTPException(
+            500,
+            "AQDA could not make a backup before replacing the transcript, "
+            "so nothing was changed.",
+        )
+
+
 async def _store_transcript(document_id: int, transcript: str, info: dict, replace: bool) -> dict:
     """Put a finished transcript in place, in one step that nothing else can interleave.
 
@@ -1285,14 +1373,24 @@ async def _store_transcript(document_id: int, transcript: str, info: dict, repla
     is only ever replaced on request. What pointed into a replaced transcript cannot be kept;
     if there is anything, a backup comes first, and a failed backup changes nothing.
     """
+    state_sql = (
+        "SELECT d.project_id, d.transcript, p.revision FROM document d "
+        "JOIN project p ON p.id=d.project_id WHERE d.id=?"
+    )
     db = await get_db()
     try:
+        # A backup is a full copy of the database and takes a while on a large one. It is
+        # taken before the write step, so that other saves do not wait for it, and holds
+        # everything as long as the project has not changed since (its revision tells).
+        backup = backed_up_revision = None
+        early = await (await db.execute(state_sql, (document_id,))).fetchone()
+        if replace and early and early["transcript"]:
+            if any((await _transcript_dependents(db, document_id)).values()):
+                backup = await _transcript_backup()
+                backed_up_revision = early["revision"]
+
         await db.execute("BEGIN IMMEDIATE")
-        row = await (
-            await db.execute(
-                "SELECT project_id, transcript FROM document WHERE id=?", (document_id,)
-            )
-        ).fetchone()
+        row = await (await db.execute(state_sql, (document_id,))).fetchone()
         if not row:
             raise HTTPException(404, "The document was deleted during transcription")
         old_transcript = row["transcript"]
@@ -1306,14 +1404,9 @@ async def _store_transcript(document_id: int, transcript: str, info: dict, repla
         if old_transcript:
             replaced = await _transcript_dependents(db, document_id)
             if any(replaced.values()):
-                try:
-                    backup = await asyncio.to_thread(db_module.create_transcript_backup)
-                except Exception:
-                    raise HTTPException(
-                        500,
-                        "AQDA could not make a backup before replacing the transcript, "
-                        "so nothing was changed.",
-                    )
+                if backup is None or row["revision"] != backed_up_revision:
+                    # Something was edited in the moment between: the backup is taken again.
+                    backup = await _transcript_backup()
                 replaced["backup"] = backup.name
             await _clear_transcript_dependents(db, document_id, old_transcript)
 

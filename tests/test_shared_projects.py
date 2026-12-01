@@ -493,3 +493,291 @@ async def test_collaboration_location_must_be_a_folder(tmp_path, use_data_dir):
             await service.set_shared_root(wrong)
         assert refused.value.status_code == 400
     assert (await service.set_shared_root(str(tmp_path / "shared"))).is_dir()
+
+
+# Two computers, one shared project, and Bob working beside Alice's newer version: the
+# starting point of the tests below. Returns the folder, both data folders and project IDs.
+async def diverged_pair(tmp_path, use_data_dir):
+    shared_root = tmp_path / "Drive"
+    alice_data = use_data_dir(tmp_path / "alice")
+    await db_module.init_db()
+    await set_shared_root(str(shared_root))
+    alice = await projects.create_project(projects.ProjectCreate(name="Parallel study"))
+    folder = Path((await share_project(alice["id"]))["folder"])
+
+    bob_data = use_data_dir(tmp_path / "bob")
+    await db_module.init_db()
+    await set_shared_root(str(shared_root))
+    bob = (await open_shared_project(str(folder)))["project_id"]
+
+    use_data_dir(alice_data)
+    await projects.update_project(alice["id"], projects.ProjectUpdate(description="Alice 1"))
+    await sync_project(alice["id"])
+    use_data_dir(bob_data)
+    await projects.update_project(bob, projects.ProjectUpdate(description="Bob branch"))
+    assert len((await sync_project(bob))["conflicts"]) == 1
+    return folder, alice_data, alice["id"], bob_data, bob
+
+
+# The notice about a colleague's concurrent version stays until a choice is made. Before,
+# the next local edit that went out removed it, although nothing had been decided.
+@pytest.mark.asyncio
+async def test_the_concurrent_version_notice_survives_the_next_edit(tmp_path, use_data_dir):
+    _, _, _, _, bob = await diverged_pair(tmp_path, use_data_dir)
+    assert "single local reference copy" in (await project_row(bob))["shared_sync_error"]
+
+    await projects.update_project(bob, projects.ProjectUpdate(description="Bob goes on"))
+    assert (await sync_project(bob))["published"]["published"] is True
+    assert "single local reference copy" in (await project_row(bob))["shared_sync_error"]
+
+    # A reference copy that was edited by hand is named as such.
+    mirror = next(row for row in await project_rows() if row["id"] != bob)
+    await projects.update_project(mirror["id"], projects.ProjectUpdate(description="Touched"))
+    await sync_project(bob)
+    assert "was edited locally" in (await project_row(bob))["shared_sync_error"]
+
+
+# A reference copy the researcher deleted for good is a decision taken: its version no
+# longer counts as waiting for one, and the notice goes.
+@pytest.mark.asyncio
+async def test_a_deleted_reference_copy_no_longer_waits_for_a_choice(tmp_path, use_data_dir):
+    _, _, _, _, bob = await diverged_pair(tmp_path, use_data_dir)
+    mirror = next(row for row in await project_rows() if row["id"] != bob)
+
+    await projects.delete_project(mirror["id"])
+    await sync_project(bob)
+    assert (await project_row(bob))["shared_sync_error"] is None
+
+    await projects.delete_project_permanent(mirror["id"])
+    await sync_project(bob)
+    assert (await project_row(bob))["shared_sync_error"] is None
+    db = await db_module.get_db()
+    try:
+        assert await shared_service._open_branches(db, bob) == []
+    finally:
+        await db.close()
+
+
+# "Collaboration folder is unavailable" goes away when the folder is back, also when
+# nothing was edited in the meantime.
+@pytest.mark.asyncio
+async def test_the_unavailable_notice_goes_when_the_folder_returns(tmp_path, use_data_dir):
+    use_data_dir(tmp_path / "data")
+    await db_module.init_db()
+    await set_shared_root(str(tmp_path / "Drive"))
+    project = await projects.create_project(projects.ProjectCreate(name="Study"))
+    folder = Path((await share_project(project["id"]))["folder"])
+
+    away = folder.with_name("away")
+    folder.rename(away)
+    await sync_project(project["id"])
+    assert "unavailable" in (await project_row(project["id"]))["shared_sync_error"]
+
+    away.rename(folder)
+    await sync_project(project["id"])
+    assert (await project_row(project["id"]))["shared_sync_error"] is None
+
+
+# A project replaced by another version with the same revision number is a new version
+# for the folder. Comparing only the numbers left this computer's file on the old one.
+@pytest.mark.asyncio
+async def test_a_version_of_the_same_revision_is_published(tmp_path, use_data_dir):
+    folder, alice_data, alice, _, bob = await diverged_pair(tmp_path, use_data_dir)
+    await sync_project(bob)
+    bob_row = await project_row(bob)
+    use_data_dir(alice_data)
+    alice_row = await project_row(alice)
+    assert alice_row["revision"] == bob_row["revision"]
+    alice_file = next(
+        path for path in (folder / "snapshots").glob("*.aqda")
+        if shared_service._inspect_snapshot(path).head_snapshot_id
+        == alice_row["head_snapshot_id"]
+    )
+
+    # Bob takes Alice's version by importing her file by hand.
+    use_data_dir(tmp_path / "bob")
+    await projects.import_package_bytes(
+        alice_file.read_bytes(), mode="replace", target_lineage_id=bob_row["lineage_id"]
+    )
+    assert (await project_row(bob))["revision"] == bob_row["revision"]
+    assert (await sync_project(bob))["published"]["published"] is True
+    heads = {
+        shared_service._inspect_snapshot(path).head_snapshot_id
+        for path in (folder / "snapshots").glob("*.aqda")
+    }
+    assert heads == {alice_row["head_snapshot_id"]}
+    # And only once: the next pass has nothing to do.
+    assert (await sync_project(bob))["published"] is None
+
+
+# A file that a cloud client replaces between looking at it and reading it is left for the
+# next pass, instead of being applied under the name of the version seen before.
+@pytest.mark.asyncio
+async def test_a_file_replaced_while_reading_is_left_for_the_next_pass(tmp_path, use_data_dir):
+    use_data_dir(tmp_path / "data")
+    await db_module.init_db()
+    await set_shared_root(str(tmp_path / "Drive"))
+    project = await projects.create_project(projects.ProjectCreate(name="Study"))
+    folder = Path((await share_project(project["id"]))["folder"])
+    seen = (await shared_service._snapshot_infos(folder))[0]
+    assert await shared_service._read_inspected(seen) is not None
+
+    await projects.update_project(project["id"], projects.ProjectUpdate(description="Newer"))
+    await sync_project(project["id"])
+    assert await shared_service._read_inspected(seen) is None
+    fresh = (await shared_service._snapshot_infos(folder))[0]
+    assert fresh.head_snapshot_id != seen.head_snapshot_id
+    assert await shared_service._read_inspected(fresh) is not None
+
+
+# One colleague's file that cannot be applied does not stop this computer's own changes
+# from going out; the reason is shown as the project's status.
+@pytest.mark.asyncio
+async def test_a_file_that_cannot_be_applied_does_not_stop_the_pass(
+    tmp_path, use_data_dir, monkeypatch
+):
+    shared_root = tmp_path / "Drive"
+    alice_data = use_data_dir(tmp_path / "alice")
+    await db_module.init_db()
+    await set_shared_root(str(shared_root))
+    alice = await projects.create_project(projects.ProjectCreate(name="Study"))
+    folder = Path((await share_project(alice["id"]))["folder"])
+    use_data_dir(tmp_path / "bob")
+    await db_module.init_db()
+    await set_shared_root(str(shared_root))
+    bob = (await open_shared_project(str(folder)))["project_id"]
+    await projects.update_project(bob, projects.ProjectUpdate(description="Bob 1"))
+    await sync_project(bob)
+
+    use_data_dir(alice_data)
+    await projects.update_project(alice["id"], projects.ProjectUpdate(description="Alice 1"))
+
+    async def refuse(*args, **kwargs):
+        raise HTTPException(400, "The project snapshot is incomplete or corrupted")
+
+    monkeypatch.setattr(projects, "import_package_bytes", refuse)
+    result = await sync_project(alice["id"])
+    assert result["published"]["published"] is True
+    assert "incomplete or corrupted" in (await project_row(alice["id"]))["shared_sync_error"]
+
+
+# Links and special files in a shared folder are not opened as project files.
+@pytest.mark.asyncio
+async def test_links_in_the_shared_folder_are_not_opened(tmp_path, use_data_dir):
+    use_data_dir(tmp_path / "data")
+    await db_module.init_db()
+    await set_shared_root(str(tmp_path / "Drive"))
+    project = await projects.create_project(projects.ProjectCreate(name="Study"))
+    folder = Path((await share_project(project["id"]))["folder"])
+    real = next((folder / "snapshots").glob("*.aqda"))
+    outside = tmp_path / "elsewhere.aqda"
+    outside.write_bytes(real.read_bytes())
+    try:
+        (folder / "snapshots" / "writer-link.aqda").symlink_to(outside)
+    except OSError:
+        pytest.skip("this system does not allow links here")
+    infos = await shared_service._snapshot_infos(folder)
+    assert [info.path for info in infos] == [real]
+
+
+# A copy of the shared project in the Trash that holds work of its own is not overwritten
+# without asking; one that the shared version already contains is simply brought back.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edited", [True, False])
+async def test_opening_a_shared_project_over_a_copy_in_the_trash(
+    tmp_path, use_data_dir, edited
+):
+    shared_root = tmp_path / "Drive"
+    use_data_dir(tmp_path / "alice")
+    await db_module.init_db()
+    await set_shared_root(str(shared_root))
+    alice = await projects.create_project(projects.ProjectCreate(name="Study"))
+    folder = Path((await share_project(alice["id"]))["folder"])
+    baseline = next((folder / "snapshots").glob("*.aqda")).read_bytes()
+    await projects.update_project(alice["id"], projects.ProjectUpdate(description="Alice 1"))
+    await sync_project(alice["id"])
+
+    use_data_dir(tmp_path / "bob")
+    await db_module.init_db()
+    await set_shared_root(str(shared_root))
+    bob = (await projects.import_package_bytes(baseline))["imported"][0]["id"]
+    if edited:
+        await projects.update_project(bob, projects.ProjectUpdate(description="Bob's own"))
+    await projects.delete_project(bob)
+
+    opened = await open_shared_project(str(folder))
+    if not edited:
+        assert opened["project_id"] == bob
+        row = await project_row(bob)
+        assert row["deleted_at"] is None and row["description"] == "Alice 1"
+        return
+    assert opened["needs_local_newer_choice"] is True
+    assert opened["local_trashed"] is True
+    assert opened["local_relation"] == "divergent"
+    row = await project_row(bob)
+    assert row["deleted_at"] is not None and row["description"] == "Bob's own"
+
+    kept = await open_shared_project(str(folder), "use_local")
+    assert kept["project_id"] == bob
+    row = await project_row(bob)
+    assert row["deleted_at"] is None and row["description"] == "Bob's own"
+    assert row["shared_folder"] == str(folder)
+
+
+# "Use the reference version" sets the local version aside first. An edit made between
+# that and the switch would be in neither version, so the switch is refused and nothing
+# changes.
+@pytest.mark.asyncio
+async def test_use_reference_refuses_when_the_project_changed_meanwhile(
+    tmp_path, use_data_dir, monkeypatch
+):
+    _, _, _, _, bob = await diverged_pair(tmp_path, use_data_dir)
+    mirror = next(row for row in await project_rows() if row["id"] != bob)
+    rename = shared_service._rename_as_local_archive
+
+    async def edit_meanwhile(project_id, original_name):
+        await projects.update_project(bob, projects.ProjectUpdate(description="Late edit"))
+        return await rename(project_id, original_name)
+
+    monkeypatch.setattr(shared_service, "_rename_as_local_archive", edit_meanwhile)
+    with pytest.raises(HTTPException) as refused:
+        await resolve_conflict_copy(mirror["id"], "use_reference")
+    assert refused.value.status_code == 409
+    assert (await project_row(bob))["description"] == "Late edit"
+    # The archive copy made for the switch is gone again; the reference copy is still there.
+    assert {row["id"] for row in await project_rows()} == {bob, mirror["id"]}
+
+    monkeypatch.setattr(shared_service, "_rename_as_local_archive", rename)
+    resolved = await resolve_conflict_copy(mirror["id"], "use_reference")
+    assert (await project_row(bob))["description"] == "Alice 1"
+    assert (await project_row(resolved["archived_project_id"]))["description"] == "Late edit"
+
+
+# Closing AQDA syncs first and says which shared projects did not reach their folder.
+@pytest.mark.asyncio
+async def test_closing_reports_shared_projects_that_were_not_synced(tmp_path, use_data_dir):
+    from types import SimpleNamespace
+
+    from aqda.routers import system
+
+    use_data_dir(tmp_path / "data")
+    await db_module.init_db()
+    await set_shared_root(str(tmp_path / "Drive"))
+    reached = await projects.create_project(projects.ProjectCreate(name="Reached"))
+    missed = await projects.create_project(projects.ProjectCreate(name="Missed"))
+    await share_project(reached["id"])
+    folder = Path((await share_project(missed["id"]))["folder"])
+    for project in (reached, missed):
+        await projects.update_project(
+            project["id"], projects.ProjectUpdate(description="Edited just before closing")
+        )
+    assert await shared_service.unpublished_shared_projects() == ["Missed", "Reached"]
+    folder.rename(folder.with_name("away"))
+
+    server = SimpleNamespace(should_exit=False)
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(uvicorn_server=server)))
+    answer = await system.shutdown_aqda(request)
+    assert answer["closing"] is True
+    assert answer["not_synced"] == ["Missed"]
+    await asyncio.sleep(0.3)
+    assert server.should_exit is True
