@@ -229,7 +229,13 @@ export function MentionTextarea({
         onScroll={syncScroll}
         onMouseDown={onTextareaMouseDown}
         onSelect={handleSelect}
-        onBlur={() => { setMention(null); onBlur?.(); }}
+        onBlur={(e) => {
+          // Pressing on the list's scrollbar moves the focus to the list in some browsers;
+          // the list then hands it straight back, and nothing closes.
+          if (listRef.current?.contains(e.relatedTarget as Node | null)) return;
+          setMention(null);
+          onBlur?.();
+        }}
         onKeyDown={handleKeyDown}
         placeholder={placeholder}
         rows={fill ? undefined : rows}
@@ -240,8 +246,11 @@ export function MentionTextarea({
         <div
           ref={listRef}
           role="listbox"
-          // Using the list's scrollbar must not take the focus from the field (which closes the list).
-          onMouseDown={(e) => e.preventDefault()}
+          // Using the list's scrollbar must not close the list. The press is not cancelled
+          // (in Safari that would stop the scrollbar from moving). The list can take the
+          // focus instead and gives it back to the field at once.
+          tabIndex={-1}
+          onFocus={() => taRef.current?.focus({ preventScroll: true })}
           className={`absolute left-1 right-1 z-50 max-h-44 overflow-auto bg-white border border-gray-200 rounded-md shadow-lg ${fill ? 'bottom-1' : 'top-full mt-1'}`}
         >
           {matches.map((c, i) => (

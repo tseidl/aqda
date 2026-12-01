@@ -51,7 +51,9 @@ async def repair_legacy_offsets(
     rows = await (
         await db.execute(
             "SELECT cg.id, cg.start_pos, cg.end_pos, cg.selected_text, d.project_id, "
-            "d.content, d.transcript, d.source_type "
+            # A recording's content is its audio, never the text positions refer to.
+            "CASE WHEN d.source_type='audio' THEN '' ELSE d.content END AS content, "
+            "d.transcript, d.source_type "
             "FROM coding cg JOIN document d ON d.id=cg.document_id "
             "WHERE cg.offset_unit='legacy_utf16' " + project_filter,
             params,
@@ -111,8 +113,9 @@ async def repair_legacy_offsets(
         memo_params = project_ids
     memos = await (
         await db.execute(
-            "SELECT m.id, m.project_id, m.start_pos, m.end_pos, d.content, d.transcript, "
-            "d.source_type "
+            "SELECT m.id, m.project_id, m.start_pos, m.end_pos, "
+            "CASE WHEN d.source_type='audio' THEN '' ELSE d.content END AS content, "
+            "d.transcript, d.source_type "
             "FROM memo m JOIN document d ON d.id=m.document_id "
             "WHERE m.offset_unit='legacy_utf16' AND m.start_pos IS NOT NULL "
             "AND m.end_pos IS NOT NULL " + memo_filter,

@@ -59,10 +59,15 @@ export const memoDraftKey = (memo: MemoIdentity) =>
 export function memoForDraft<T extends MemoIdentity>(draft: MemoDraft, memos: T[]): T | undefined {
   const exact = memos.filter((memo) => memoDraftKey(memo) === draft.key);
   if (exact.length > 0) return exact.length === 1 ? exact[0] : undefined;
-  const [project, createdAt] = draft.key.split('\u0000');
-  if (createdAt === undefined) return undefined;
+  // After a collaborator changed the memo's text it still has its time of creation and its
+  // title (or, when only its ID was replaced, its time of change). A memo that shares only
+  // the second of its creation is another memo; so is, to be safe, one that was retitled:
+  // its kept edit stays in the list below for copying.
+  const [project, createdAt, modifiedAt, title] = draft.key.split('\u0000');
+  if (!createdAt) return undefined;
   const sameStart = memos.filter(
-    (memo) => String(memo.project_id) === project && memo.created_at === createdAt,
+    (memo) => String(memo.project_id) === project && memo.created_at === createdAt
+      && (memo.title === title || memo.modified_at === modifiedAt),
   );
   return sameStart.length === 1 ? sameStart[0] : undefined;
 }

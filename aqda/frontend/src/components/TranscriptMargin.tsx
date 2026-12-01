@@ -22,8 +22,9 @@ function clockTime(seconds: number): string {
 
 /** The column beside a transcript: each paragraph's start time (click to play from there)
  *  and, where the speaker changes, the speaker's name. It sits outside the transcript text,
- *  so it is never part of a coded passage. */
-export function TranscriptMargin({ marks, onPlay }: { marks: MarginMark[]; onPlay: (seconds: number) => void }) {
+ *  so it is never part of a coded passage. Without `onPlay` (the recording was removed from
+ *  the project) the times are shown but cannot be clicked. */
+export function TranscriptMargin({ marks, onPlay }: { marks: MarginMark[]; onPlay?: (seconds: number) => void }) {
   return (
     <div className="absolute left-0 top-0 w-40 select-none" aria-label="Times and speakers" data-transcript-margin>
       {marks.map((mark) => (
@@ -35,14 +36,18 @@ export function TranscriptMargin({ marks, onPlay }: { marks: MarginMark[]; onPla
           {mark.speaker && (
             <span className="truncate text-xs font-medium text-gray-600" title={mark.speaker}>{mark.speaker}</span>
           )}
-          <button
-            onClick={() => onPlay(mark.t0)}
-            className="group shrink-0 flex items-center gap-0.5 text-[11px] tabular-nums text-gray-400 hover:text-indigo-600"
-            title={`Play from ${clockTime(mark.t0)}`}
-          >
-            <Play size={9} className="opacity-0 group-hover:opacity-100" />
-            {clockTime(mark.t0)}
-          </button>
+          {onPlay ? (
+            <button
+              onClick={() => onPlay(mark.t0)}
+              className="group shrink-0 flex items-center gap-0.5 text-[11px] tabular-nums text-gray-400 hover:text-indigo-600"
+              title={`Play from ${clockTime(mark.t0)}`}
+            >
+              <Play size={9} className="opacity-0 group-hover:opacity-100" />
+              {clockTime(mark.t0)}
+            </button>
+          ) : (
+            <span className="shrink-0 text-[11px] tabular-nums text-gray-400">{clockTime(mark.t0)}</span>
+          )}
         </div>
       ))}
     </div>

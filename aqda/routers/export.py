@@ -19,6 +19,7 @@ from fastapi.responses import StreamingResponse
 
 from aqda.db import SCHEMA, SNAPSHOT_FORMAT, get_db
 from aqda.services.coding_fields import field_answers_by_id, project_fields
+from aqda.services.document_text import document_columns_sql
 from aqda.services.transcription import passage_speaker_and_time, read_transcript_info
 
 router = APIRouter()
@@ -89,7 +90,8 @@ async def _load_project_data(
 
     By default, soft-deleted (trashed) codes and codings are excluded so they
     never leak into interchange formats (REFI-QDA, codebook, CSV, JSON). The
-    standalone .aqda backup passes include_deleted=True to preserve full state.
+    standalone .aqda backup passes include_deleted=True to preserve full state;
+    only then do recordings come with their audio, which no other export uses.
     """
     owns_connection = db is None
     if owns_connection:
@@ -105,8 +107,9 @@ async def _load_project_data(
         if not project:
             raise HTTPException(404, "Project not found")
 
+        columns = "*" if include_deleted else await document_columns_sql(db)
         cursor = await db.execute(
-            "SELECT * FROM document WHERE project_id=? ORDER BY name", (project_id,)
+            f"SELECT {columns} FROM document WHERE project_id=? ORDER BY name", (project_id,)
         )
         documents = await cursor.fetchall()
 

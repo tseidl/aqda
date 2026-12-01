@@ -15,7 +15,7 @@ from aqda.services.coding_fields import (
     save_field_values,
     validate_field_values,
 )
-from aqda.services.document_text import codeable_text
+from aqda.services.document_text import TEXT_CONTENT_SQL, codeable_text
 
 router = APIRouter()
 
@@ -99,7 +99,8 @@ async def create_coding(data: CodingCreate):
         await db.execute("BEGIN IMMEDIATE")
         document = await (
             await db.execute(
-                "SELECT id, project_id, content, transcript, source_type FROM document WHERE id=?",
+                f"SELECT id, project_id, {TEXT_CONTENT_SQL}, transcript, source_type "
+                "FROM document WHERE id=?",
                 (data.document_id,),
             )
         ).fetchone()

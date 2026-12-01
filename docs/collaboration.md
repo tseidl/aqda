@@ -55,7 +55,9 @@ Incoming changes appear automatically. Before replacing local project data, AQDA
 verifies a full backup.
 
 **Stopping AQDA.** Use the **Close AQDA** button, or press `Ctrl+C` once in the terminal. Both
-perform a final sync. Closing only the browser tab leaves AQDA running, which is harmless;
+perform a final sync; the closing page names any shared project whose latest changes could
+not be put in the folder (they follow when AQDA runs again). Closing only the browser tab
+leaves AQDA running, which is harmless;
 reopen `http://127.0.0.1:8765` to return. If the computer stops unexpectedly, the local copy
 is kept and syncs on the next launch.
 
@@ -91,6 +93,11 @@ The shared folder contains one `.aqda-project` folder for each shared project, w
 snapshot file for each participating computer. AQDA manages these; do not rename or edit them.
 **Stop sharing** removes this computer's snapshot while keeping its local project intact.
 Starting collaboration again reuses the same project folder.
+
+Each snapshot is the whole project, recordings included. A project with several long
+recordings therefore puts hundreds of megabytes into the folder with every saved change.
+Once a recording is transcribed, it can be made smaller or removed from the project; see
+[Transcribing recordings](transcription.md#where-the-recording-is-kept-and-what-to-do-with-it-afterwards).
 
 ![Schematic of a shared folder: one .aqda-project folder with a snapshots folder that holds one snapshot file per computer](images/collab-shared-folder.png)
 

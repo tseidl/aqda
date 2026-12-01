@@ -269,8 +269,10 @@ async def test_whisper_status_reports_usable_models(monkeypatch):
 
     monkeypatch.setitem(sys.modules, "faster_whisper", None)
     monkeypatch.setitem(sys.modules, "faster_whisper.utils", None)
+    monkeypatch.setattr(settings_router, "compression_available", lambda: False)
     assert await settings_router.whisper_models() == {
         "installed": False, "models": [], "downloaded": [], "speaker_labels": False,
+        "compression": False,
     }
 
     old = types.ModuleType("faster_whisper.utils")
@@ -280,7 +282,7 @@ async def test_whisper_status_reports_usable_models(monkeypatch):
     monkeypatch.setattr(settings_router, "speaker_labels_installed", lambda: True)
     assert await settings_router.whisper_models() == {
         "installed": True, "models": ["tiny", "base", "small", "medium", "large-v3"],
-        "downloaded": [], "speaker_labels": True,
+        "downloaded": [], "speaker_labels": True, "compression": False,
     }
 
 
@@ -716,9 +718,21 @@ async def test_a_memo_linked_only_to_a_coding_survives_its_document(tmp_path, us
 # Deleting more documents than one SQL statement takes values for (a large imported table).
 @pytest.mark.asyncio
 async def test_many_documents_are_deleted_in_pieces(tmp_path, use_data_dir, monkeypatch):
+    import sqlite3
+
     use_data_dir(tmp_path / "many")
     await db_module.init_db()
     monkeypatch.setattr(db_module, "ID_CHUNK", 3)
+    # SQLite is told to take only four values per statement, so a statement that is handed
+    # a whole list of IDs fails here as it would with a very large project.
+    open_database = db_module.get_db
+
+    async def limited_database():
+        db = await open_database()
+        await db._execute(db._conn.setlimit, sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 4)
+        return db
+
+    monkeypatch.setattr(documents, "get_db", limited_database)
     project = await projects.create_project(projects.ProjectCreate(name="Many"))
     result = await documents.upload_documents_bulk(
         project_id=project["id"],
@@ -730,7 +744,7 @@ async def test_many_documents_are_deleted_in_pieces(tmp_path, use_data_dir, monk
     assert (await projects.get_project(project["id"]))["revision"] == 10
 
     impact = await documents.documents_delete_impact(documents.BulkDeleteRequest(ids=ids[:8]))
-    assert impact["document_count"] == 8
+    assert impact == {"document_count": 8, "coding_count": 0, "memo_count": 0}
     await documents.delete_documents_bulk(documents.BulkDeleteRequest(ids=ids[:8]))
     left = await documents.list_documents(project_id=project["id"])
     assert [d["id"] for d in left] == ids[8:]
@@ -847,3 +861,65 @@ async def test_the_transcript_backup_is_taken_before_the_write_step(
     assert stored["transcript"] == "A new transcript."
     assert (tmp_path / "backup" / "backups" / stored["replaced"]["backup"]).exists()
     assert taken_in_write_step == ([False, True] if edited_meanwhile else [False])
+
+
+# A text may begin with letters that also open a sound or picture file ("ID3" is a common
+# participant number); it is still a text. Files of other kinds are told by bytes that no
+# text contains, also when their kind is not on any list.
+@pytest.mark.asyncio
+async def test_texts_that_look_like_other_files_at_first_sight(tmp_path, use_data_dir):
+    use_data_dir(tmp_path / "lookalike")
+    await db_module.init_db()
+    project = await projects.create_project(projects.ProjectCreate(name="Lookalike"))
+    program = b"\x7fELF\x02\x01\x01" + b"\x00" * 9 + bytes(range(1, 200)) + b"\x00" * 40
+    result = await documents.upload_documents_bulk(
+        project_id=project["id"],
+        files=[
+            upload(b"ID3: The participant talks about her first job.", "id3.txt"),
+            upload(b"RIFF raff is what he called them.", "riff.txt"),
+            upload(b"GIF89 was the room number.", "gif.txt"),
+            upload(b"The ftype column holds the file type.", "ftype.txt"),
+            upload("Text in two bytes per character\nwith a second line.".encode("utf-16-le"), "wide.txt"),
+            # Bytes that no text contains, but no zero bytes: told by its beginning alone.
+            upload(b"ID3\x04\x01\x02\x01\x7f\x0f\x76TIT2 some title text", "song.txt"),
+            # Japanese text in two bytes per character has zero bytes on both sides.
+            upload(("\u3000".join(["\u65e5\u672c\u8a9e\u4e00"] * 40) + "\n" * 8).encode("utf-16-le"), "wide-cjk.txt"),
+            upload(b"RIFF\x24\x08\x00\x00WAVEfmt \x10\x00\x00\x00", "sound.txt"),
+            upload(program, "tool.txt"),
+        ],
+    )
+    assert sorted(d["name"] for d in result["documents"]) == [
+        "ftype.txt", "gif.txt", "id3.txt", "riff.txt", "wide-cjk.txt", "wide.txt",
+    ]
+    assert {s["name"] for s in result["skipped"]} == {"song.txt", "sound.txt", "tool.txt"}
+    assert all(s["reason"] == documents.UNSUPPORTED_MESSAGE for s in result["skipped"])
+
+
+# In an import of several files each file stands for itself: one that cannot be stored is
+# reported, and the files before and after it are imported.
+@pytest.mark.asyncio
+async def test_a_file_that_cannot_be_stored_does_not_end_the_import(
+    tmp_path, use_data_dir, monkeypatch
+):
+    use_data_dir(tmp_path / "partial")
+    await db_module.init_db()
+    project = await projects.create_project(projects.ProjectCreate(name="Partial"))
+    touch = documents.touch_project
+    calls = []
+
+    async def touch_failing_once(db, project_id):
+        calls.append(project_id)
+        if len(calls) == 2:
+            raise RuntimeError("disk full")
+        await touch(db, project_id)
+
+    monkeypatch.setattr(documents, "touch_project", touch_failing_once)
+    result = await documents.upload_documents_bulk(
+        project_id=project["id"],
+        files=[upload(f"Text {n}".encode(), f"doc-{n}.txt") for n in range(3)],
+    )
+    assert [d["name"] for d in result["documents"]] == ["doc-0.txt", "doc-2.txt"]
+    assert result["skipped"] == [{"name": "doc-1.txt", "reason": "could not be saved"}]
+    stored = await documents.list_documents(project_id=project["id"])
+    assert sorted(d["name"] for d in stored) == ["doc-0.txt", "doc-2.txt"]
+    assert (await projects.get_project(project["id"]))["revision"] == 2

@@ -107,10 +107,12 @@ function TextFieldInput({ field, value, onChange, autoFocus }: {
           if (!shown) return;
           if (e.key === 'ArrowDown') {
             e.preventDefault();
-            setActive((i) => (i + 1) % items.length);
+            // From a highlight left beyond the end of a list that got shorter: the first.
+            setActive((i) => (i < 0 || i >= items.length - 1 ? 0 : i + 1));
           } else if (e.key === 'ArrowUp') {
             e.preventDefault();
-            setActive((i) => (i <= 0 ? items.length - 1 : i - 1));
+            // Also from a highlight left beyond the end of a list that got shorter.
+            setActive((i) => (i <= 0 || i >= items.length ? items.length - 1 : i - 1));
           } else if (e.key === 'Enter' && active >= 0 && active < items.length) {
             // Enter takes the highlighted suggestion; the form saves on the next Enter.
             // (The list can get shorter under the highlight when newer suggestions arrive;

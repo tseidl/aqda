@@ -16,7 +16,8 @@ top) to add files:
 - text (`.txt`), Word (`.docx`; formatting is dropped), and PDF documents
 - images (JPG, PNG, GIF, WebP), which can be viewed but not coded
 - audio (MP3, WAV, M4A). AQDA can transcribe recordings on your computer, with speaker turns
-  and times; see [Transcribing recordings](transcription.md).
+  and times; see [Transcribing recordings](transcription.md). A recording is stored inside
+  the project and makes it larger; once transcribed it can be made smaller or removed.
 - a spreadsheet (`.csv`, `.tsv`, or `.xlsx`), which becomes one document per row. Choose the
   column with the text to code; the other columns become document variables.
 

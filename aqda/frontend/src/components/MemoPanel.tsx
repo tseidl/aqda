@@ -135,6 +135,9 @@ function MemoDetail({ memo, codes, memos, projectId, onBack, onNavigate, onJumpT
   });
 
   const scheduleSave = (t: string, c: string) => {
+    // Typing while the memo is being deleted must not be saved after it: that would fail
+    // and leave a kept edit of a memo that no longer exists.
+    if (deleting.current) return;
     setUnsaved({ title: t, content: c });
     clearTimeout(saveTimer.current);
     pendingSave.current = { title: t, content: c };
@@ -292,8 +295,10 @@ export function MemoPanel({
     mutationFn: (memo: Memo) => queueMemoRequest(() => memosApi.delete(memo.id)),
     onSuccess: (_, memo) => {
       dropMemoDraft(memoDraftKey(memo));
+      // Judged with the deleted memo in the list, which may have been reloaded without it.
+      const withDeleted = [memo, ...memoList.filter((other) => other.id !== memo.id)];
       keptDrafts
-        .filter((draft) => memoForDraft(draft, memoList)?.id === memo.id)
+        .filter((draft) => memoForDraft(draft, withDeleted)?.id === memo.id)
         .forEach((draft) => dropMemoDraft(draft.key));
       queryClient.invalidateQueries({ queryKey: ['memos', projectId] });
       onSelectMemo(null);

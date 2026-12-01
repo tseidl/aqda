@@ -5,13 +5,19 @@ import base64
 import json
 import re
 import time
+import unicodedata
 from datetime import datetime, timezone
-from fastapi import APIRouter, HTTPException, UploadFile, File, Form
+from fastapi import APIRouter, HTTPException, Request, Response, UploadFile, File, Form
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 import aqda.db as db_module
-from aqda.db import get_db, id_chunks, MAX_UPLOAD_BYTES, touch_project, touch_projects
-from aqda.services.document_text import codeable_text, text_hash
+from aqda.db import (
+    get_db, id_chunks, MAX_RECORDING_BYTES, MAX_UPLOAD_BYTES, touch_project, touch_projects,
+)
+from aqda.services.document_text import (
+    TEXT_CONTENT_SQL, codeable_text, document_columns_sql, text_hash,
+)
 from aqda.services.transcription import (
     MAX_SPEAKERS,
     WHISPER_MODELS,
@@ -19,6 +25,18 @@ from aqda.services.transcription import (
     TranscriptionError,
     transcribe_recording,
     transcription_running,
+)
+from aqda.services.recordings import (
+    SPEECH_BIT_RATE,
+    WORTHWHILE_SHARE,
+    RecordingError,
+    StoredRecording,
+    compress_recording,
+    decode_recording,
+    encode_recording,
+    recording_bytes,
+    recording_pieces,
+    stored_recording_bytes,
 )
 from aqda.services.tables import read_table, suggest_text_column, table_extension, xlsx_sheet_names
 
@@ -209,12 +227,16 @@ def _decode_text_bytes(data: bytes) -> str:
 
 
 # How files begin that are not text, whatever their name says: archives and office files,
-# databases, PDFs, pictures, sound and video. Read as text they give pages of garbage.
+# databases, PDFs, pictures and compressed files. Read as text they give pages of garbage.
 _BINARY_SIGNATURES = (
     b"PK\x03\x04", b"SQLite format 3\x00", b"%PDF-", b"\xd0\xcf\x11\xe0", b"\x89PNG",
-    b"\xff\xd8\xff", b"GIF8", b"RIFF", b"OggS", b"ID3", b"fLaC", b"\x1f\x8b", b"Rar!",
-    b"7z\xbc\xaf", b"{\\rtf",
+    b"\xff\xd8\xff", b"\x1f\x8b", b"7z\xbc\xaf", b"{\\rtf",
 )
+# Beginnings of sound, picture and archive files that are also ordinary letters: a text can
+# start with "ID3" (a participant's number). They count only together with bytes that no
+# text contains.
+_BINARY_SIGNATURES_IN_LETTERS = (b"ID3", b"RIFF", b"GIF8", b"OggS", b"fLaC", b"Rar!")
+_NEVER_IN_TEXT = bytes(set(range(32)) - {9, 10, 12, 13})
 PROJECT_FILE_MESSAGE = (
     "This is an AQDA project file, not a document. Open it with “Import Project” on the page "
     "that lists your projects."
@@ -223,19 +245,77 @@ PROJECT_FILE_MESSAGE = (
 
 # Whether a file that would be imported as plain text is in fact something else.
 def _looks_binary(data: bytes) -> bool:
-    return data.startswith(_BINARY_SIGNATURES) or data[4:8] == b"ftyp"
+    if data.startswith(_BINARY_SIGNATURES):
+        return True
+    start = data[:64]
+    has_binary_bytes = any(byte in _NEVER_IN_TEXT for byte in start)
+    if data.startswith(_BINARY_SIGNATURES_IN_LETTERS) and has_binary_bytes:
+        return True
+    # Video and newer picture files: a length in four bytes (its first is zero), then "ftyp".
+    if data[4:8] == b"ftyp" and data[:1] == b"\x00":
+        return True
+    return _zero_bytes_are_not_text(data[:65536])
+
+
+# Whether the zero bytes in a file speak against text. Text holds them only when it is
+# stored with two bytes per character (UTF-16), and then on one side of each pair. A file
+# of another kind (a program, a video, a disk image) has them on both sides.
+def _zero_bytes_are_not_text(sample: bytes) -> bool:
+    if sample[:2] in (b"\xff\xfe", b"\xfe\xff") or sample[:3] == b"\xef\xbb\xbf":
+        return False
+    even, odd = sample[0::2].count(0), sample[1::2].count(0)
+    if min(even, odd) <= 4 or min(even, odd) <= max(even, odd) / 5:
+        return False
+    # Chinese and Japanese text in two bytes per character can have zero bytes on both
+    # sides (the wide space is 30 00). It still reads as characters; other files do not.
+    return not any(_reads_as_characters(sample, codec) for codec in ("utf-16-le", "utf-16-be"))
+
+
+# Whether bytes, read with two bytes per character, give text: no broken pairs, and hardly
+# any characters that are controls, unassigned or for private use.
+def _reads_as_characters(sample: bytes, codec: str) -> bool:
+    try:
+        text = sample[:len(sample) // 2 * 2].decode(codec)
+    except UnicodeDecodeError:
+        return False
+    odd = sum(
+        1 for char in text
+        if unicodedata.category(char) in ("Cc", "Cn", "Co", "Cs") and char not in "\t\n\r"
+    )
+    return bool(text) and odd <= len(text) / 50
+
+
+# Whether a file of this name is imported as a recording.
+def _is_recording_name(filename: str | None) -> bool:
+    ext = '.' + filename.rsplit('.', 1)[-1].lower() if filename and '.' in filename else ''
+    return ext in AUDIO_EXTENSIONS
+
+
+# The largest file of this name that is imported: recordings may be larger than the rest.
+def _size_limit(filename: str | None) -> int:
+    return MAX_RECORDING_BYTES if _is_recording_name(filename) else MAX_UPLOAD_BYTES
+
+
+# What to say about a file over the limit.
+def _too_large_message(filename: str | None) -> str:
+    megabytes = _size_limit(filename) // (1024 * 1024)
+    if _is_recording_name(filename):
+        return (
+            f"The recording is too large. Maximum size is {megabytes} MB; save it as a mono "
+            "MP3 or M4A file first, which makes speech recordings much smaller."
+        )
+    return f"File too large. Maximum size is {megabytes} MB."
 
 
 # Read an uploaded file into memory, or None when it is over the size limit. The size is
 # known before reading, so a file that is too large is never loaded.
-async def _read_within_limit(file: UploadFile) -> bytes | None:
-    if file.size is not None and file.size > MAX_UPLOAD_BYTES:
+async def _read_within_limit(file: UploadFile, limit: int | None = None) -> bytes | None:
+    limit = _size_limit(file.filename) if limit is None else limit
+    if file.size is not None and file.size > limit:
         return None
-    content = await file.read()
-    return None if len(content) > MAX_UPLOAD_BYTES else content
-
-
-TOO_LARGE_MESSAGE = f"File too large. Maximum size is {MAX_UPLOAD_BYTES // (1024*1024)} MB."
+    # One byte more than allowed is enough to know, also when no size was stated.
+    content = await file.read(limit + 1)
+    return None if len(content) > limit else content
 
 
 def _detect_source_type(filename: str) -> str:
@@ -310,7 +390,7 @@ async def upload_document(
 ):
     content_bytes = await _read_within_limit(file)
     if content_bytes is None:
-        raise HTTPException(413, TOO_LARGE_MESSAGE)
+        raise HTTPException(413, _too_large_message(file.filename))
     filename = file.filename or "untitled"
     try:
         source_type, text = await _read_upload_text(filename, content_bytes)
@@ -362,13 +442,13 @@ async def upload_documents_bulk(
         pattern_settings = {r["key"]: r["value"] for r in rows}
 
         results = []
-        doc_ids = []
         skipped = []
         for file in files:
             content_bytes = await _read_within_limit(file)
             filename = file.filename or "untitled"
             if content_bytes is None:
-                skipped.append({"name": filename, "reason": f"exceeds {MAX_UPLOAD_BYTES // (1024*1024)} MB limit"})
+                limit = _size_limit(filename) // (1024 * 1024)
+                skipped.append({"name": filename, "reason": f"exceeds {limit} MB limit"})
                 continue
             # Isolate per-file extraction failures (e.g. a corrupt PDF) so one bad
             # file is skipped instead of aborting the whole batch before commit.
@@ -383,29 +463,39 @@ async def upload_documents_bulk(
             if not text.strip():
                 skipped.append({"name": filename, "reason": "empty or unreadable"})
                 continue
-            cursor = await db.execute(
-                "INSERT INTO document (project_id, name, content, source_type) VALUES (?, ?, ?, ?)",
-                (project_id, filename, text, source_type),
-            )
-            doc_id = cursor.lastrowid
-            doc_ids.append(doc_id)
-            # Parse filename variables using cached settings
-            file_vars = _parse_filename_variables_cached(pattern_settings, filename)
-            if file_vars:
-                await _save_doc_variables(db, doc_id, file_vars)
             # Each document is stored, and counted as a change to the project, in its own
             # step: reading the next file (a long PDF takes a while) then does not keep
             # other saves waiting, and what is stored always matches the project's revision.
-            await touch_project(db, project_id)
-            await db.commit()
-        for chunk in id_chunks(doc_ids):
-            placeholders = ",".join("?" * len(chunk))
-            cursor = await db.execute(
-                f"SELECT id, project_id, name, source_type, created_at, modified_at "
-                f"FROM document WHERE id IN ({placeholders})",
-                chunk,
-            )
-            results.extend(dict(r) for r in await cursor.fetchall())
+            # A file that cannot be stored (the project was deleted meanwhile, the disk is
+            # full) is reported like one that cannot be read; the others are not affected.
+            try:
+                cursor = await db.execute(
+                    "INSERT INTO document (project_id, name, content, source_type) "
+                    "VALUES (?, ?, ?, ?)",
+                    (project_id, filename, text, source_type),
+                )
+                doc_id = cursor.lastrowid
+                # Parse filename variables using cached settings
+                file_vars = _parse_filename_variables_cached(pattern_settings, filename)
+                if file_vars:
+                    await _save_doc_variables(db, doc_id, file_vars)
+                await touch_project(db, project_id)
+                stored = await (
+                    await db.execute(
+                        "SELECT id, project_id, name, source_type, created_at, modified_at "
+                        "FROM document WHERE id=?",
+                        (doc_id,),
+                    )
+                ).fetchone()
+                await db.commit()
+            except Exception:
+                if db.in_transaction:
+                    await db.rollback()
+                skipped.append({"name": filename, "reason": "could not be saved"})
+                continue
+            results.append(dict(stored))
+            # A recording is large: let it go before the next file is read.
+            del text, content_bytes
         results.sort(key=lambda document: document["name"])
         return {"documents": results, "skipped": skipped}
     finally:
@@ -433,9 +523,12 @@ def _table_preview_sync(
 
 async def _read_table_upload(file: UploadFile) -> tuple[str, bytes]:
     """Read an uploaded spreadsheet, enforcing the upload size limit."""
-    content = await _read_within_limit(file)
+    # A table is never a recording, whatever the file is called.
+    content = await _read_within_limit(file, MAX_UPLOAD_BYTES)
     if content is None:
-        raise HTTPException(413, TOO_LARGE_MESSAGE)
+        raise HTTPException(
+            413, f"File too large. Maximum size is {MAX_UPLOAD_BYTES // (1024 * 1024)} MB."
+        )
     if not content:
         # Typically a file in a cloud folder that is listed but not downloaded yet.
         raise HTTPException(
@@ -579,10 +672,8 @@ def _deleted_document_note(name: str, passage: str | None) -> str:
 
 # The memos that belong to documents: linked to one directly, or only through a coded
 # passage in it (AQDA's own windows always set both; a file from elsewhere may not).
-_DOCUMENT_MEMOS = (
-    "FROM memo m LEFT JOIN coding c ON c.id=m.coding_id "
-    "WHERE COALESCE(m.document_id, c.document_id) IN ({marks})"
-)
+_DOCUMENT_MEMOS_FROM = "FROM memo m LEFT JOIN coding c ON c.id=m.coding_id"
+_DOCUMENT_MEMOS_OF = "COALESCE(m.document_id, c.document_id) IN ({marks})"
 
 
 async def _detach_memos(db, ids: list[int]) -> None:
@@ -593,10 +684,12 @@ async def _detach_memos(db, ids: list[int]) -> None:
         rows += await (
             await db.execute(
                 "SELECT m.id, m.content, m.start_pos, m.end_pos, m.document_id, "
-                "c.selected_text, d.name, d.content AS text, d.transcript, d.source_type "
-                + _DOCUMENT_MEMOS.format(marks=marks).replace(
-                    "WHERE", "JOIN document d ON d.id=COALESCE(m.document_id, c.document_id) WHERE"
-                ),
+                "c.selected_text, d.name, d.transcript, d.source_type, "
+                # A recording's content is its audio, which is never quoted.
+                "CASE WHEN d.source_type='audio' THEN '' ELSE d.content END AS text "
+                f"{_DOCUMENT_MEMOS_FROM} "
+                "JOIN document d ON d.id=COALESCE(m.document_id, c.document_id) "
+                f"WHERE {_DOCUMENT_MEMOS_OF.format(marks=marks)}",
                 chunk,
             )
         ).fetchall()
@@ -629,18 +722,15 @@ async def documents_delete_impact(data: BulkDeleteRequest):
         counts = {"document_count": 0, "coding_count": 0, "memo_count": 0}
         for chunk in id_chunks(dict.fromkeys(data.ids)):
             marks = ",".join("?" * len(chunk))
-            row = await (
-                await db.execute(
-                    f"SELECT (SELECT COUNT(*) FROM document WHERE id IN ({marks})) AS docs, "
-                    f"(SELECT COUNT(*) FROM coding WHERE document_id IN ({marks}) "
-                    "AND deleted_at IS NULL) AS codings, "
-                    f"(SELECT COUNT(*) {_DOCUMENT_MEMOS.format(marks=marks)}) AS memos",
-                    [*chunk, *chunk, *chunk],
-                )
-            ).fetchone()
-            counts["document_count"] += row["docs"]
-            counts["coding_count"] += row["codings"]
-            counts["memo_count"] += row["memos"]
+            # One statement per count, so that none is given more IDs than a piece holds.
+            for key, sql in (
+                ("document_count", f"SELECT COUNT(*) FROM document WHERE id IN ({marks})"),
+                ("coding_count", f"SELECT COUNT(*) FROM coding WHERE document_id IN ({marks}) "
+                                 "AND deleted_at IS NULL"),
+                ("memo_count", f"SELECT COUNT(*) {_DOCUMENT_MEMOS_FROM} "
+                               f"WHERE {_DOCUMENT_MEMOS_OF.format(marks=marks)}"),
+            ):
+                counts[key] += (await (await db.execute(sql, chunk)).fetchone())[0]
         return counts
     finally:
         await db.close()
@@ -741,23 +831,81 @@ async def delete_documents_bulk(data: BulkDeleteRequest):
         await db.commit()
     finally:
         await db.close()
+    # Deleted recordings leave much unused room in the database file.
+    await _compact_after_recording_change()
 
 
 @router.get("/{document_id}")
 async def get_document(document_id: int):
     db = await get_db()
     try:
-        cursor = await db.execute(
-            "SELECT * FROM document WHERE id=?", (document_id,)
-        )
-        row = await cursor.fetchone()
-        if not row:
+        d = await _document_for_interface(db, document_id)
+        if d is None:
             raise HTTPException(404, "Document not found")
-        d = _document_out(row)
-        d["variables"] = await _get_doc_variables(db, document_id)
         return d
     finally:
         await db.close()
+
+
+UNSATISFIABLE = "unsatisfiable"
+
+
+def _byte_range(header: str | None, size: int) -> tuple[int, int] | str | None:
+    """Read a ``Range`` header for a file of ``size`` bytes.
+
+    "bytes=100-199", "bytes=100-" or "bytes=-500" give (first, last) byte. A range that
+    begins beyond the end gives ``UNSATISFIABLE``. Anything else (several ranges, another
+    unit, nonsense) gives None: such a header is ignored and the whole file is sent.
+    """
+    found = re.fullmatch(r"bytes=(\d*)-(\d*)", (header or "").strip())
+    if not found or (not found.group(1) and not found.group(2)):
+        return None
+    first, last = found.group(1), found.group(2)
+    if not first:
+        # The last `last` bytes.
+        return (max(0, size - int(last)), size - 1) if int(last) > 0 and size > 0 else UNSATISFIABLE
+    start = int(first)
+    if start >= size:
+        return UNSATISFIABLE
+    end = min(int(last), size - 1) if last else size - 1
+    return (start, end) if start <= end else None
+
+
+@router.get("/{document_id}/recording")
+async def get_recording(document_id: int, request: Request):
+    """The audio of a recording, for the player.
+
+    Answers requests for a part of the file (``Range``), which is how browsers play and
+    jump within long recordings without loading them whole.
+    """
+    path = db_module._db_path()
+
+    def facts():
+        with StoredRecording(path, document_id) as stored:
+            return (stored.mime, stored.size) if stored.found else None
+
+    found = await asyncio.to_thread(facts)
+    if found is None:
+        raise HTTPException(404, "This document holds no recording")
+    mime, size = found
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+    }
+    span = _byte_range(request.headers.get("range"), size)
+    if span == UNSATISFIABLE:
+        return Response(status_code=416, headers={**headers, "Content-Range": f"bytes */{size}"})
+    start, end = span or (0, size - 1)
+    headers["Content-Length"] = str(end - start + 1)
+    if span:
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+    return StreamingResponse(
+        recording_pieces(path, document_id, start, end, size),
+        status_code=206 if span else 200,
+        media_type=mime,
+        headers=headers,
+    )
 
 
 @router.get("/{document_id}/text")
@@ -771,7 +919,7 @@ async def get_document_text(document_id: int):
     try:
         row = await (
             await db.execute(
-                "SELECT id, project_id, name, content, transcript, source_type, "
+                f"SELECT id, project_id, name, {TEXT_CONTENT_SQL}, transcript, source_type, "
                 "exclude_from_ai FROM document WHERE id=?",
                 (document_id,),
             )
@@ -797,7 +945,9 @@ async def update_document(document_id: int, data: DocumentUpdate):
     db = await get_db()
     try:
         current = await (
-            await db.execute("SELECT * FROM document WHERE id=?", (document_id,))
+            await db.execute(
+                "SELECT project_id, name, label FROM document WHERE id=?", (document_id,)
+            )
         ).fetchone()
         if not current:
             raise HTTPException(404, "Document not found")
@@ -820,12 +970,10 @@ async def update_document(document_id: int, data: DocumentUpdate):
             await db.execute(
                 f"UPDATE document SET {', '.join(updates)} WHERE id=?", values
             )
-        cursor = await db.execute("SELECT * FROM document WHERE id=?", (document_id,))
-        row = await cursor.fetchone()
         if updates:
-            await touch_project(db, row["project_id"])
+            await touch_project(db, current["project_id"])
             await db.commit()
-        return _document_out(row)
+        return await _saved_document(db, document_id)
     finally:
         await db.close()
 
@@ -843,6 +991,8 @@ async def delete_document(document_id: int):
         await db.commit()
     finally:
         await db.close()
+    # A deleted recording leaves much unused room in the database file.
+    await _compact_after_recording_change()
 
 
 @router.get("/{document_id}/variables")
@@ -1021,6 +1171,38 @@ def _document_out(row) -> dict:
     return d
 
 
+# The same, for an answer to a change just saved: a document deleted in that very moment
+# is "not found", not an empty answer.
+async def _saved_document(db, document_id: int) -> dict:
+    d = await _document_for_interface(db, document_id)
+    if d is None:
+        raise HTTPException(404, "Document not found")
+    return d
+
+
+async def _document_for_interface(db, document_id: int) -> dict | None:
+    """A document as the interface gets it, with its variables; None if it does not exist.
+
+    A recording comes without its audio but says how many bytes of it the project holds
+    (`recording_bytes`, 0 once the recording was removed).
+    """
+    # Without a recording's audio: the player fetches the parts it needs from `…/recording`.
+    row = await (
+        await db.execute(
+            f"SELECT {await document_columns_sql(db)} FROM document WHERE id=?", (document_id,)
+        )
+    ).fetchone()
+    if not row:
+        return None
+    d = _document_out(row)
+    if d["source_type"] == "audio":
+        d["recording_bytes"] = await asyncio.to_thread(
+            stored_recording_bytes, db_module._db_path(), document_id
+        )
+    d["variables"] = await _get_doc_variables(db, document_id)
+    return d
+
+
 class SpeakerNames(BaseModel):
     names: list[str]
 
@@ -1033,8 +1215,13 @@ async def rename_transcript_speakers(document_id: int, data: SpeakerNames):
     """
     db = await get_db()
     try:
+        # Read and written in one step: the details also hold the note of a removed
+        # recording, which a removal at the same moment must not lose.
+        await db.execute("BEGIN IMMEDIATE")
         row = await (
-            await db.execute("SELECT * FROM document WHERE id=?", (document_id,))
+            await db.execute(
+                "SELECT project_id, transcript_info FROM document WHERE id=?", (document_id,)
+            )
         ).fetchone()
         if not row:
             raise HTTPException(404, "Document not found")
@@ -1053,15 +1240,191 @@ async def rename_transcript_speakers(document_id: int, data: SpeakerNames):
                 (json.dumps(info, ensure_ascii=False), document_id),
             )
             await touch_project(db, row["project_id"])
-            await db.commit()
-            row = await (
-                await db.execute("SELECT * FROM document WHERE id=?", (document_id,))
-            ).fetchone()
-        d = _document_out(row)
-        d["variables"] = await _get_doc_variables(db, document_id)
-        return d
+        await db.commit()
+        return await _saved_document(db, document_id)
+    except Exception:
+        if db.in_transaction:
+            await db.rollback()
+        raise
     finally:
         await db.close()
+
+
+RECORDING_REMOVED_MESSAGE = (
+    "The recording was removed from this project. To make a new transcript, import the "
+    "file again as a new document."
+)
+
+
+# Recordings that are being made smaller right now: one at a time for each.
+_COMPRESSING: set[int] = set()
+
+
+async def _recording_row(db, document_id: int):
+    """A recording whose audio is to be made smaller or removed, without the audio itself.
+
+    It must exist, still hold its audio, and not be in the middle of a transcription. The
+    row also says how large the audio is (`recording_bytes`), read without loading it.
+    """
+    row = await (
+        await db.execute(
+            "SELECT id, project_id, source_type, transcript, transcript_info, modified_at "
+            "FROM document WHERE id=?",
+            (document_id,),
+        )
+    ).fetchone()
+    if not row:
+        raise HTTPException(404, "Document not found")
+    if row["source_type"] != "audio":
+        raise HTTPException(400, "Document is not an audio file")
+    if document_id in _TRANSCRIBING:
+        raise HTTPException(
+            409, "This recording is being transcribed. Wait until that is finished."
+        )
+    size = await asyncio.to_thread(stored_recording_bytes, db_module._db_path(), document_id)
+    if not size:
+        raise HTTPException(409, "The recording was already removed from this project.")
+    return {**dict(row), "recording_bytes": size}
+
+
+# Give back the disk space of a recording that got smaller or went, off the event loop.
+# Whether it worked does not change what the researcher asked for, but they are told when
+# the space is not back on the disk: True if it is still held inside AQDA's database.
+async def _compact_after_recording_change() -> bool:
+    outcome = await asyncio.to_thread(db_module.compact_database)
+    return outcome in (db_module.COMPACT_NO_DISK_SPACE, db_module.COMPACT_FAILED)
+
+
+# How long a recording is, as far as its transcript tells; 0 when it does not.
+def _transcript_seconds(transcript_info: str | None) -> float:
+    try:
+        paragraphs = (json.loads(transcript_info or "{}") or {}).get("paragraphs") or []
+        return max((float(p.get("t1") or 0) for p in paragraphs), default=0.0)
+    except (ValueError, TypeError, AttributeError):
+        return 0.0
+
+
+@router.post("/{document_id}/recording/compress")
+async def compress_document_recording(document_id: int):
+    """Make a recording smaller: re-encode it as mono MP3 in speech quality.
+
+    The transcript, its times and every coding stay as they are; the recording can still be
+    played and transcribed again. The original is not kept. A recording that would hardly
+    get smaller is left unchanged (``changed`` false).
+    """
+    if document_id in _COMPRESSING:
+        raise HTTPException(409, "This recording is already being made smaller.")
+    _COMPRESSING.add(document_id)
+    try:
+        return await _compress_marked(document_id)
+    finally:
+        _COMPRESSING.discard(document_id)
+
+
+# Make a recording smaller that is marked as being worked on (see the endpoint above).
+async def _compress_marked(document_id: int) -> dict:
+    db = await get_db()
+    try:
+        seen = await _recording_row(db, document_id)
+        before = seen["recording_bytes"]
+        unchanged = {"changed": False, "before_bytes": before, "recording_bytes": before}
+        # Told from the length alone where the transcript gives it: encoding an hour takes
+        # a while, and a recording that is small already would only be read for nothing.
+        seconds = _transcript_seconds(seen["transcript_info"])
+        if seconds and seconds * SPEECH_BIT_RATE / 8 > before * WORTHWHILE_SHARE:
+            return unchanged
+        content = (await (
+            await db.execute("SELECT content FROM document WHERE id=?", (document_id,))
+        ).fetchone())["content"]
+    finally:
+        await db.close()
+
+    def encode(stored: str) -> str | None:
+        smaller = compress_recording(decode_recording(stored))
+        return encode_recording(smaller) if len(smaller) <= before * WORTHWHILE_SHARE else None
+
+    try:
+        smaller = await asyncio.to_thread(encode, content)
+    except RecordingError as exc:
+        raise HTTPException(400, str(exc))
+    finally:
+        # The original is large; nothing below needs it.
+        del content
+    if smaller is None:
+        return unchanged
+
+    db = await get_db()
+    try:
+        await db.execute("BEGIN IMMEDIATE")
+        row = await _recording_row(db, document_id)
+        # Every change to a recording's audio sets the document's time of change, and a
+        # second change within the same second would at least alter the size.
+        if (row["modified_at"], row["recording_bytes"]) != (seen["modified_at"], before):
+            raise HTTPException(409, "The recording was changed in the meantime. Try again.")
+        await db.execute(
+            "UPDATE document SET content=?, modified_at=datetime('now') WHERE id=?",
+            (smaller, document_id),
+        )
+        await touch_project(db, row["project_id"])
+        await db.commit()
+    except Exception:
+        if db.in_transaction:
+            await db.rollback()
+        raise
+    finally:
+        await db.close()
+    return {
+        "changed": True, "before_bytes": before, "recording_bytes": recording_bytes(smaller),
+        "space_still_held": await _compact_after_recording_change(),
+    }
+
+
+@router.delete("/{document_id}/recording")
+async def remove_document_recording(document_id: int):
+    """Remove a transcribed recording's audio from the project; the transcript stays.
+
+    Paragraph times, speakers, codings and memos refer to the transcript and are untouched.
+    Afterwards nothing can be played and the recording cannot be transcribed again. A note
+    of when the audio went, and how large it was, is kept with the transcript.
+    """
+    if document_id in _COMPRESSING:
+        raise HTTPException(
+            409, "This recording is being made smaller. Wait until that is finished."
+        )
+    db = await get_db()
+    try:
+        await db.execute("BEGIN IMMEDIATE")
+        row = await _recording_row(db, document_id)
+        if not (row["transcript"] or "").strip():
+            raise HTTPException(
+                409,
+                "Transcribe the recording first: without a transcript, nothing of this "
+                "document would be left.",
+            )
+        info = _document_out(row)["transcript_info"] or {}
+        info.setdefault("model", "")
+        info.setdefault("speakers", [])
+        info.setdefault("paragraphs", [])
+        info["recording"] = {
+            "removed_on": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+            "bytes": row["recording_bytes"],
+        }
+        await db.execute(
+            "UPDATE document SET content='', transcript_info=?, "
+            "modified_at=datetime('now') WHERE id=?",
+            (json.dumps(info, ensure_ascii=False), document_id),
+        )
+        await touch_project(db, row["project_id"])
+        await db.commit()
+        d = await _saved_document(db, document_id)
+    except Exception:
+        if db.in_transaction:
+            await db.rollback()
+        raise
+    finally:
+        await db.close()
+    d["space_still_held"] = await _compact_after_recording_change()
+    return d
 
 
 # Memos that point into a document's text: by a passage, or by a coding on the document.
@@ -1261,6 +1624,8 @@ async def _transcribe_marked(
             )
         # content format: data:<mime>;base64,<data>
         content = doc["content"]
+        if not content:
+            raise HTTPException(409, RECORDING_REMOVED_MESSAGE)
         if ";base64," not in content:
             raise HTTPException(400, "Invalid audio content format")
         mime_part = content.split(";")[0].replace("data:", "")
@@ -1420,11 +1785,7 @@ async def _store_transcript(document_id: int, transcript: str, info: dict, repla
         await touch_project(db, row["project_id"])
         await db.commit()
 
-        updated = await (
-            await db.execute("SELECT * FROM document WHERE id=?", (document_id,))
-        ).fetchone()
-        d = _document_out(updated)
-        d["variables"] = await _get_doc_variables(db, document_id)
+        d = await _saved_document(db, document_id)
         if replaced is not None:
             d["replaced"] = replaced
         return d

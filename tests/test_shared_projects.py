@@ -462,7 +462,9 @@ async def test_a_refused_reference_copy_refresh_is_retried(tmp_path, use_data_di
     use_data_dir(bob_data)
     for _ in range(2):
         await sync_project(bob)
-        assert "Copy run" in (await project_row(bob))["shared_sync_error"]
+        status = (await project_row(bob))["shared_sync_error"]
+        # Both are said: a concurrent version waits for a choice, and why it is not current.
+        assert "Copy run" in status and "single local reference copy" in status
         assert (await project_row(mirror["id"]))["description"] == "Alice 1"
 
     # Once the run has ended, the next pass brings the reference copy up to date.
@@ -630,6 +632,55 @@ async def test_a_file_replaced_while_reading_is_left_for_the_next_pass(tmp_path,
     assert await shared_service._read_inspected(fresh) is not None
 
 
+# The same in a whole sync pass: Alice's file is replaced by her next version after Bob's
+# AQDA has looked at it and before it reads it. That pass applies nothing and records
+# nothing; the next one brings Bob to Alice's newest version.
+@pytest.mark.asyncio
+async def test_a_pass_does_not_apply_a_file_replaced_under_it(
+    tmp_path, use_data_dir, monkeypatch
+):
+    shared_root = tmp_path / "Drive"
+    alice_data = use_data_dir(tmp_path / "alice")
+    await db_module.init_db()
+    await set_shared_root(str(shared_root))
+    alice = await projects.create_project(projects.ProjectCreate(name="Study"))
+    folder = Path((await share_project(alice["id"]))["folder"])
+    bob_data = use_data_dir(tmp_path / "bob")
+    await db_module.init_db()
+    await set_shared_root(str(shared_root))
+    bob = (await open_shared_project(str(folder)))["project_id"]
+
+    use_data_dir(alice_data)
+    await projects.update_project(alice["id"], projects.ProjectUpdate(description="Alice 1"))
+    await sync_project(alice["id"])
+    alice_file = max((folder / "snapshots").glob("*.aqda"), key=lambda p: p.stat().st_mtime_ns)
+    first_version = alice_file.read_bytes()
+    await projects.update_project(alice["id"], projects.ProjectUpdate(description="Alice 2"))
+    await sync_project(alice["id"])
+    second_version = alice_file.read_bytes()
+    alice_file.write_bytes(first_version)
+
+    use_data_dir(bob_data)
+    read = shared_service._read_inspected
+    replaced = []
+
+    async def replaced_before_reading(info):
+        if not replaced and info.path == alice_file:
+            alice_file.write_bytes(second_version)
+            replaced.append(info.head_snapshot_id)
+        return await read(info)
+
+    monkeypatch.setattr(shared_service, "_read_inspected", replaced_before_reading)
+    result = await sync_project(bob)
+    assert replaced and result["imported"] == []
+    row = await project_row(bob)
+    assert row["description"] == "" and row["shared_last_snapshot_id"] != replaced[0]
+
+    result = await sync_project(bob)
+    assert len(result["imported"]) == 1
+    assert (await project_row(bob))["description"] == "Alice 2"
+
+
 # One colleague's file that cannot be applied does not stop this computer's own changes
 # from going out; the reason is shown as the project's status.
 @pytest.mark.asyncio
@@ -685,7 +736,7 @@ async def test_links_in_the_shared_folder_are_not_opened(tmp_path, use_data_dir)
 @pytest.mark.asyncio
 @pytest.mark.parametrize("edited", [True, False])
 async def test_opening_a_shared_project_over_a_copy_in_the_trash(
-    tmp_path, use_data_dir, edited
+    tmp_path, use_data_dir, monkeypatch, edited
 ):
     shared_root = tmp_path / "Drive"
     use_data_dir(tmp_path / "alice")
@@ -716,6 +767,21 @@ async def test_opening_a_shared_project_over_a_copy_in_the_trash(
     assert opened["local_relation"] == "divergent"
     row = await project_row(bob)
     assert row["deleted_at"] is not None and row["description"] == "Bob's own"
+
+    # "Use the shared version" that cannot be applied leaves the copy in the Trash as it was.
+    replace = projects.import_package_bytes
+
+    async def refused(content, mode="auto", **options):
+        if mode == "replace":
+            raise HTTPException(409, "A model run is in progress")
+        return await replace(content, mode=mode, **options)
+
+    monkeypatch.setattr(projects, "import_package_bytes", refused)
+    with pytest.raises(HTTPException):
+        await open_shared_project(str(folder), "use_shared")
+    row = await project_row(bob)
+    assert row["deleted_at"] is not None and row["description"] == "Bob's own"
+    monkeypatch.setattr(projects, "import_package_bytes", replace)
 
     kept = await open_shared_project(str(folder), "use_local")
     assert kept["project_id"] == bob
@@ -781,3 +847,24 @@ async def test_closing_reports_shared_projects_that_were_not_synced(tmp_path, us
     assert answer["not_synced"] == ["Missed"]
     await asyncio.sleep(0.3)
     assert server.should_exit is True
+
+
+# What "published" means, and what the status line says for several waiting versions.
+def test_published_state_and_the_notice_for_several_versions():
+    published = {
+        "shared_last_published_revision": 3, "revision": 3,
+        "head_snapshot_id": "v3", "shared_last_snapshot_id": "v3",
+    }
+    assert shared_service._is_published(published)
+    assert not shared_service._is_published({**published, "revision": 4})
+    assert not shared_service._is_published({**published, "head_snapshot_id": "other"})
+    # Replaced by a file that was never exported: it has no version yet, so it must go out.
+    assert not shared_service._is_published({**published, "head_snapshot_id": None})
+    assert not shared_service._is_published({**published, "shared_last_published_revision": None})
+
+    one = {"name": "Copy A", "revision": 5, "conflict_base_revision": 5}
+    edited = {"name": "Copy B", "revision": 6, "conflict_base_revision": 5}
+    assert shared_service._open_branches_message([]) is None
+    assert "“Copy A” is the single local reference copy" in shared_service._open_branches_message([one])
+    assert "was edited locally" in shared_service._open_branches_message([edited])
+    assert shared_service._open_branches_message([one, edited]).startswith("2 concurrent versions")

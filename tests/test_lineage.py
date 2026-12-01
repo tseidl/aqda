@@ -155,9 +155,11 @@ async def test_a_project_file_with_a_virtual_table_is_refused(tmp_path, use_data
 # step. A project edited in the moment between is, in an update, no longer replaced at all;
 # when it is replaced on request, the backup is taken again so that it holds the edit.
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["auto", "replace"])
+@pytest.mark.parametrize("mode,meanwhile", [
+    ("auto", "nothing"), ("auto", "edit"), ("replace", "edit"), ("replace", "other version"),
+])
 async def test_the_update_backup_is_taken_before_the_write_step(
-    tmp_path, use_data_dir, monkeypatch, mode
+    tmp_path, use_data_dir, monkeypatch, mode, meanwhile
 ):
     from aqda.routers import projects
     from aqda.routers.export import build_aqda_snapshot
@@ -184,9 +186,16 @@ async def test_the_update_backup_is_taken_before_the_write_step(
         try:
             # A write step in progress keeps every other connection from writing.
             other.execute("BEGIN IMMEDIATE")
-            if not calls:
+            if not calls and meanwhile == "edit":
                 other.execute(
                     "UPDATE project SET revision=revision+1, description='Late edit' WHERE id=?",
+                    (bob["id"],),
+                )
+            elif not calls and meanwhile == "other version":
+                # Replaced by another version that carries the same revision number.
+                other.execute(
+                    "UPDATE project SET head_snapshot_id='another-version', "
+                    "description='Late edit' WHERE id=?",
                     (bob["id"],),
                 )
             other.execute("COMMIT")
@@ -208,7 +217,11 @@ async def test_the_update_backup_is_taken_before_the_write_step(
         ).fetchone()
     finally:
         await db.close()
-    if mode == "auto":
+    if meanwhile == "nothing":
+        # The usual case: the one backup, taken before the write step, serves the update.
+        assert calls == ["outside the write step"]
+        assert row["description"] == "Alice 1" and result["backup_path"]
+    elif mode == "auto":
         # Bob's edit turned the update into concurrent work: nothing is replaced.
         assert calls == ["outside the write step"]
         assert result["imported"] == [] and result["backup_path"] is None

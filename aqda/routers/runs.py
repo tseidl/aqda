@@ -33,7 +33,7 @@ from aqda.services.coding_fields import (
     validate_field_values,
 )
 from aqda.services.coding_runs import next_code_color
-from aqda.services.document_text import codeable_text, text_hash
+from aqda.services.document_text import TEXT_CONTENT_SQL, codeable_text, text_hash
 
 router = APIRouter()
 
@@ -501,7 +501,7 @@ async def submit_document(
         _check_open(run)
         document = await (
             await db.execute(
-                "SELECT id, project_id, name, content, transcript, source_type, "
+                f"SELECT id, project_id, name, {TEXT_CONTENT_SQL}, transcript, source_type, "
                 "exclude_from_ai FROM document WHERE id=?",
                 (document_id,),
             )
@@ -537,7 +537,7 @@ async def submit_document(
         _check_open(run)
         document = await (
             await db.execute(
-                "SELECT content, transcript, source_type FROM document "
+                f"SELECT {TEXT_CONTENT_SQL}, transcript, source_type FROM document "
                 "WHERE id=? AND project_id=?",
                 (document_id, run["project_id"]),
             )

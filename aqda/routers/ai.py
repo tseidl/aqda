@@ -19,6 +19,7 @@ import httpx
 
 from aqda.db import get_db, id_chunks, _db_path
 from aqda.routers.settings import clean_ollama_url
+from aqda.services.document_text import TEXT_CONTENT_SQL
 
 router = APIRouter()
 
@@ -747,7 +748,8 @@ async def _embed_documents(
             _update_embedding_progress(task, current=i + 1, doc_name=doc["name"])
             # Content is loaded one document at a time to save memory.
             row = conn.execute(
-                "SELECT content, transcript, source_type FROM document WHERE id=?", (doc["id"],)
+                f"SELECT {TEXT_CONTENT_SQL}, transcript, source_type FROM document WHERE id=?",
+                (doc["id"],),
             ).fetchone()
             chunks = _chunk_text(
                 _embed_text_for(row) if row else "", chunk_size, chunk_overlap, chunk_mode

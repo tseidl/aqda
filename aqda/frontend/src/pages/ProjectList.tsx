@@ -2,7 +2,7 @@ import { useRef, useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { useNavigate, Link } from 'react-router-dom';
 import { Plus, FolderOpen, Trash2, Settings, FileText, Tags, Upload, RotateCcw, ChevronDown, X, AlertTriangle, Cloud, RefreshCw } from 'lucide-react';
-import { projects, shared, type Project, type ProjectImportConflict } from '../api';
+import { projects, shared, sharedVersionSaved, type Project, type ProjectImportConflict } from '../api';
 import { CloseAqdaButton } from '../components/CloseAqdaButton';
 import { RUN_PAUSE_PREFIX } from '../components/coderLayers';
 import { dropMemoDraftsOfProject } from '../components/memoDrafts';
@@ -534,12 +534,12 @@ export function ProjectList() {
                           ? 'bg-blue-100 text-blue-700'
                           : p.shared_sync_error
                           ? 'bg-amber-100 text-amber-800'
-                          : p.revision === p.shared_last_published_revision
+                          : sharedVersionSaved(p)
                             ? 'bg-green-100 text-green-700'
                             : 'bg-blue-100 text-blue-700'
                       }`}>
                         <Cloud size={11} />
-                        {p.shared_sync_error?.startsWith(RUN_PAUSE_PREFIX) ? 'Waiting for model run' : p.shared_sync_error ? 'Needs attention' : p.revision === p.shared_last_published_revision ? 'Shared · saved' : 'Shared · saving'}
+                        {p.shared_sync_error?.startsWith(RUN_PAUSE_PREFIX) ? 'Waiting for model run' : p.shared_sync_error ? 'Needs attention' : sharedVersionSaved(p) ? 'Shared · saved' : 'Shared · saving'}
                       </span>
                     )}
                   </div>

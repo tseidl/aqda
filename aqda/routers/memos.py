@@ -4,7 +4,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from aqda.db import get_db, touch_project
-from aqda.services.document_text import codeable_text
+from aqda.services.document_text import TEXT_CONTENT_SQL, codeable_text
 
 router = APIRouter()
 
@@ -36,7 +36,8 @@ async def _validate_memo_references(db, data: MemoCreate) -> None:
     if data.document_id is not None:
         document = await (
             await db.execute(
-                "SELECT id, project_id, content, transcript, source_type FROM document WHERE id=?",
+                f"SELECT id, project_id, {TEXT_CONTENT_SQL}, transcript, source_type "
+                "FROM document WHERE id=?",
                 (data.document_id,),
             )
         ).fetchone()

@@ -2,7 +2,10 @@
 
 import aiosqlite
 import os
+import shutil
 import sqlite3
+import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -401,6 +404,76 @@ LATEST_SCHEMA_VERSION = max(MIGRATIONS)
 SCHEMA = _SCHEMA_TEMPLATE.replace("__SCHEMA_VERSION__", str(LATEST_SCHEMA_VERSION))
 
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
+# Recordings may be larger: an hour of interview as MP3 exceeds 50 MB. A recording is kept
+# inside the database, so it makes the database, its backups and every version of a shared
+# project larger by its size; once transcribed it can be made smaller or removed.
+MAX_RECORDING_BYTES = 200 * 1024 * 1024  # 200 MB
+# Free space inside the database file below this is not worth compacting for.
+COMPACT_WORTH_BYTES = 20 * 1024 * 1024
+_compacting = threading.Lock()
+
+
+# What became of an attempt to give free room in the database file back to the disk.
+COMPACTED = "compacted"          # the file is smaller now
+NOTHING_TO_COMPACT = "little"    # too little free room to be worth rewriting the file
+COMPACT_NO_DISK_SPACE = "disk"   # the disk is too full for the rewrite
+COMPACT_FAILED = "failed"        # it could not be done now (the database was in use)
+
+
+def compact_database() -> str:
+    """Give the space of deleted content back to the disk; returns what became of it.
+
+    SQLite keeps the room of deleted content inside its file for later use. After something
+    large has gone (a recording), the file is rewritten without that room. The rewrite
+    needs free disk space of about twice what the database still holds, for a moment, and
+    makes other saves wait while it runs. If it cannot run now, no data is affected: the
+    room stays inside the file, is reused for new content, and the next attempt may free it.
+    The caller tells the researcher when nothing was given back although much is free.
+    """
+    # One at a time: a second request finds the work under way and leaves it to the first.
+    if not _compacting.acquire(blocking=False):
+        return COMPACT_FAILED
+    path = _db_path()
+    connection = sqlite3.connect(path, timeout=15, isolation_level=None)
+    try:
+        page = connection.execute("PRAGMA page_size").fetchone()[0]
+        free = connection.execute("PRAGMA freelist_count").fetchone()[0] * page
+        if free < COMPACT_WORTH_BYTES:
+            return NOTHING_TO_COMPACT
+        # The rewrite makes one copy of the remaining content in a temporary file and
+        # another in the write-ahead file. On a disk without room for both it would fail
+        # halfway, and leave less room than before.
+        remaining = connection.execute("PRAGMA page_count").fetchone()[0] * page - free
+        if shutil.disk_usage(path.parent).free < 2 * remaining + 16 * 1024 * 1024:
+            return COMPACT_NO_DISK_SPACE
+        try:
+            connection.execute("VACUUM")
+        except sqlite3.Error as exc:
+            # Whatever the attempt wrote so far is taken back again.
+            _settle_write_ahead_file(connection)
+            full = "full" in str(exc).lower()
+            return COMPACT_NO_DISK_SPACE if full else COMPACT_FAILED
+        # The file itself shrinks when the rewritten pages are moved into it, which waits
+        # for requests that are reading at this moment. A few tries; otherwise SQLite does
+        # it by itself with one of the next changes.
+        _settle_write_ahead_file(connection)
+        return COMPACTED
+    except (sqlite3.Error, OSError):
+        return COMPACT_FAILED
+    finally:
+        connection.close()
+        _compacting.release()
+
+
+# Move what the write-ahead file holds into the database file and empty it.
+def _settle_write_ahead_file(connection) -> None:
+    try:
+        for _ in range(10):
+            if not connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                return
+            time.sleep(0.2)
+    except sqlite3.Error:
+        pass
 
 
 def _db_path(project_id: int | None = None) -> Path:
@@ -514,7 +587,7 @@ def create_backup(label: str = "backup") -> Path:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
     backup_path = backup_dir / f"aqda-{safe_label}-{stamp}.db"
 
-    source = sqlite3.connect(source_path)
+    source = sqlite3.connect(source_path, timeout=15)
     destination = sqlite3.connect(backup_path)
     try:
         source.backup(destination)

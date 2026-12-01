@@ -204,6 +204,8 @@ async def delete_project_permanent(project_id: int, force: bool = False):
         await db.commit()
     finally:
         await db.close()
+    # A deleted project with recordings leaves much unused room in the database file.
+    await asyncio.to_thread(db_module.compact_database)
 
 
 class SnapshotFormatError(HTTPException):
@@ -778,6 +780,7 @@ async def import_package_bytes(
     target_lineage_id: str | None = None,
     copy_label: str = "conflicting copy",
     only_if_revision: int | None = None,
+    only_if_head: str | None = None,
 ):
     """Internal import entry point used by uploads and shared-folder sync.
 
@@ -785,9 +788,10 @@ async def import_package_bytes(
     researcher imported stays a "conflicting copy", while shared-folder sync passes the
     name its copy carries in the interface, "collaborator reference".
 
-    ``only_if_revision`` (mode "replace") refuses the replacement when the local project
-    has changed since the caller looked at it, for example since it was set aside as an
-    archive copy.
+    ``only_if_revision`` and ``only_if_head`` (mode "replace") refuse the replacement when
+    the local project has changed since the caller looked at it, for example since it was
+    set aside as an archive copy. The revision tells an edit, the version (head snapshot)
+    that the project was replaced by another one of the same revision.
     """
     if mode not in {"auto", "copy", "replace"}:
         raise HTTPException(400, "Import mode must be 'auto', 'copy', or 'replace'")
@@ -859,6 +863,9 @@ async def import_package_bytes(
                             if (
                                 only_if_revision is not None
                                 and local_project["revision"] != only_if_revision
+                            ) or (
+                                only_if_head is not None
+                                and local_project["head_snapshot_id"] != only_if_head
                             ):
                                 raise HTTPException(
                                     409,
@@ -942,10 +949,13 @@ async def import_package_bytes(
             # A backup is a full copy of the database and takes a while on a large one. It
             # is taken before the write slot, so that other saves do not wait for it. It
             # holds everything as long as the projects to be replaced have not changed
-            # since, which the revision numbers remembered here tell.
+            # since, which the revision numbers and versions remembered here tell.
             early_plans, _, _ = await plan_import()
+            def state(local_project):
+                return (local_project["revision"], local_project["head_snapshot_id"])
+
             backed_up = {
-                local_project["id"]: local_project["revision"]
+                local_project["id"]: state(local_project)
                 for action, _, local_project, _ in early_plans
                 if action == "update"
             }
@@ -960,7 +970,7 @@ async def import_package_bytes(
             updated = [local_project for action, _, local_project, _ in plans if action == "update"]
             if not updated:
                 backup_path = None
-            elif any(backed_up.get(row["id"]) != row["revision"] for row in updated):
+            elif any(backed_up.get(row["id"]) != state(row) for row in updated):
                 # Something was edited in the moment between: the backup is taken again.
                 backup_path = str(await asyncio.to_thread(create_shared_update_backup, keep))
 
@@ -1053,6 +1063,9 @@ async def import_package_bytes(
             await dst.close()
         os.unlink(tmp.name)
 
+    if any(item["action"] == "update" for item in imported):
+        # A colleague's version without a recording the old one held leaves its room unused.
+        await asyncio.to_thread(db_module.compact_database)
     return {
         "imported": imported,
         "conflicts": conflicts,

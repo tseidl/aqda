@@ -16,8 +16,22 @@ Not released yet; this section collects what the next version will contain.
   by column position are not affected; the columns are empty for other documents.
 - **Downloaded Whisper models are marked** — the list of models says which ones are already
   on this computer and so work without an internet connection.
+- **Recordings up to 200 MB, and a say in what happens to them** — the limit for recordings
+  rises from 50 to 200 MB (an hour of interview as MP3 did not fit). A recording is stored
+  inside the project and makes it larger, so AQDA now shows its size and, once it is
+  transcribed, offers to **keep** it, **make it smaller** (speech quality, about 22 MB per
+  hour) or **remove** it. Removing leaves the transcript with its times and speakers, your
+  coded passages and memos untouched; playing and transcribing again are then no longer
+  possible. The space is given back to the disk right away (also after deleting documents
+  or a whole project); on a nearly full disk, where that is not possible, AQDA says so.
+  Making smaller needs the transcription extension and nothing else. See the transcription
+  guide.
 
 ### Improvements
+- **Long recordings open at once and play in Safari** — the player now fetches a recording
+  piece by piece instead of receiving it whole with the document. A document with a
+  recording opens immediately whatever its size, and jumping to a later minute works in
+  every browser. Coding and writing memos on a transcript no longer read the recording.
 - **Moving a code is saved as one change** — dragging a code used to save every affected
   code separately, which could leave the order half saved after a failure.
 - **Text files with Windows line endings** are stored with single line ends, so positions of
@@ -85,7 +99,8 @@ These came out of a second, general review of the whole application and its foll
   loading; a document's character count counted an emoji twice.
 - **Files that are not text** (for example `.ods`, `.mp4`, or an AQDA project file dropped
   among the documents) were imported as pages of unreadable characters; they are refused
-  with a hint.
+  with a hint. In an import of several files, one that cannot be saved no longer ends the
+  import; it is listed with the reason.
 - **REFI-QDA export** failed for a project that came from a file with missing values, and
   gave older browsers a file name of only ".qdpx" for a project name without Latin letters.
 - **The analysis export (.json) contained full transcripts** although it says that documents

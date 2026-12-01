@@ -8,7 +8,7 @@ import {
   FolderOpen, X,
 } from 'lucide-react';
 import {
-  projects, documents, codes, codings, memos, shared,
+  projects, documents, codes, codings, memos, shared, sharedVersionSaved,
   type Code, type Document as Doc, type Memo, type SkippedUpload,
 } from '../api';
 import { CodeTree } from '../components/CodeTree';
@@ -23,7 +23,7 @@ import { TableImportDialog } from '../components/TableImportDialog';
 import { RUN_PAUSE_PREFIX } from '../components/coderLayers';
 import { orderCodes, type CodeSort } from '../components/codeOrder';
 import { useStoredState } from '../components/storedState';
-import { keepMemoDraft } from '../components/memoDrafts';
+import { dropMemoDraftsOfProject, keepMemoDraft } from '../components/memoDrafts';
 
 type Tab = 'codes' | 'documents' | 'memos' | 'segments' | 'ai';
 
@@ -210,7 +210,10 @@ export function ProjectView() {
   const resolveConflictMut = useMutation({
     mutationFn: (choice: 'use_reference' | 'keep_current') =>
       shared.resolveConflict(projectId, choice),
-    onSuccess: (result) => {
+    onSuccess: (result, choice) => {
+      // Taking over the reference version deletes the reference copy that is open here;
+      // memo edits kept for it in this browser go with it.
+      if (choice === 'use_reference') dropMemoDraftsOfProject(projectId);
       setSelectedDocId(null);
       setSelectedCodeId(null);
       setSelectedMemoId(null);
@@ -261,6 +264,11 @@ export function ProjectView() {
       Object.entries(docVarFilters).filter(([key, value]) => offered.get(key)?.includes(value)),
     );
   }, [docVarFilters, docVarOptions]);
+  // Such a filter is forgotten once the documents are known. Kept in hiding, it would come
+  // back by itself when its value reappears, with nothing on screen to clear it before.
+  if (docsUpdatedAt > 0 && Object.keys(activeVarFilters).length < Object.keys(docVarFilters).length) {
+    setDocVarFilters(activeVarFilters);
+  }
 
   // Filtered + sorted documents
   const filteredDocs = useMemo(() => {
@@ -332,8 +340,13 @@ export function ProjectView() {
   // list loaded later shows another state of the open document (renamed, tagged, other
   // variables, a new transcript or speaker names), the document is loaded again, so that
   // nobody codes on a text that has been replaced.
+  // Each loaded list is compared once: if the reload fails (the document was deleted,
+  // AQDA was closed), asking again and again would not help.
+  const comparedListAt = useRef(0);
   useEffect(() => {
     if (!selectedDoc || docFetching || docsUpdatedAt <= docUpdatedAt) return;
+    if (comparedListAt.current === docsUpdatedAt) return;
+    comparedListAt.current = docsUpdatedAt;
     const listed = docList.find((d: Doc) => d.id === selectedDoc.id);
     if (listed && !sameListedState(listed, selectedDoc)) {
       queryClient.invalidateQueries({ queryKey: ['document', selectedDoc.id] });
@@ -693,7 +706,7 @@ export function ProjectView() {
                   ? 'bg-amber-50 text-amber-800'
                   : 'bg-green-50 text-green-700'
               }`} title={project.shared_sync_error ?? project.shared_folder}>
-                <Cloud size={14} /> {syncPausedForRun ? 'Shared · waiting for model run' : project.shared_sync_error ? 'Shared · attention' : project.revision === project.shared_last_published_revision ? 'Shared · saved' : 'Shared · saving'}
+                <Cloud size={14} /> {syncPausedForRun ? 'Shared · waiting for model run' : project.shared_sync_error ? 'Shared · attention' : sharedVersionSaved(project) ? 'Shared · saved' : 'Shared · saving'}
               </span>
               <button
                 onClick={() => {

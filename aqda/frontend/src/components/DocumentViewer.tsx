@@ -11,6 +11,8 @@ import { codeDepths, filterCodes, hasCodeNamed } from './codeOrder';
 import { TranscribeModelChoice } from './WhisperModelSelect';
 import { TranscriptionProgress } from './TranscriptionProgress';
 import { SpeakerNames, TranscriptMargin, type MarginMark } from './TranscriptMargin';
+import { RecordingKeptNote, RecordingRemovedNote, RecordingStorage } from './RecordingStorage';
+import { keepMemoDraft as keepUnsavedMemoText } from './memoDrafts';
 import { CoderLabel } from './CoderLabel';
 import { CoderVisibilityControl } from './CoderVisibilityControl';
 import { codingLayerKey, sameAnswers, useCoderLayers, useCoderName, useHiddenLayers, useModelRuns } from './coderLayers';
@@ -129,11 +131,12 @@ function rangeFromOffsets(root: HTMLElement, start: number, end: number): Range 
   return null;
 }
 
-// A picture or recording is stored inside the project as a data address. Anything else in
-// its place (possible only in a crafted project file) is not loaded: an outside address
-// would tell a stranger's server that, and when, the document was opened.
-function storedMedia(content: string | undefined, kind: 'image' | 'audio'): string | undefined {
-  return content?.startsWith(`data:${kind}/`) ? content : undefined;
+// A picture is stored inside the project as a data address. Anything else in its place
+// (possible only in a crafted project file) is not loaded: an outside address would tell a
+// stranger's server that, and when, the document was opened. A recording's audio never
+// comes with the document; the player gets it from AQDA itself (`docsApi.recordingUrl`).
+function storedPicture(content: string | undefined): string | undefined {
+  return content?.startsWith('data:image/') ? content : undefined;
 }
 
 // Focus a popup field without scrolling the document to it (a stable ref callback, so it
@@ -302,6 +305,13 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
   // and the Whisper model picked for it (null: the one from Settings).
   const [speakerCount, setSpeakerCount] = useState(1);
   const [chosenModel, setChosenModel] = useState<string | null>(null);
+  // Whether the box about keeping, shrinking or removing the recording is open. It opens
+  // by itself when a transcription made in this window is finished.
+  const [storageOpen, setStorageOpen] = useState(false);
+  // While the recording is being made smaller or removed, it is not transcribed again.
+  const [storageBusy, setStorageBusy] = useState(false);
+  // A removal made here could not give its space back to the disk (it is nearly full).
+  const [spaceStillHeld, setSpaceStillHeld] = useState(false);
   // These choices and the question belong to one recording; opening another document
   // withdraws them. A transcription that is still running reports back only to its own.
   const shownDocId = useRef(doc.id);
@@ -311,6 +321,9 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
     setTranscribeError(null);
     setSpeakerCount(1);
     setChosenModel(null);
+    setStorageOpen(false);
+    setStorageBusy(false);
+    setSpaceStillHeld(false);
   }, [doc.id]);
   // An installation without the library for speaker turns transcribes without them.
   const { data: whisperStatus } = useQuery({
@@ -347,7 +360,11 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
         speakers: canMarkSpeakers && speakerCount >= 2 ? speakerCount : 0,
         model: chosenModel ?? undefined,
       });
-      if (shownDocId.current === id) setRedoImpact(null);
+      if (shownDocId.current === id) {
+        setRedoImpact(null);
+        // Now that there is a transcript, say what keeping the recording means.
+        setStorageOpen(true);
+      }
       queryClient.invalidateQueries({ queryKey: ['document', id] });
       queryClient.invalidateQueries({ queryKey: ['documents', projectId] });
       if (replace) {
@@ -664,6 +681,36 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
     setAcceptError(null);
   }, [doc.id]);
 
+  // The same document can get another text while it is open: a recording is transcribed
+  // again in another window. A selection, its popup and the window of a passage's codes
+  // hold positions in the old text, so they close; a memo saved from them would land on
+  // other words.
+  useEffect(() => () => {
+    // A memo being typed on such a passage has no passage any more. Its text is kept for
+    // copying in the Memos tab. (Checked a moment later, when it is known whether the
+    // same document is still shown: on a switch of documents the memo was saved already.)
+    const { memoDraft: draft } = popupState.current;
+    const [id, projectId] = [doc.id, doc.project_id];
+    if (draft && (draft.title.trim() || draft.content.trim())) {
+      setTimeout(() => {
+        if (!mounted.current || shownDocId.current !== id) return;
+        keepUnsavedMemoText({
+          key: `unsaved-passage-memo:${Date.now()}`, projectId, title: draft.title, content: draft.content,
+        });
+      }, 0);
+    }
+    setSelection(null);
+    setMemoDraft(null);
+    setShowNewCodeInput(false);
+    setPendingCode(null);
+    setClickedCoding(null);
+  }, [codeableText, doc.id, doc.project_id]);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+
   // A press that began in a popup can end outside the text area, where nothing takes the
   // mark back; without this the next selection in the text would be ignored.
   useEffect(() => {
@@ -883,7 +930,7 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
   const marginWrapRef = useRef<HTMLDivElement>(null);
   const [marginMarks, setMarginMarks] = useState<MarginMark[]>([]);
   const transcriptInfo = doc.source_type === 'audio' && doc.transcript ? (doc.transcript_info ?? null) : null;
-  const hasMargin = (transcriptInfo?.paragraphs.length ?? 0) > 0;
+  const hasMargin = (transcriptInfo?.paragraphs?.length ?? 0) > 0;
   useLayoutEffect(() => {
     const root = textContentRef.current;
     const wrap = marginWrapRef.current;
@@ -914,12 +961,26 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
     return () => observer.disconnect();
   }, [transcriptInfo, hasMargin, offsetIndex, renderedContent, docFontSize]);
 
+  // Whether the project still holds the recording's audio (it can be removed once there is
+  // a transcript), and how long the recording is as far as the transcript tells.
+  const hasRecording = doc.source_type === 'audio' && (doc.recording_bytes ?? 0) > 0;
+  const recordingSeconds = transcriptInfo?.paragraphs?.reduce((latest, p) => Math.max(latest, p.t1), 0) ?? 0;
+
   // Play the recording from a paragraph's start.
   const playFrom = useCallback((seconds: number) => {
     const audio = audioRef.current;
     if (!audio) return;
-    audio.currentTime = seconds;
-    void audio.play();
+    const start = () => {
+      audio.currentTime = seconds;
+      void audio.play();
+    };
+    // Before the player knows the recording's length, some browsers ignore or refuse a
+    // jump; it is made as soon as that is known.
+    if (audio.readyState >= 1) start();
+    else {
+      audio.addEventListener('loadedmetadata', start, { once: true });
+      audio.load();
+    }
   }, []);
 
   // The codeable text with coding highlights; shared by text, PDF, and audio transcripts.
@@ -989,6 +1050,9 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
     codings: clickedCoding.codings.flatMap((clicked) => codings.filter((c) => c.id === clicked.id)),
     memos: clickedCoding.memos.flatMap((clicked) => passageMemos.filter((m) => m.id === clicked.id)),
   };
+  // Closed for good, so that it does not come back by itself when a hidden coder is shown
+  // again.
+  if (clickedNow && clickedNow.codings.length + clickedNow.memos.length === 0) setClickedCoding(null);
 
   return (
     <div className="h-full flex flex-col">
@@ -1245,7 +1309,7 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
         {doc.source_type === 'image' ? (
           <div className="p-6 flex items-center justify-center">
             <img
-              src={storedMedia(doc.content, 'image')}
+              src={storedPicture(doc.content)}
               alt={doc.name}
               className="max-w-full max-h-[80vh] object-contain rounded shadow-sm"
             />
@@ -1254,9 +1318,24 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
           <div>
             {/* Audio player; it stays in view while the transcript scrolls */}
             <div className="sticky top-0 z-30 px-4 pt-4 pb-2 bg-white">
-              <audio ref={audioRef} controls className="w-full" src={storedMedia(doc.content, 'audio')}>
-                Your browser does not support the audio element.
-              </audio>
+              {hasRecording ? (
+                <audio
+                  ref={audioRef}
+                  controls
+                  preload="metadata"
+                  className="w-full"
+                  src={docsApi.recordingUrl(doc.id, doc.recording_bytes ?? 0)}
+                >
+                  Your browser does not support the audio element.
+                </audio>
+              ) : (
+                <RecordingRemovedNote
+                  removedOn={doc.transcript_info?.recording?.removed_on}
+                  bytes={doc.transcript_info?.recording?.bytes}
+                  hasTranscript={!!doc.transcript}
+                  spaceStillHeld={spaceStillHeld}
+                />
+              )}
             </div>
             <div className="px-4 pb-3 border-b border-gray-200 bg-white">
               {transcribing && (
@@ -1264,7 +1343,7 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
                   <TranscriptionProgress state={transcription} onStop={stopTranscription} />
                 </div>
               )}
-              {!doc.transcript && !transcribing && (
+              {!doc.transcript && !transcribing && hasRecording && (
                 <div className="mt-1">
                   <TranscribeModelChoice disabled={transcribing} model={chosenModel} onModelChange={setChosenModel} speakers={speakerCount} onSpeakersChange={setSpeakerCount} />
                   <button
@@ -1278,6 +1357,7 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
                   <p className="text-xs text-gray-400 text-center mt-2">
                     Converts speech to text on this computer. The transcript appears below the player.
                   </p>
+                  {hasRecording && <RecordingKeptNote bytes={doc.recording_bytes ?? 0} />}
                   {transcribeError && (
                     <div className="mt-2 p-2 bg-red-50 border border-red-100 rounded text-xs text-red-600">
                       {transcribeError}
@@ -1289,13 +1369,16 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
               {doc.transcript && !redoImpact && !transcribing && (
                 <div>
                   <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-                    <button
-                      onClick={askTranscribeAgain}
-                      className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-gray-700 bg-white border border-gray-300 rounded-md hover:bg-gray-50 hover:border-gray-400"
-                      title="Make a new transcript, for example with a larger Whisper model or with speakers"
-                    >
-                      <RotateCcw size={12} /> Transcribe again…
-                    </button>
+                    {hasRecording && (
+                      <button
+                        onClick={askTranscribeAgain}
+                        disabled={storageBusy}
+                        className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-gray-700 bg-white border border-gray-300 rounded-md hover:bg-gray-50 hover:border-gray-400 disabled:opacity-50"
+                        title="Make a new transcript, for example with a larger Whisper model or with speakers"
+                      >
+                        <RotateCcw size={12} /> Transcribe again…
+                      </button>
+                    )}
                     {transcriptInfo && transcriptInfo.speakers.length > 0 && (
                       <SpeakerNames
                         key={doc.id}
@@ -1308,9 +1391,26 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
                     )}
                   </div>
                   {transcribeError && <p className="mt-1 text-xs text-red-600">{transcribeError}</p>}
+                  {hasRecording && (
+                    <RecordingStorage
+                      // A fresh box each time it is opened: no note from an earlier visit.
+                      key={`${doc.id}:${storageOpen}`}
+                      onBusyChange={setStorageBusy}
+                      onRemoved={setSpaceStillHeld}
+                      doc={doc}
+                      seconds={recordingSeconds}
+                      canCompress={whisperStatus?.compression === true}
+                      opened={storageOpen}
+                      onOpenedChange={setStorageOpen}
+                      onChanged={() => {
+                        queryClient.invalidateQueries({ queryKey: ['document', doc.id] });
+                        queryClient.invalidateQueries({ queryKey: ['documents', doc.project_id] });
+                      }}
+                    />
+                  )}
                 </div>
               )}
-              {doc.transcript && redoImpact && !transcribing && (
+              {doc.transcript && redoImpact && !transcribing && hasRecording && (
                 <div className="mt-3 p-3 border border-amber-200 bg-amber-50/60 rounded-md" data-transcribe-again>
                   <p className="text-sm font-medium text-gray-800 mb-2">Transcribe again</p>
                   <TranscribeModelChoice disabled={transcribing} model={chosenModel} onModelChange={setChosenModel} speakers={speakerCount} onSpeakersChange={setSpeakerCount} />
@@ -1361,7 +1461,7 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
             {/* Transcript (codeable text), with times and speakers beside it where known */}
             {doc.transcript && (hasMargin ? (
               <div ref={marginWrapRef} className="relative max-w-4xl mx-auto">
-                <TranscriptMargin marks={marginMarks} onPlay={playFrom} />
+                <TranscriptMargin marks={marginMarks} onPlay={hasRecording ? playFrom : undefined} />
                 {textBody}
               </div>
             ) : textBody)}

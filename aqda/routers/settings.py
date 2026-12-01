@@ -10,6 +10,7 @@ from pydantic import BaseModel
 import httpx
 
 from aqda.db import get_db, DATA_DIR
+from aqda.services.recordings import compression_available
 from aqda.services.transcription import WHISPER_MODELS, speaker_labels_installed
 
 router = APIRouter()
@@ -130,6 +131,8 @@ async def whisper_models():
         # Speaker turns need one more library; older installations of the extension lack it.
         "speaker_labels": usable is not None
         and await asyncio.to_thread(speaker_labels_installed),
+        # Making a recording smaller uses the audio library that comes with the extension.
+        "compression": await asyncio.to_thread(compression_available),
     }
 
 

@@ -25,6 +25,13 @@ async function request<T>(path: string, opts?: RequestInit): Promise<T> {
 }
 
 // --- Types ---
+/** Whether the shared folder holds this project's current version from this computer. The
+ *  revision number alone does not say so: a project replaced by another version of the same
+ *  revision still has to be written there. */
+export const sharedVersionSaved = (project: Project): boolean =>
+  project.revision === project.shared_last_published_revision
+  && !!project.head_snapshot_id && project.head_snapshot_id === project.shared_last_snapshot_id;
+
 export interface Project {
   id: number;
   name: string;
@@ -136,13 +143,19 @@ export interface TranscriptInfo {
   model: string;
   speakers: string[];
   paragraphs: TranscriptParagraph[];
+  /** Set once the recording's audio was removed from the project: when, and how large it was. */
+  recording?: { removed_on: string; bytes: number };
 }
 
 export interface Document {
   id: number;
   project_id: number;
   name: string;
+  /** The text, or a picture as a data address. Empty for a recording: its audio is played
+   *  from `/documents/{id}/recording`. */
   content?: string;
+  /** For a recording: the size of its audio in the project; 0 once it was removed. */
+  recording_bytes?: number;
   source_type: string;
   transcript?: string | null;
   transcript_info?: TranscriptInfo | null;
@@ -613,6 +626,16 @@ export const documents = {
   /** Name the speakers of a transcript; the text and the codings on it do not change. */
   renameSpeakers: (id: number, names: string[]) =>
     request<Document>(`/documents/${id}/transcript-speakers`, { method: 'PUT', body: JSON.stringify({ names }) }),
+  /** Where the player gets a recording's audio; `version` changes when the audio does. */
+  recordingUrl: (id: number, version: number) => `${BASE}/documents/${id}/recording?v=${version}`,
+  /** Save a recording again in speech quality; `changed` is false if that would save little. */
+  compressRecording: (id: number) =>
+    request<{ changed: boolean; before_bytes: number; recording_bytes: number; space_still_held?: boolean }>(
+      `/documents/${id}/recording/compress`, { method: 'POST' },
+    ),
+  /** Remove a transcribed recording's audio from the project; the transcript stays. */
+  removeRecording: (id: number) =>
+    request<Document & { space_still_held?: boolean }>(`/documents/${id}/recording`, { method: 'DELETE' }),
   /** What transcribing again would remove (codings) and unlink (passage memos). */
   transcribeImpact: (id: number) =>
     request<{ has_transcript: boolean; coding_count: number; trashed_coding_count: number; memo_count: number }>(`/documents/${id}/transcribe-impact`),
@@ -724,7 +747,7 @@ export const settings = {
   ollamaLoaded: () => request<{ models: LoadedModel[] }>('/settings/ollama/loaded'),
   ollamaStart: () => request<{ started: boolean; message: string }>('/settings/ollama/start', { method: 'POST' }),
   /** Whether audio transcription is installed, and which Whisper models it can use. */
-  whisper: () => request<{ installed: boolean; models: string[]; downloaded: string[]; speaker_labels: boolean }>('/settings/whisper'),
+  whisper: () => request<{ installed: boolean; models: string[]; downloaded: string[]; speaker_labels: boolean; compression: boolean }>('/settings/whisper'),
   dataDir: () => request<{ path: string; db_file: string }>('/settings/data-dir'),
 };
 
