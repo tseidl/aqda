@@ -241,8 +241,11 @@ async def test_same_origin_writes_follow_the_chosen_port(monkeypatch):
         )
     assert same_origin.status_code == 404
     assert other_port.status_code == 403
-    # The development server's origin counts only when AQDA runs for development.
+    # The development server's origin counts only when AQDA runs for development, and the
+    # refusal tells a developer how to start it that way.
     assert dev_server.status_code == 403
+    assert "AQDA_DEV=1" in dev_server.json()["detail"]
+    assert other_port.json()["detail"] == "Cross-site requests to AQDA are not allowed"
     assert https_origin.status_code == 403
 
 
@@ -607,3 +610,28 @@ async def test_exports_tolerate_missing_values_and_non_latin_names(tmp_path, use
     assert (await export.export_codebook(project["id"])).status_code == 200
     assert 'filename="Study.qdpx"' in export._download_headers("Study.qdpx")["Content-Disposition"]
     assert 'filename="aqda-export"' in export._download_headers("研究")["Content-Disposition"]
+
+
+# "Delete permanently" in a Trash list that is out of date: the project was restored in
+# another window and worked on. It stays, whatever the request says.
+@pytest.mark.asyncio
+async def test_a_restored_project_is_not_deleted_for_good(tmp_path, use_data_dir):
+    from fastapi import HTTPException
+
+    from aqda.routers import projects
+
+    use_data_dir(tmp_path / "data")
+    await db_module.init_db()
+    project = (await projects.create_project(projects.ProjectCreate(name="Thesis")))["id"]
+    await projects.delete_project(project)
+    await projects.restore_project(project)
+    for force in (False, True):
+        with pytest.raises(HTTPException) as refused:
+            await projects.delete_project_permanent(project, force=force)
+        assert refused.value.status_code == 400 and "restored" in refused.value.detail
+    assert (await projects.get_project(project))["name"] == "Thesis"
+
+    await projects.delete_project(project)
+    await projects.delete_project_permanent(project)
+    with pytest.raises(HTTPException):
+        await projects.get_project(project)

@@ -157,6 +157,9 @@ export function ProjectList() {
         }
       } else {
         alert(`The project could not be deleted. ${reason}`);
+        // The list may be out of date (the project restored in another window).
+        queryClient.invalidateQueries({ queryKey: ['projects'] });
+        queryClient.invalidateQueries({ queryKey: ['projects-trash'] });
       }
     },
   });

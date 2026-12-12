@@ -259,6 +259,48 @@ def test_tab_separated_files_with_awkward_quotation_marks():
     assert [row[0] for row in rows] == ["1", "2", "3"]
 
 
+# A properly quoted tab-separated file may hold a cell with both a tab and a line break (an
+# answer pasted from elsewhere, quoted by the spreadsheet program as the format asks). Its
+# lines are pieces of one cell, not rows of the table, and it stays one cell.
+def test_a_quoted_cell_with_a_tab_and_a_line_break_stays_one_cell():
+    from aqda.routers.documents import _decode_text_bytes
+    from aqda.services.tables import read_table
+
+    quoted = (
+        'id\ttext\tgroup\n'
+        '1\t"Line one\tpasted\nline two"\tA\n'
+        '2\t"She said ""no""\tand left\r\n\r\nLater she came back"\tB\n'
+        '3\tplain\tA\n'
+    )
+    headers, rows, _ = read_table("answers.tsv", quoted.encode(), _decode_text_bytes)
+    assert headers == ["id", "text", "group"]
+    assert [row[0] for row in rows] == ["1", "2", "3"]
+    assert rows[0][1] == "Line one\tpasted\nline two" and rows[0][2] == "A"
+    assert rows[1][1].startswith('She said "no"\tand left') and rows[1][2] == "B"
+
+    # The same in a tab-separated file named .csv.
+    _, rows, _ = read_table("answers.csv", quoted.encode(), _decode_text_bytes)
+    assert [row[0] for row in rows] == ["1", "2", "3"]
+
+    # Without quoting, a stray mark that runs to the end of the file swallows the rows after
+    # it, also in a table where a line lacks its last cell: those are read as rows.
+    stray = 'id\ttext\tgroup\n1\tfine\tA\n2\t"Well\tB\n3\tthird\n4\tfourth\tB\n'
+    _, rows, _ = read_table("stray.tsv", stray.encode(), _decode_text_bytes)
+    assert [row[0] for row in rows] == ["1", "2", "3", "4"] and rows[1][1] == '"Well'
+    assert rows[2] == ["3", "third", ""]
+
+    # A pasted dialogue with a tab after each speaker happens to look like rows of the
+    # table. Another cell of the file shows that it uses quoting, so it stays one cell.
+    dialogue = 'id\ttext\tgroup\n1\t"Q:\tWhy?\nA:\tTime."\tA\n2\t"several\nlines"\tB\n'
+    _, rows, _ = read_table("dialogue.tsv", dialogue.encode(), _decode_text_bytes)
+    assert len(rows) == 2 and rows[0][1] == "Q:\tWhy?\nA:\tTime." and rows[1][2] == "B"
+
+    # The usual number of cells is taken from the ordinary rows, not from the cell in doubt.
+    pieces = 'id\ttext\tgroup\n1\t"first\nA:\tsecond\nlast"\tA\n2\tordinary\tB\n'
+    _, rows, _ = read_table("pieces.tsv", pieces.encode(), _decode_text_bytes)
+    assert len(rows) == 2 and rows[0][1] == "first\nA:\tsecond\nlast"
+
+
 # An empty spreadsheet file (a cloud placeholder that is not downloaded) gets the same hint
 # as other empty files.
 @pytest.mark.asyncio

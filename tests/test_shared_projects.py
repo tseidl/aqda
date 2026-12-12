@@ -819,6 +819,126 @@ async def test_use_reference_refuses_when_the_project_changed_meanwhile(
     assert (await project_row(resolved["archived_project_id"]))["description"] == "Late edit"
 
 
+# A researcher who took a colleague's version gave their own one up. That version still
+# lies in the shared folder if the step that follows could not write there (the folder away
+# for a moment). The next sync must not bring it back as a "collaborator reference": it is
+# no colleague's work, and the decision about it has been made.
+@pytest.mark.asyncio
+async def test_a_version_given_up_does_not_come_back_as_a_reference(
+    tmp_path, use_data_dir, monkeypatch
+):
+    shared_root = tmp_path / "Drive"
+    alice_data = use_data_dir(tmp_path / "alice")
+    await db_module.init_db()
+    await set_shared_root(str(shared_root))
+    alice = await projects.create_project(projects.ProjectCreate(name="Study"))
+    folder = Path((await share_project(alice["id"]))["folder"])
+    bob_data = use_data_dir(tmp_path / "bob")
+    await db_module.init_db()
+    await set_shared_root(str(shared_root))
+    bob = (await open_shared_project(str(folder)))["project_id"]
+
+    use_data_dir(alice_data)
+    await projects.update_project(alice["id"], projects.ProjectUpdate(description="Alice"))
+    await sync_project(alice["id"])
+    use_data_dir(bob_data)
+    await projects.update_project(bob, projects.ProjectUpdate(description="Bob"))
+    assert len((await sync_project(bob))["conflicts"]) == 1
+    given_up = (await project_row(bob))["head_snapshot_id"]
+    mirror = next(row for row in await project_rows() if row["id"] != bob)
+
+    # Bob takes Alice's version; writing it to the folder fails this once.
+    real_publish = shared_service._publish_project
+
+    async def folder_away(*args, **kwargs):
+        raise OSError("The folder is away")
+
+    monkeypatch.setattr(shared_service, "_publish_project", folder_away)
+    with pytest.raises(OSError):
+        await resolve_conflict_copy(mirror["id"], "use_reference")
+    monkeypatch.setattr(shared_service, "_publish_project", real_publish)
+    assert (await project_row(bob))["description"] == "Alice"
+    # Bob's own file in the folder still holds the version he gave up.
+    heads = {info.head_snapshot_id for info in await shared_service._snapshot_infos(folder)}
+    assert given_up in heads
+    count = await project_count()   # the project and the archive of the given-up version
+
+    for _ in range(2):
+        result = await sync_project(bob)
+        assert result["conflicts"] == []
+        assert await project_count() == count
+        assert (await project_row(bob))["shared_sync_error"] is None
+    # The pass also wrote Bob's current version over the one he gave up.
+    heads = {info.head_snapshot_id for info in await shared_service._snapshot_infos(folder)}
+    assert given_up not in heads
+
+
+
+# Three researchers. Ben takes Cara's version over Alice's, which he had. For Ben, Alice's
+# version is decided and does not come back while her file still holds it; what she builds
+# on it later is new work and arrives. Cara never saw Alice's version: Ben's decision
+# travels in the history of his file, but it is not hers, and she is shown Alice's work.
+@pytest.mark.asyncio
+async def test_only_the_researcher_who_gave_a_version_up_stops_seeing_it(tmp_path, use_data_dir):
+    shared_root = tmp_path / "Drive"
+    data = {}
+    ids = {}
+    data["alice"] = use_data_dir(tmp_path / "alice")
+    await db_module.init_db()
+    await set_shared_root(str(shared_root))
+    ids["alice"] = (await projects.create_project(projects.ProjectCreate(name="Study")))["id"]
+    folder = Path((await share_project(ids["alice"]))["folder"])
+    for name in ("ben", "cara"):
+        data[name] = use_data_dir(tmp_path / name)
+        await db_module.init_db()
+        await set_shared_root(str(shared_root))
+        ids[name] = (await open_shared_project(str(folder)))["project_id"]
+
+    async def edit(name: str, text: str) -> None:
+        use_data_dir(data[name])
+        await projects.update_project(ids[name], projects.ProjectUpdate(description=text))
+
+    async def sync(name: str) -> dict:
+        use_data_dir(data[name])
+        return await sync_project(ids[name])
+
+    # Alice's version reaches Ben. Cara works without a connection and writes hers later.
+    await edit("alice", "Alice")
+    await sync("alice")
+    assert (await sync("ben"))["imported"]
+    await edit("cara", "Cara")
+    await shared_service._publish_project(ids["cara"], force=True)
+
+    # Ben is shown Cara's version, takes it, and goes on from there.
+    assert len((await sync("ben"))["conflicts"]) == 1
+    mirror = next(row for row in await project_rows() if row["id"] != ids["ben"])
+    await resolve_conflict_copy(mirror["id"], "use_reference")
+    await edit("ben", "Ben after Cara")
+    count = await project_count()
+    for _ in range(2):
+        # Alice's file still holds the version Ben gave up: no reference of it for him.
+        assert (await sync("ben"))["conflicts"] == []
+        assert await project_count() == count
+
+    # Cara gets Ben's version, whose history names Alice's, and is still shown Alice's work.
+    result = await sync("cara")
+    assert [item["action"] for item in result["imported"]] == ["update"]
+    assert len(result["conflicts"]) == 1
+    use_data_dir(data["cara"])
+    assert (await project_row(ids["cara"]))["description"] == "Ben after Cara"
+    reference = next(row for row in await project_rows() if row["id"] != ids["cara"])
+    assert reference["description"] == "Alice"
+
+    # Alice goes on with her version. That is new work, and Ben is shown it, once.
+    await edit("alice", "Alice, later")
+    await sync("alice")
+    result = await sync("ben")
+    assert len(result["conflicts"]) == 1
+    assert await project_count() == count + 1
+    assert (await sync("ben"))["conflicts"] == []
+    assert await project_count() == count + 1
+
+
 # Closing AQDA syncs first and says which shared projects did not reach their folder.
 @pytest.mark.asyncio
 async def test_closing_reports_shared_projects_that_were_not_synced(tmp_path, use_data_dir):
@@ -844,7 +964,34 @@ async def test_closing_reports_shared_projects_that_were_not_synced(tmp_path, us
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(uvicorn_server=server)))
     answer = await system.shutdown_aqda(request)
     assert answer["closing"] is True
-    assert answer["not_synced"] == ["Missed"]
+    assert answer["not_synced"] == ["Missed"] and answer["sync_checked"] is True
+    await asyncio.sleep(0.3)
+    assert server.should_exit is True
+
+
+# AQDA closes even when it cannot read which shared projects reached their folder (the
+# database busy or unreadable at that moment), and says that it could not check.
+@pytest.mark.asyncio
+async def test_closing_does_not_depend_on_the_check_of_shared_projects(
+    tmp_path, use_data_dir, monkeypatch
+):
+    import sqlite3
+    from types import SimpleNamespace
+
+    from aqda.routers import system
+
+    use_data_dir(tmp_path / "data")
+    await db_module.init_db()
+
+    async def unreadable():
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(system, "unpublished_shared_projects", unreadable)
+    server = SimpleNamespace(should_exit=False)
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(uvicorn_server=server)))
+    answer = await system.shutdown_aqda(request)
+    assert answer["closing"] is True
+    assert answer["not_synced"] == [] and answer["sync_checked"] is False
     await asyncio.sleep(0.3)
     assert server.should_exit is True
 

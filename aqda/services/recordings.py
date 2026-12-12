@@ -139,9 +139,6 @@ def compress_recording(data: bytes) -> bytes:
 
 # Bytes of sound handed to the browser in one piece.
 PIECE_BYTES = 3 * 1024 * 1024
-# From Python 3.11, SQLite reads any stretch of a stored value directly. Older versions
-# take the stretch with a query, which loads the value first: slower, same result.
-DIRECT_READS = hasattr(sqlite3.Connection, "blobopen")
 
 
 class StoredRecording:
@@ -178,16 +175,12 @@ class StoredRecording:
         ).fetchone()
         if not row or row[0] != "audio":
             return
-        if DIRECT_READS:
-            self._blob = self._connection.blobopen(
-                "document", "content", self._document_id, readonly=True
-            )
-            stored = len(self._blob)
-        else:
-            stored = self._connection.execute(
-                "SELECT length(CAST(content AS BLOB)) FROM document WHERE id=?",
-                (self._document_id,),
-            ).fetchone()[0] or 0
+        # SQLite reads any stretch of the stored value directly, without loading the rest
+        # (Python 3.11 and newer, which AQDA requires for this).
+        self._blob = self._connection.blobopen(
+            "document", "content", self._document_id, readonly=True
+        )
+        stored = len(self._blob)
         header = _stored_header(self._characters(0, min(stored, 100)))
         if header is None:
             return
@@ -199,16 +192,10 @@ class StoredRecording:
 
     # `count` characters of the stored content, starting at `offset`.
     def _characters(self, offset: int, count: int) -> bytes:
-        if count <= 0:
+        if count <= 0 or self._blob is None:
             return b""
-        if self._blob is not None:
-            self._blob.seek(offset)
-            return self._blob.read(count)
-        row = self._connection.execute(
-            "SELECT substr(CAST(content AS BLOB), ?, ?) FROM document WHERE id=?",
-            (offset + 1, count, self._document_id),
-        ).fetchone()
-        return bytes(row[0]) if row and row[0] is not None else b""
+        self._blob.seek(offset)
+        return self._blob.read(count)
 
     def read(self, start: int, count: int) -> bytes:
         """``count`` bytes of sound from byte ``start`` (fewer at the end, none if damaged)."""

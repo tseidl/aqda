@@ -11,9 +11,9 @@ function megabytes(bytes: number): string {
 
 /** Said when a recording got smaller or went, but its space is not back on the disk. */
 export const SPACE_STILL_HELD =
-  'The space is not back on your disk yet: AQDA could not rewrite its database file, most likely because the '
-  + 'disk is nearly full. Nothing is lost. AQDA uses the space for whatever you add next, and tries again the '
-  + 'next time something large is removed.';
+  'The space is not back on your disk yet: AQDA could not shrink its database file just now, because it was busy '
+  + 'with other work or the disk is nearly full. Nothing is lost. AQDA uses the space for whatever you add next, '
+  + 'and tries again the next time something large is removed or AQDA is started.';
 
 // "Make smaller" re-encodes at 48 kbit/s, that is 6,000 bytes for every second of sound.
 const SMALLER_BYTES_PER_SECOND = 6000;

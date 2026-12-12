@@ -189,6 +189,10 @@ async def reorder_codes(data: CodeOrder):
 async def update_code(code_id: int, data: CodeUpdate):
     db = await get_db()
     try:
+        # The write slot first: the check against a circular hierarchy and the change belong
+        # together. Two windows that each move one code under the other would otherwise both
+        # pass the check and leave two codes that hang on each other and on nothing else.
+        await db.execute("BEGIN IMMEDIATE")
         current = await (
             await db.execute("SELECT * FROM code WHERE id=?", (code_id,))
         ).fetchone()

@@ -186,13 +186,24 @@ async def delete_project_permanent(project_id: int, force: bool = False):
     ``force`` deletes a shared project even when its collaboration folder is unreachable
     and this computer's snapshot therefore cannot be removed from it.
     """
+    # Only a project that is in the Trash is deleted for good. The Trash list of another
+    # window may be out of date: the project restored since, and worked on, must not go
+    # because of a click on what that window still shows. `force` does not change this.
+    restored = (
+        "This project is no longer in the Trash (it was restored in the meantime), so it "
+        "was not deleted."
+    )
     db = await get_db()
     try:
         project = await (
-            await db.execute("SELECT shared_folder FROM project WHERE id=?", (project_id,))
+            await db.execute(
+                "SELECT shared_folder, deleted_at FROM project WHERE id=?", (project_id,)
+            )
         ).fetchone()
     finally:
         await db.close()
+    if project and project["deleted_at"] is None:
+        raise HTTPException(400, restored)
     if project and project["shared_folder"]:
         from aqda.services.shared_projects import unlink_shared_project
 
@@ -200,8 +211,17 @@ async def delete_project_permanent(project_id: int, force: bool = False):
 
     db = await get_db()
     try:
-        await db.execute("DELETE FROM project WHERE id=?", (project_id,))
+        # Asked again in the deleting statement itself: restored in this very moment, it stays.
+        cursor = await db.execute(
+            "DELETE FROM project WHERE id=? AND deleted_at IS NOT NULL", (project_id,)
+        )
         await db.commit()
+        if project and cursor.rowcount == 0:
+            still_there = await (
+                await db.execute("SELECT 1 FROM project WHERE id=?", (project_id,))
+            ).fetchone()
+            if still_there:
+                raise HTTPException(400, restored)
     finally:
         await db.close()
     # A deleted project with recordings leaves much unused room in the database file.
@@ -334,6 +354,53 @@ def _incoming_ancestor_ids(head_snapshot_id: str | None, snapshots: list[dict]) 
     return ancestors
 
 
+# The versions a project knows, and which of them its current version descends from.
+# A project that took over a colleague's version in a conflict still holds the snapshots of
+# the version it gave up: those are known but not on the line to the current one.
+# Projects without a recorded current version (from older AQDA) count every known version
+# as their line. Returns (all known rows by snapshot ID, the IDs on the line).
+async def _known_versions(dst, local_project) -> tuple[dict, set[str]]:
+    cursor = await dst.execute(
+        "SELECT snapshot_id, parent_snapshot_id, revision FROM project_snapshot "
+        "WHERE project_id=?",
+        (local_project["id"],),
+    )
+    rows = {row["snapshot_id"]: row for row in await cursor.fetchall()}
+    head = _value(local_project, "head_snapshot_id")
+    if head not in rows:
+        return rows, set(rows)
+    lineage: set[str] = set()
+    current = head
+    while current in rows and current not in lineage:
+        lineage.add(current)
+        current = rows[current]["parent_snapshot_id"]
+    return rows, lineage
+
+
+async def _note_given_up_versions(dst, local_project, incoming_head, snapshots) -> None:
+    """Remember the versions a project gives up when another version replaces it.
+
+    Called in the step that replaces the project. The versions the project has held so far
+    and that the incoming one does not build on are the researcher's own, set aside by this
+    decision (and kept as a copy by the caller where that matters). A file in the shared
+    folder may still hold one of them: this computer's own file until the next version is
+    written, or the file of a colleague who has not moved on. The sync leaves those alone
+    (`shared_ignored_head`) instead of offering the researcher's discarded version again
+    as a colleague's concurrent work. Only what this project itself held is noted, never
+    what merely arrives in an incoming file's history: someone else's decision against a
+    version says nothing about whether this researcher has seen it. Work that a colleague
+    builds on a given-up version is new and arrives as a concurrent version.
+    """
+    rows, line = await _known_versions(dst, local_project)
+    if _value(local_project, "head_snapshot_id") not in rows:
+        return  # no recorded current version (older AQDA): nothing certain to note
+    for snapshot_id in line - _incoming_ancestor_ids(incoming_head, snapshots):
+        await dst.execute(
+            "INSERT OR IGNORE INTO shared_ignored_head (project_id, snapshot_id) VALUES (?, ?)",
+            (local_project["id"], snapshot_id),
+        )
+
+
 async def _classify_same_lineage(
     dst,
     local_project,
@@ -345,25 +412,12 @@ async def _classify_same_lineage(
     if not incoming_head:
         return "conflict"
 
-    cursor = await dst.execute(
-        "SELECT snapshot_id, parent_snapshot_id, revision FROM project_snapshot "
-        "WHERE project_id=?",
-        (local_project["id"],),
-    )
-    rows = {row["snapshot_id"]: row for row in await cursor.fetchall()}
-    # Only the versions this project descends from count. A project that took over a
-    # colleague's version in a conflict still holds the snapshots of the version it gave up;
-    # a later version built on those is a conflict with the current one, not an update.
-    # Projects without a recorded current version (from older AQDA) keep the old comparison.
-    head = _value(local_project, "head_snapshot_id")
-    if head in rows:
-        lineage: set[str] = set()
-        current = head
-        while current in rows and current not in lineage:
-            lineage.add(current)
-            current = rows[current]["parent_snapshot_id"]
-    else:
-        lineage = set(rows)
+    # Only the versions this project descends from count: a later version built on a
+    # given-up one is a conflict with the current one, not an update. So is the given-up
+    # version itself when it is imported by hand, which lets the researcher go back to it.
+    # The shared-folder sync does not ask about it again: replacing a project notes the
+    # versions it gave up (`_note_given_up_versions`).
+    rows, lineage = await _known_versions(dst, local_project)
     local_snapshots = {snapshot_id: rows[snapshot_id]["revision"] for snapshot_id in lineage}
 
     if incoming_head in local_snapshots:
@@ -981,6 +1035,7 @@ async def import_package_bytes(
 
                 if action == "update":
                     project_id = local_project["id"]
+                    await _note_given_up_versions(dst, local_project, incoming_head, snapshots)
                     kept_embeddings = await _set_embeddings_aside(dst, project_id)
                     await _delete_project_contents(dst, project_id)
                     await dst.execute(

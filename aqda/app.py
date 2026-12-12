@@ -78,23 +78,39 @@ def _split_host_header(value: str) -> tuple[str, int | None] | None:
     return (host, None) if ":" not in host else None
 
 
+# The port of a local http origin such as "http://localhost:5173"; None for anything else.
+def _local_origin_port(origin: str) -> int | None:
+    try:
+        parts = urlsplit(origin.strip().lower())
+        origin_port = parts.port
+    except ValueError:
+        return None
+    if parts.scheme != "http" or parts.hostname not in _LOCAL_BROWSER_HOSTS:
+        return None
+    return origin_port or 80
+
+
 def _is_local_origin(origin: str, request_port: int | None) -> bool:
     """Accept only the origin of this app itself (whatever port it runs on) or the dev server.
 
     Browsers send an Origin header on every same-origin POST too, so this must
     follow the port chosen with ``aqda --port`` instead of a fixed list.
     """
-    try:
-        parts = urlsplit(origin.strip().lower())
-        origin_port = parts.port
-    except ValueError:
-        return False
-    if parts.scheme != "http" or parts.hostname not in _LOCAL_BROWSER_HOSTS:
-        return False
     allowed = {request_port or 80}
     if _dev_server_allowed():
         allowed.add(_DEV_SERVER_PORT)
-    return (origin_port or 80) in allowed
+    return _local_origin_port(origin) in allowed
+
+
+# What a refused request is told. Someone developing AQDA who started it without AQDA_DEV=1
+# would otherwise see every save fail with a message that does not say why.
+def _refusal_for_origin(origin: str) -> str:
+    if _local_origin_port(origin) == _DEV_SERVER_PORT and not _dev_server_allowed():
+        return (
+            "Requests from the development server (port 5173) are accepted only when AQDA "
+            "is started with AQDA_DEV=1. See CONTRIBUTING.md."
+        )
+    return "Cross-site requests to AQDA are not allowed"
 
 
 @app.middleware("http")
@@ -122,10 +138,7 @@ async def require_local_http_context(request, call_next):
     if request.method not in {"GET", "HEAD", "OPTIONS"}:
         origin = request.headers.get("origin")
         if origin and not _is_local_origin(origin, host[1]):
-            return JSONResponse(
-                {"detail": "Cross-site requests to AQDA are not allowed"},
-                status_code=403,
-            )
+            return JSONResponse({"detail": _refusal_for_origin(origin)}, status_code=403)
     return await call_next(request)
 
 # API routes

@@ -1,6 +1,7 @@
 """Database setup and connection management using aiosqlite."""
 
 import aiosqlite
+import logging
 import os
 import shutil
 import sqlite3
@@ -11,6 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 DATA_DIR = Path(os.environ.get("AQDA_DATA_DIR", Path.home() / ".aqda"))
+logger = logging.getLogger(__name__)
 
 _SCHEMA_TEMPLATE = """
 CREATE TABLE IF NOT EXISTS project (
@@ -410,70 +412,171 @@ MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
 MAX_RECORDING_BYTES = 200 * 1024 * 1024  # 200 MB
 # Free space inside the database file below this is not worth compacting for.
 COMPACT_WORTH_BYTES = 20 * 1024 * 1024
+# Free room is given back in steps of this size. Each step is a short write of its own, so
+# other saves get their turn in between instead of waiting for the whole of it.
+COMPACT_STEP_BYTES = 4 * 1024 * 1024
+# Free disk space a compaction wants, before it starts and at every step: room for the
+# write-ahead file, which holds the moved pages until they are written into the database.
+COMPACT_DISK_BYTES = 64 * 1024 * 1024
+# If the write-ahead file grows beyond this, a request that is reading (an export, a backup)
+# keeps it from being emptied; the compaction stops there and leaves the rest for later.
+COMPACT_WAL_BYTES = 32 * 1024 * 1024
 _compacting = threading.Lock()
 
 
 # What became of an attempt to give free room in the database file back to the disk.
 COMPACTED = "compacted"          # the file is smaller now
-NOTHING_TO_COMPACT = "little"    # too little free room to be worth rewriting the file
-COMPACT_NO_DISK_SPACE = "disk"   # the disk is too full for the rewrite
-COMPACT_FAILED = "failed"        # it could not be done now (the database was in use)
+NOTHING_TO_COMPACT = "little"    # too little free room to be worth the work
+COMPACT_NO_DISK_SPACE = "disk"   # the disk is too full for it
+COMPACT_FAILED = "failed"        # not, or not all of it, now (the database was in use)
+COMPACT_AT_NEXT_START = "start"  # the file is not prepared for it yet; AQDA does that at start
+
+# SQLite's name for a file whose free pages can be given back piece by piece.
+_INCREMENTAL = 2
+
+
+def enable_stepwise_compaction() -> bool:
+    """Prepare the database file for giving free room back in small steps; True if it is.
+
+    SQLite can hand free pages back piece by piece only in a file that keeps track of where
+    its pages belong (auto_vacuum=INCREMENTAL), and an existing file learns that through one
+    full rewrite. That rewrite holds the write slot for as long as it takes (seconds per
+    gigabyte), so it happens once, when AQDA starts and nothing else is saving, and never
+    inside a request. It needs free disk space of about twice what the database holds;
+    without that, or if it fails, it is left for the next start, and compaction answers
+    "at the next start" until then.
+    """
+    path = _db_path()
+    connection = None
+    try:
+        connection = sqlite3.connect(path, timeout=15, isolation_level=None)
+        if connection.execute("PRAGMA auto_vacuum").fetchone()[0] == _INCREMENTAL:
+            return True
+        page = connection.execute("PRAGMA page_size").fetchone()[0]
+        pages = connection.execute("PRAGMA page_count").fetchone()[0]
+        # The rewrite copies what is in use, once into a temporary file and once into the
+        # write-ahead file; free room inside the file is not copied.
+        held = (pages - connection.execute("PRAGMA freelist_count").fetchone()[0]) * page
+        if shutil.disk_usage(path.parent).free < 2 * held + 16 * 1024 * 1024:
+            logger.warning(
+                "Too little free disk space to prepare the database for compaction; "
+                "trying again at the next start."
+            )
+            return False
+        if held > 256 * 1024 * 1024:
+            # Shown in the terminal: the start takes noticeably longer this once.
+            logger.warning("Preparing the database, once; this can take a moment…")
+        connection.execute("PRAGMA auto_vacuum=INCREMENTAL")
+        try:
+            connection.execute("VACUUM")
+        finally:
+            # Also after a failure: whatever the attempt wrote is taken back again.
+            _settle_write_ahead_file(connection)
+        return connection.execute("PRAGMA auto_vacuum").fetchone()[0] == _INCREMENTAL
+    except (sqlite3.Error, OSError):
+        logger.exception("Could not prepare the database for compaction")
+        return False
+    finally:
+        if connection is not None:
+            connection.close()
 
 
 def compact_database() -> str:
     """Give the space of deleted content back to the disk; returns what became of it.
 
     SQLite keeps the room of deleted content inside its file for later use. After something
-    large has gone (a recording), the file is rewritten without that room. The rewrite
-    needs free disk space of about twice what the database still holds, for a moment, and
-    makes other saves wait while it runs. If it cannot run now, no data is affected: the
-    room stays inside the file, is reused for new content, and the next attempt may free it.
-    The caller tells the researcher when nothing was given back although much is free.
+    large has gone (a recording), that room is handed back in small steps: each step moves a
+    few megabytes of pages from the end of the file into free places and is a write of its
+    own, so other saves wait for one step at most, never for the whole. The work grows with
+    what was freed, not with the size of the database, and needs little disk space. If it
+    cannot run or finish now, no data is affected: the room stays inside the file, is
+    reused for new content, and the next attempt frees it. The caller tells the researcher
+    when nothing was given back although much is free.
     """
     # One at a time: a second request finds the work under way and leaves it to the first.
     if not _compacting.acquire(blocking=False):
         return COMPACT_FAILED
-    path = _db_path()
-    connection = sqlite3.connect(path, timeout=15, isolation_level=None)
+    connection = None
     try:
+        path = _db_path()
+        connection = sqlite3.connect(path, timeout=15, isolation_level=None)
         page = connection.execute("PRAGMA page_size").fetchone()[0]
-        free = connection.execute("PRAGMA freelist_count").fetchone()[0] * page
-        if free < COMPACT_WORTH_BYTES:
+
+        def free_bytes() -> int:
+            return connection.execute("PRAGMA freelist_count").fetchone()[0] * page
+
+        if free_bytes() < COMPACT_WORTH_BYTES:
             return NOTHING_TO_COMPACT
-        # The rewrite makes one copy of the remaining content in a temporary file and
-        # another in the write-ahead file. On a disk without room for both it would fail
-        # halfway, and leave less room than before.
-        remaining = connection.execute("PRAGMA page_count").fetchone()[0] * page - free
-        if shutil.disk_usage(path.parent).free < 2 * remaining + 16 * 1024 * 1024:
-            return COMPACT_NO_DISK_SPACE
+        if connection.execute("PRAGMA auto_vacuum").fetchone()[0] != _INCREMENTAL:
+            return COMPACT_AT_NEXT_START
+        step_pages = max(1, COMPACT_STEP_BYTES // page)
+        wal = path.with_name(path.name + "-wal")
+        stopped = None
+        # Deletions made meanwhile add free pages, which are taken along; the whole file is
+        # the most there can ever be to move, which bounds the loop.
+        steps = connection.execute("PRAGMA page_count").fetchone()[0] // step_pages + 8
         try:
-            connection.execute("VACUUM")
+            for _ in range(steps):
+                if free_bytes() == 0:
+                    break
+                if shutil.disk_usage(path.parent).free < COMPACT_DISK_BYTES:
+                    stopped = COMPACT_NO_DISK_SPACE
+                    break
+                # The write slot is asked for first, so that the step waits for its turn
+                # like any save; a step that began by reading would be refused outright
+                # whenever another save came in between.
+                connection.execute("BEGIN IMMEDIATE")
+                connection.execute(f"PRAGMA incremental_vacuum({step_pages})").fetchall()
+                connection.execute("COMMIT")
+                # Keeps the write-ahead file small. A request that reads for long keeps
+                # it from being emptied; then the moved pages would pile up in it, so
+                # the work stops and what is left waits for the next attempt.
+                connection.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
+                if wal.exists() and wal.stat().st_size > COMPACT_WAL_BYTES:
+                    if not _settle_write_ahead_file(connection):
+                        stopped = COMPACT_FAILED
+                        break
         except sqlite3.Error as exc:
-            # Whatever the attempt wrote so far is taken back again.
-            _settle_write_ahead_file(connection)
-            full = "full" in str(exc).lower()
-            return COMPACT_NO_DISK_SPACE if full else COMPACT_FAILED
-        # The file itself shrinks when the rewritten pages are moved into it, which waits
-        # for requests that are reading at this moment. A few tries; otherwise SQLite does
-        # it by itself with one of the next changes.
-        _settle_write_ahead_file(connection)
+            # A step that fails is undone; the steps before it stand.
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
+            stopped = COMPACT_NO_DISK_SPACE if "full" in str(exc).lower() else COMPACT_FAILED
+        # The file itself shrinks when the write-ahead file is emptied into it, which waits
+        # for requests that are reading at this moment. If they do not finish in time,
+        # SQLite does it by itself with one of the next changes, but the space is not back
+        # yet, and the answer says so.
+        settled = _settle_write_ahead_file(connection)
+        if stopped:
+            return stopped
+        if not settled or free_bytes() >= COMPACT_WORTH_BYTES:
+            return COMPACT_FAILED
         return COMPACTED
     except (sqlite3.Error, OSError):
         return COMPACT_FAILED
     finally:
-        connection.close()
-        _compacting.release()
+        try:
+            if connection is not None:
+                connection.close()
+        finally:
+            _compacting.release()
 
 
-# Move what the write-ahead file holds into the database file and empty it.
-def _settle_write_ahead_file(connection) -> None:
+# Move what the write-ahead file holds into the database file and empty it; True if that
+# was done. It has to wait for requests that are reading, and holds the write slot while it
+# waits: so each try waits only a moment (not the 15 s of a save), and there are few tries.
+def _settle_write_ahead_file(connection) -> bool:
     try:
-        for _ in range(10):
-            if not connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
-                return
-            time.sleep(0.2)
+        connection.execute("PRAGMA busy_timeout=250")
+        try:
+            for _ in range(10):
+                if not connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                    return True
+                time.sleep(0.2)
+        finally:
+            connection.execute("PRAGMA busy_timeout=15000")
     except sqlite3.Error:
         pass
+    return False
 
 
 def _db_path(project_id: int | None = None) -> Path:
@@ -586,9 +689,14 @@ def create_backup(label: str = "backup") -> Path:
     safe_label = "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in label)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
     backup_path = backup_dir / f"aqda-{safe_label}-{stamp}.db"
+    # Written under another name and given its real one only when it is complete and
+    # checked. A backup cut short (AQDA killed, the computer switched off) would otherwise
+    # lie there under a backup's name: counted as today's, kept in place of a good one.
+    unfinished = backup_path.with_name(backup_path.name + UNFINISHED_BACKUP_SUFFIX)
+    _remove_abandoned_backups(backup_dir)
 
     source = sqlite3.connect(source_path, timeout=15)
-    destination = sqlite3.connect(backup_path)
+    destination = sqlite3.connect(unfinished)
     try:
         source.backup(destination)
         result = destination.execute("PRAGMA integrity_check").fetchone()
@@ -597,12 +705,27 @@ def create_backup(label: str = "backup") -> Path:
     except Exception:
         destination.close()
         source.close()
-        backup_path.unlink(missing_ok=True)
+        unfinished.unlink(missing_ok=True)
         raise
     else:
         destination.close()
         source.close()
+    os.replace(unfinished, backup_path)
     return backup_path
+
+
+UNFINISHED_BACKUP_SUFFIX = ".unfinished"
+
+
+# Remove what a backup that was cut short left behind. Only files older than an hour: a
+# younger one may be a backup that is being written at this moment.
+def _remove_abandoned_backups(backup_dir: Path) -> None:
+    for leftover in backup_dir.glob(f"aqda-*.db{UNFINISHED_BACKUP_SUFFIX}"):
+        try:
+            if time.time() - leftover.stat().st_mtime > 3600:
+                leftover.unlink()
+        except OSError:
+            pass
 
 
 # What an AQDA project file never contains. A file that does is not one AQDA wrote: a view,
@@ -707,5 +830,7 @@ async def init_db():
         await db.commit()
     finally:
         await db.close()
+    # Once per database file, before anything else can be saving (see the function).
+    enable_stepwise_compaction()
     if existing_version is not None:
         create_daily_backup()

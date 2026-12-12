@@ -20,20 +20,30 @@ async def shutdown_aqda(request: Request):
 
     The final sync runs before the answer, so the closing page can say which shared
     projects, if any, did not reach their folder (folder unavailable, a recording still
-    being transcribed, a model run in progress). They sync when AQDA runs again.
+    being transcribed, a model run in progress). They sync when AQDA runs again. If that
+    cannot be found out, the page says so; AQDA closes in every case.
     """
     server = getattr(request.app.state, "uvicorn_server", None)
     if server is None:
         return {"closing": False, "message": "Shutdown is managed by the host process"}
+    # Closing must not depend on the shared folder, nor on the question what reached it:
+    # whatever goes wrong here, AQDA still closes, and the closing page says what is known.
+    not_synced: list[str] = []
+    sync_checked = True
     try:
         await sync_all_shared_projects(publish=True, force_publish=True)
     except Exception:
-        # Closing must not depend on the shared folder; the list below says what is left.
         logger.exception("Final sync before closing failed")
-    not_synced = await unpublished_shared_projects()
+    try:
+        not_synced = await unpublished_shared_projects()
+    except Exception:
+        logger.exception("Could not check the shared projects before closing")
+        sync_checked = False
     asyncio.get_running_loop().call_later(0.25, setattr, server, "should_exit", True)
     return {
         "closing": True,
         "message": "AQDA is shutting down.",
         "not_synced": not_synced,
+        # False if AQDA could not find out whether the shared projects reached their folders.
+        "sync_checked": sync_checked,
     }

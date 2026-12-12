@@ -23,9 +23,16 @@ Not released yet; this section collects what the next version will contain.
   hour) or **remove** it. Removing leaves the transcript with its times and speakers, your
   coded passages and memos untouched; playing and transcribing again are then no longer
   possible. The space is given back to the disk right away (also after deleting documents
-  or a whole project); on a nearly full disk, where that is not possible, AQDA says so.
+  or a whole project), in small steps that do not hold up other work; on a nearly full
+  disk, where that is not possible, AQDA says so. The first start after the update prepares
+  the database for this once, which takes a few seconds for every gigabyte it holds.
   Making smaller needs the transcription extension and nothing else. See the transcription
   guide.
+
+### Changed
+- **AQDA now needs Python 3.11 or newer** (before: 3.10). With an older Python, `pipx upgrade
+  aqda` keeps the version you have; install a current Python first, then
+  `pipx reinstall aqda --python python3.13` (or whichever version you installed).
 
 ### Improvements
 - **Long recordings open at once and play in Safari** — the player now fetches a recording
@@ -55,6 +62,13 @@ These came out of a second, general review of the whole application and its foll
   more are selected but hidden.
 - **The list of a passage's codes stayed open over another document**, where its Remove
   button acted on the document you had left.
+- **"Delete permanently" could delete a project that was no longer in the Trash** — a Trash
+  list left open in a second window still offered the button after the project had been
+  restored and worked on elsewhere. Only a project that is in the Trash is deleted now.
+- **Two windows moving codes under each other at the same moment** could leave both codes
+  hanging on each other and gone from the code list. The second move is now refused.
+- **A backup that was cut short** (the computer switched off while it was written) was
+  counted as that day's backup. Backups now get their name only when complete and checked.
 - **Tab-separated files could lose rows on import** — a cell beginning with a quotation mark
   swallowed the following rows into one document.
 - **Memos**: an editor opened again right after saving could save the older text over the

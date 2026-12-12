@@ -7,6 +7,8 @@ export function CloseAqdaButton() {
   const [closed, setClosed] = useState(false);
   // Shared projects whose latest changes did not reach their folder before closing.
   const [notSynced, setNotSynced] = useState<string[]>([]);
+  // False if AQDA could not find out whether the shared projects reached their folders.
+  const [syncChecked, setSyncChecked] = useState(true);
 
   const close = async () => {
     if (!confirm('Close AQDA? All local changes are already saved. Shared projects will be synced before shutdown.')) return;
@@ -15,6 +17,7 @@ export function CloseAqdaButton() {
       const result = await system.shutdown();
       if (!result.closing) throw new Error(result.message);
       setNotSynced(result.not_synced ?? []);
+      setSyncChecked(result.sync_checked !== false);
       setClosed(true);
     } catch (error) {
       setClosing(false);
@@ -39,7 +42,13 @@ export function CloseAqdaButton() {
               <Power size={22} />
             </div>
             <h1 className="text-xl font-semibold text-gray-900 mb-2">AQDA is closed safely</h1>
-            {notSynced.length === 0 ? (
+            {!syncChecked ? (
+              <p className="text-sm text-gray-600" data-sync-not-checked>
+                Your changes are saved on this computer. AQDA could not check whether the latest changes to your shared
+                projects reached their folders; it puts there what is missing the next time it runs. You can close this
+                browser tab.
+              </p>
+            ) : notSynced.length === 0 ? (
               <p className="text-sm text-gray-600">
                 Your local changes were saved and shared projects were given a final sync. You can close this browser tab.
               </p>

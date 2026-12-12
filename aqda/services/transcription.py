@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import math
 import re
 import tarfile
 import tempfile
@@ -252,23 +253,47 @@ def clock_time(seconds: float) -> str:
 
 # Who says a passage of a transcript, and when the paragraph it starts in begins.
 # A passage across a change of speaker names both, in the order they speak ("A; B").
-# Empty strings for a document without a transcript record.
+# Empty strings for a document without a transcript record. The record may come from a
+# project file made or edited elsewhere: what cannot be read in it (a paragraph without its
+# place, a speaker that is no number of the list) counts as not known, and the export that
+# asks goes on.
 def passage_speaker_and_time(info: dict | None, start_pos: int, end_pos: int) -> tuple[str, str]:
-    if not info:
+    if not isinstance(info, dict):
         return "", ""
+    paragraphs = info.get("paragraphs")
     touched = [
-        paragraph for paragraph in info.get("paragraphs", [])
-        if paragraph["start"] < end_pos and paragraph["end"] > start_pos
+        paragraph for paragraph in (paragraphs if isinstance(paragraphs, list) else [])
+        if isinstance(paragraph, dict)
+        and _is_number(paragraph.get("start")) and _is_number(paragraph.get("end"))
+        and paragraph["start"] < end_pos and paragraph["end"] > start_pos
     ]
     if not touched:
         return "", ""
-    names = info.get("speakers", [])
+    names = info.get("speakers")
+    names = names if isinstance(names, list) else []
     speakers: list[str] = []
     for paragraph in touched:
         number = paragraph.get("speaker")
-        if number is not None and 0 <= number < len(names) and names[number] not in speakers:
-            speakers.append(names[number])
-    return "; ".join(speakers), clock_time(touched[0]["t0"])
+        if isinstance(number, int) and not isinstance(number, bool) and 0 <= number < len(names):
+            name = names[number]
+            # A name that is no text is no name; characters no file can hold are replaced.
+            if isinstance(name, str):
+                name = name.encode("utf-8", "replace").decode("utf-8")
+                if name and name not in speakers:
+                    speakers.append(name)
+    begins = touched[0].get("t0")
+    return "; ".join(speakers), clock_time(begins) if _is_number(begins) else ""
+
+
+# A plain number of a size positions and times can have; not True/False, which Python
+# counts as one, and not a value no time can be made of (not finite, or beyond all measure).
+def _is_number(value) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value) and abs(value) < 1e12
+    except OverflowError:
+        return False
 
 
 # Whether speaker turns can be found on this installation. A library that is installed but

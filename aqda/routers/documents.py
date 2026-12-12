@@ -1292,7 +1292,7 @@ async def _recording_row(db, document_id: int):
 # the space is not back on the disk: True if it is still held inside AQDA's database.
 async def _compact_after_recording_change() -> bool:
     outcome = await asyncio.to_thread(db_module.compact_database)
-    return outcome in (db_module.COMPACT_NO_DISK_SPACE, db_module.COMPACT_FAILED)
+    return outcome not in (db_module.COMPACTED, db_module.NOTHING_TO_COMPACT)
 
 
 # How long a recording is, as far as its transcript tells; 0 when it does not.
@@ -1357,9 +1357,14 @@ async def _compress_marked(document_id: int) -> dict:
     try:
         await db.execute("BEGIN IMMEDIATE")
         row = await _recording_row(db, document_id)
-        # Every change to a recording's audio sets the document's time of change, and a
-        # second change within the same second would at least alter the size.
-        if (row["modified_at"], row["recording_bytes"]) != (seen["modified_at"], before):
+        # Only the audio counts here, told by its size: a new name, a label or named
+        # speakers change the document, not the recording, and must not throw away
+        # minutes of encoding. The audio of a document changes in two ways only, both
+        # shut out while this runs (`_COMPRESSING`): making it smaller, and removing it,
+        # which leaves size 0. A document deleted or replaced by a colleague's version
+        # is gone under this ID for good (IDs are not used twice), which `_recording_row`
+        # answers with "not found".
+        if row["recording_bytes"] != before:
             raise HTTPException(409, "The recording was changed in the meantime. Try again.")
         await db.execute(
             "UPDATE document SET content=?, modified_at=datetime('now') WHERE id=?",
@@ -1663,15 +1668,7 @@ async def _transcribe_marked(
             # downloaded (no internet on first use) or one the installed faster-whisper
             # does not know yet.
             try:
-                # Wait for the turn in short steps, so that stopping works while waiting.
-                while not has_turn:
-                    if state["cancel"]:
-                        raise TranscriptionCancelled()
-                    try:
-                        await asyncio.wait_for(queue.acquire(), timeout=0.5)
-                        has_turn = True
-                    except asyncio.TimeoutError:
-                        pass
+                has_turn = await _wait_for_turn(queue, state)
                 transcript, info = await asyncio.to_thread(
                     transcribe_recording, tmp_path, model, speakers,
                     db_module.DATA_DIR / "models", report, lambda: state["cancel"],
@@ -1716,6 +1713,30 @@ async def _transcribe_marked(
                 os.unlink(tmp_path)
             except OSError:
                 pass  # still open in an abandoned transcription (Windows); the system clears it
+
+
+# Wait for this transcription's turn, in the order the requests came, and look every half
+# second whether it was stopped. The place in the line is taken once and kept: asking anew
+# after every look would put the request behind those that came later. True when the turn
+# has come; the caller gives it back when done.
+async def _wait_for_turn(queue: asyncio.Lock, state: dict) -> bool:
+    turn = asyncio.ensure_future(queue.acquire())
+    try:
+        while not turn.done():
+            if state["cancel"]:
+                raise TranscriptionCancelled()
+            await asyncio.wait({turn}, timeout=0.5)
+        return turn.result()
+    except BaseException:
+        # Stopped, or the request was abandoned: leave the line. If the turn came in this
+        # very moment, it is handed on to the next in line.
+        turn.cancel()
+        try:
+            if await turn:
+                queue.release()
+        except asyncio.CancelledError:
+            pass
+        raise
 
 
 # The backup before a transcript with codings or memos is replaced; without it, no change.

@@ -32,16 +32,6 @@ def build_parser():
 def main():
     args = build_parser().parse_args()
 
-    # Open browser after a short delay to let the server start
-    def open_browser():
-        import time
-
-        time.sleep(1.5)
-        webbrowser.open(f"http://{DEFAULT_HOST}:{args.port}")
-
-    if not args.no_browser:
-        threading.Thread(target=open_browser, daemon=True).start()
-
     print(f"\n  AQDA is running at http://{DEFAULT_HOST}:{args.port}\n")
     from aqda.app import app
 
@@ -50,6 +40,22 @@ def main():
     config = uvicorn.Config(app, host=DEFAULT_HOST, port=args.port, log_level="warning")
     server = uvicorn.Server(config)
     app.state.uvicorn_server = server
+
+    # Open the browser once the server answers. Starting can take longer than usual (a
+    # migration, a backup, preparing a large database once); a browser opened after a fixed
+    # delay would then show "cannot connect". Not at all if the server never starts.
+    def open_browser():
+        import time
+
+        while not server.started:
+            if server.should_exit or not serving.is_alive():
+                return
+            time.sleep(0.1)
+        webbrowser.open(f"http://{DEFAULT_HOST}:{args.port}")
+
+    serving = threading.current_thread()
+    if not args.no_browser:
+        threading.Thread(target=open_browser, daemon=True).start()
     # uvicorn exits with status 3 itself if the port is already in use.
     server.run()
 

@@ -7,7 +7,7 @@ subscription is needed. Its AI tools use [Ollama](https://ollama.com) on your ow
 send passages elsewhere only if you deliberately connect AQDA to an Ollama server on another
 computer.
 
-![Python](https://img.shields.io/badge/python-3.10+-blue)
+![Python](https://img.shields.io/badge/python-3.11+-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
 
@@ -79,7 +79,7 @@ guides, are ignored by every AI feature.
 
 ### What You Need
 
-- **Python 3.10 or newer**
+- **Python 3.11 or newer**
 - **pipx** (installs Python apps in isolated environments)
 - **Chrome, Firefox, or Brave** — Safari has known issues with large file imports and downloads
 - **Ollama** (optional, for AI features) — [ollama.com/download](https://ollama.com/download)

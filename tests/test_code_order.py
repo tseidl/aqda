@@ -153,3 +153,80 @@ async def test_a_parent_loop_does_not_hang_deleting(tmp_path, use_data_dir):
     assert impact["code_count"] == 2
     await asyncio.wait_for(codes.delete_code(a), timeout=5)
     assert await codes.list_codes(project) == []
+
+
+# Two windows each move one code under the other at the same moment. One of the moves is
+# refused; the codes never end up hanging on each other.
+@pytest.mark.asyncio
+async def test_two_moves_at_once_cannot_make_a_circle(tmp_path, use_data_dir, monkeypatch):
+    import asyncio
+
+    from fastapi import HTTPException
+
+    use_data_dir(tmp_path / "data")
+    await db_module.init_db()
+    project = (await projects.create_project(projects.ProjectCreate(name="Codes")))["id"]
+    a = (await codes.create_code(codes.CodeCreate(project_id=project, name="A")))["id"]
+    b = (await codes.create_code(codes.CodeCreate(project_id=project, name="B")))["id"]
+
+    # A pause between the check and the change, in which the other move gets its check done.
+    check = codes._would_create_cycle
+
+    async def check_then_pause(*args):
+        result = await check(*args)
+        await asyncio.sleep(0.05)
+        return result
+
+    monkeypatch.setattr(codes, "_would_create_cycle", check_then_pause)
+    results = await asyncio.gather(
+        codes.update_code(a, codes.CodeUpdate(parent_id=b)),
+        codes.update_code(b, codes.CodeUpdate(parent_id=a)),
+        return_exceptions=True,
+    )
+    refused = [r for r in results if isinstance(r, HTTPException)]
+    assert len(refused) == 1 and refused[0].status_code == 400
+    db = await db_module.get_db()
+    try:
+        rows = await (await db.execute("SELECT id, parent_id FROM code ORDER BY id")).fetchall()
+    finally:
+        await db.close()
+    parents = {row["id"]: row["parent_id"] for row in rows}
+    assert sorted(parents.values(), key=lambda v: v or 0) in ([None, a], [None, b])
+
+
+# A backup that was cut short does not pass for a backup: it has no backup's name, is not
+# counted as today's, and is cleared away later.
+def test_an_unfinished_backup_is_not_taken_for_a_backup(tmp_path, use_data_dir, monkeypatch):
+    import asyncio
+    import os
+    import time
+
+    use_data_dir(tmp_path / "data")
+    asyncio.run(db_module.init_db())
+    backups = db_module.DATA_DIR / "backups"
+    for existing in backups.glob("*.db"):
+        existing.unlink()
+
+    class Killed(BaseException):
+        pass
+
+    def killed(*args, **kwargs):
+        raise Killed()
+
+    # As if AQDA were killed right after the copy: no cleanup runs.
+    monkeypatch.setattr(db_module.os, "replace", killed)
+    with pytest.raises(Killed):
+        db_module.create_backup("daily")
+    monkeypatch.undo()
+    use_data_dir(tmp_path / "data")
+    assert list(backups.glob("aqda-daily-*.db")) == []
+    leftover = list(backups.glob("*.unfinished"))
+    assert len(leftover) == 1
+
+    # The day still gets its backup, and the leftover goes once it is old.
+    assert db_module.create_daily_backup() is not None
+    assert len(list(backups.glob("aqda-daily-*.db"))) == 1
+    old = time.time() - 7200
+    os.utime(leftover[0], (old, old))
+    db_module.create_backup("check")
+    assert list(backups.glob("*.unfinished")) == []

@@ -256,6 +256,94 @@ def test_a_passage_knows_its_speaker_and_time():
     assert t.read_transcript_info("not json") is None and t.read_transcript_info(None) is None
 
 
+# A transcript record from a project file made or edited elsewhere may not have the shape
+# AQDA writes. What cannot be read in it is not known; nothing fails.
+def test_an_odd_transcript_record_gives_no_speaker_or_time_instead_of_failing():
+    assert t.passage_speaker_and_time({"paragraphs": None}, 0, 5) == ("", "")
+    assert t.passage_speaker_and_time({"paragraphs": "none"}, 0, 5) == ("", "")
+    assert t.passage_speaker_and_time(["a list"], 0, 5) == ("", "")
+    odd = {
+        "speakers": ["Interviewer", 7],
+        "paragraphs": [
+            "no paragraph",
+            {"end": 9, "t0": 1.0},                                  # no start
+            {"start": "0", "end": 9, "t0": 1.0, "speaker": 0},      # a start that is text
+            {"start": 0, "end": 9, "speaker": "0"},                 # no time, speaker as text
+            {"start": 10, "end": 19, "t0": "soon", "speaker": 5},   # a speaker not in the list
+            {"start": 20, "end": 29, "t0": float("nan"), "speaker": True},
+            {"start": 30, "end": 39, "t0": 65, "speaker": 1},       # a name that is a number
+            {"start": 40, "end": 10**400, "t0": 1},                 # an end beyond all measure
+            {"start": 50, "end": 59, "t0": 10**400, "speaker": 2},  # a name no file can hold
+            {"start": 60, "end": 69, "t0": 5, "speaker": 3},        # no name
+        ],
+    }
+    odd["speakers"] += ["Ann\ud800", None]
+    assert t.passage_speaker_and_time(odd, 0, 5) == ("", "")
+    assert t.passage_speaker_and_time(odd, 12, 15) == ("", "")
+    assert t.passage_speaker_and_time(odd, 22, 25) == ("", "")
+    assert t.passage_speaker_and_time(odd, 32, 35) == ("", "0:01:05")
+    assert t.passage_speaker_and_time(odd, 42, 45) == ("", "")
+    name, begins = t.passage_speaker_and_time(odd, 52, 55)
+    assert name.startswith("Ann") and name.encode("utf-8") and begins == ""
+    assert t.passage_speaker_and_time(odd, 62, 65) == ("", "0:00:05")
+    assert t.passage_speaker_and_time({"paragraphs": [{"start": 0, "end": 9, "t0": 3}],
+                                       "speakers": None}, 0, 5) == ("", "0:00:03")
+
+
+# Transcriptions that wait for their turn get it in the order they were asked for, however
+# long they wait, and one that is stopped while waiting leaves the line to the others.
+@pytest.mark.asyncio
+async def test_waiting_transcriptions_keep_their_order():
+    import asyncio
+
+    from aqda.routers import documents
+
+    queue = asyncio.Lock()
+    await queue.acquire()   # a transcription is running
+    order: list[str] = []
+    states = {name: {"cancel": False} for name in "ABCD"}
+
+    async def transcription(name: str):
+        try:
+            await documents._wait_for_turn(queue, states[name])
+        except t.TranscriptionCancelled:
+            order.append(f"{name} stopped")
+            return
+        order.append(name)
+        await asyncio.sleep(0.01)
+        queue.release()
+
+    waiting = []
+    for name in "ABCD":
+        waiting.append(asyncio.create_task(transcription(name)))
+        # Out of step with one another, and longer than one look for a Stop.
+        await asyncio.sleep(0.2)
+    await asyncio.sleep(0.5)
+    states["B"]["cancel"] = True
+    await asyncio.sleep(0.6)
+    assert order == ["B stopped"]
+    queue.release()
+    # Bounded: a turn that was never handed on would otherwise hang the test.
+    await asyncio.wait_for(asyncio.gather(*waiting), timeout=5)
+    assert order == ["B stopped", "A", "C", "D"]
+    assert not queue.locked()
+
+    # Stopped in the moment its turn comes: the turn goes to the next in line.
+    await queue.acquire()
+    first, second = {"cancel": False}, {"cancel": False}
+    one = asyncio.create_task(documents._wait_for_turn(queue, first))
+    await asyncio.sleep(0.05)
+    two = asyncio.create_task(documents._wait_for_turn(queue, second))
+    await asyncio.sleep(0.05)
+    queue.release()
+    one.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await one
+    assert await asyncio.wait_for(two, timeout=5) is True
+    queue.release()
+    assert not queue.locked()
+
+
 # Both CSV exports carry the two columns, filled for transcripts and empty elsewhere.
 @pytest.mark.asyncio
 async def test_exports_carry_speaker_and_time(tmp_path, use_data_dir):

@@ -133,10 +133,10 @@ Three things to know before you choose:
   smaller recording, or lose it, with the next sync. Agree on it first, in particular if
   someone is still checking the transcript.
 - **Disk space comes back right away** when 20 MB or more have become free: AQDA then
-  rewrites its database file without the gap. That needs free disk space of about twice
-  what the database still holds, for a moment. On a nearly full disk AQDA leaves the file
-  as it is and tells you so; the space is then reused for whatever you add next, and AQDA
-  tries again the next time something large is removed. Backups made earlier still contain
+  shrinks its database file, in small steps, so you can go on working meanwhile. If that is
+  not possible at the moment (a nearly full disk), AQDA leaves the file as it is and tells
+  you so; the space is then reused for whatever you add next, and AQDA tries again the
+  next time something large is removed. Backups made earlier still contain
   the recording until newer ones replace them (AQDA keeps daily backups for a week); that
   also means a recording you removed can be recovered from a backup for some days.
 

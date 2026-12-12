@@ -514,7 +514,7 @@ export const shared = {
 };
 
 export const system = {
-  shutdown: () => request<{ closing: boolean; message: string; not_synced?: string[] }>('/system/shutdown', {
+  shutdown: () => request<{ closing: boolean; message: string; not_synced?: string[]; sync_checked?: boolean }>('/system/shutdown', {
     method: 'POST',
   }),
 };

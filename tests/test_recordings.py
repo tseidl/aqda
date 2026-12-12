@@ -75,11 +75,7 @@ async def test_recordings_have_their_own_size_limit(tmp_path, use_data_dir, monk
 # A recording's audio does not travel with the document: the document says how large it
 # is, and the audio is read from the database in whatever parts are asked for.
 @pytest.mark.asyncio
-@pytest.mark.parametrize("direct", [True, False])
-async def test_a_recording_is_read_in_parts(tmp_path, use_data_dir, monkeypatch, direct):
-    if direct and not recordings.DIRECT_READS:
-        pytest.skip("this Python cannot read a stored value in parts")
-    monkeypatch.setattr(recordings, "DIRECT_READS", direct)
+async def test_a_recording_is_read_in_parts(tmp_path, use_data_dir, monkeypatch):
     monkeypatch.setattr(recordings, "PIECE_BYTES", 1000)
     sound = os.urandom(10_001)  # a length that leaves base64 padding
     _, doc_id = await recording_project(tmp_path, use_data_dir, sound, transcript=False)
@@ -89,7 +85,7 @@ async def test_a_recording_is_read_in_parts(tmp_path, use_data_dir, monkeypatch,
     path = db_module._db_path()
     with recordings.StoredRecording(path, doc_id) as stored:
         assert (stored.found, stored.mime, stored.size) == (True, "audio/wav", len(sound))
-        assert (stored._blob is not None) is direct
+        assert stored._blob is not None
         for start, count in [(0, 1), (0, 3), (1, 5), (2, 4000), (9_998, 3), (10_000, 50), (0, 20_000)]:
             assert stored.read(start, count) == sound[start:start + count]
         assert stored.read(10_001, 5) == b""
@@ -146,11 +142,7 @@ def test_byte_ranges_are_read_as_browsers_send_them():
 # Content that is not a recording as AQDA stores it (a damaged or crafted project file) is
 # "no recording" everywhere, never an error and never a size that is not there.
 @pytest.mark.asyncio
-@pytest.mark.parametrize("direct", [True, False])
-async def test_content_that_is_no_recording(tmp_path, use_data_dir, monkeypatch, direct):
-    if direct and not recordings.DIRECT_READS:
-        pytest.skip("this Python cannot read a stored value in parts")
-    monkeypatch.setattr(recordings, "DIRECT_READS", direct)
+async def test_content_that_is_no_recording(tmp_path, use_data_dir, monkeypatch):
     _, doc_id = await recording_project(tmp_path, use_data_dir, b"sound", transcript=False)
     path = db_module._db_path()
     for content in (
@@ -180,13 +172,9 @@ async def test_content_that_is_no_recording(tmp_path, use_data_dir, monkeypatch,
 # Removing a transcribed recording takes the audio out of the project and nothing else:
 # transcript, times, speakers and codings stay, with a note of what went and when.
 @pytest.mark.asyncio
-@pytest.mark.parametrize("direct", [True, False])
 async def test_removing_a_recording_keeps_the_transcript_and_its_codings(
-    tmp_path, use_data_dir, monkeypatch, direct
+    tmp_path, use_data_dir, monkeypatch
 ):
-    if direct and not recordings.DIRECT_READS:
-        pytest.skip("this Python cannot read a stored value in parts")
-    monkeypatch.setattr(recordings, "DIRECT_READS", direct)
     project, doc_id = await recording_project(tmp_path, use_data_dir, os.urandom(3000))
     code = (await codes.create_code(codes.CodeCreate(project_id=project, name="Trust")))["id"]
     await codings.create_coding(codings.CodingCreate(
@@ -345,6 +333,36 @@ async def test_a_recording_changed_meanwhile_is_not_overwritten(tmp_path, use_da
         assert stored.read(0, 50) == b"other sound"
 
 
+# Renaming the document or naming its speakers while the recording is made smaller changes
+# the document, not the recording: the result of the encoding is kept.
+@pytest.mark.asyncio
+async def test_a_document_renamed_meanwhile_still_gets_its_smaller_recording(
+    tmp_path, use_data_dir, monkeypatch
+):
+    _, doc_id = await recording_project(tmp_path, use_data_dir, os.urandom(600_000))
+
+    def encoder_during_which_it_is_renamed(data):
+        import sqlite3
+
+        other = sqlite3.connect(db_module._db_path())
+        try:
+            other.execute(
+                "UPDATE document SET name='Interview 1', modified_at='2031-01-01 00:00:00' "
+                "WHERE id=?",
+                (doc_id,),
+            )
+            other.commit()
+        finally:
+            other.close()
+        return b"small" * 100
+
+    monkeypatch.setattr(documents, "compress_recording", encoder_during_which_it_is_renamed)
+    result = await documents.compress_document_recording(doc_id)
+    assert result["changed"] is True and result["recording_bytes"] == 500
+    document = await documents.get_document(doc_id)
+    assert document["name"] == "Interview 1" and document["recording_bytes"] == 500
+
+
 # The real encoder, where PyAV is installed: a recording comes out shorter in bytes and
 # equally long in time.
 def test_the_encoder_keeps_the_length_of_a_recording():
@@ -434,6 +452,175 @@ async def test_a_full_disk_is_said_not_hidden(tmp_path, use_data_dir, monkeypatc
     monkeypatch.setattr(db_module.shutil, "disk_usage", real_disk_usage)
     assert db_module.compact_database() == db_module.COMPACTED
     assert db_module._db_path().stat().st_size < size_before - 1_000_000
+
+
+# A database made by an earlier AQDA is prepared once, at start, for giving room back in
+# steps; nothing in it changes. Until that has happened, compaction says so and waits.
+@pytest.mark.asyncio
+async def test_an_older_database_is_prepared_at_start(tmp_path, use_data_dir, monkeypatch):
+    import sqlite3
+    from collections import namedtuple
+
+    monkeypatch.setattr(db_module, "COMPACT_WORTH_BYTES", 100_000)
+    _, doc_id = await recording_project(tmp_path, use_data_dir, os.urandom(1_500_000))
+
+    def mode() -> int:
+        connection = sqlite3.connect(db_module._db_path())
+        try:
+            return connection.execute("PRAGMA auto_vacuum").fetchone()[0]
+        finally:
+            connection.close()
+
+    assert mode() == 2
+    # As an earlier AQDA left its file.
+    connection = sqlite3.connect(db_module._db_path(), isolation_level=None)
+    connection.execute("PRAGMA auto_vacuum=NONE")
+    connection.execute("VACUUM")
+    connection.close()
+    assert mode() == 0
+
+    # No room on the disk for the one rewrite: left for the next start, and said.
+    usage = namedtuple("usage", "total used free")
+    real_disk_usage = db_module.shutil.disk_usage
+    monkeypatch.setattr(db_module.shutil, "disk_usage", lambda path: usage(10**9, 10**9, 1000))
+    await db_module.init_db()
+    assert mode() == 0
+    monkeypatch.setattr(db_module.shutil, "disk_usage", real_disk_usage)
+    removed = await documents.remove_document_recording(doc_id)
+    assert removed["space_still_held"] is True
+    assert db_module.compact_database() == db_module.COMPACT_AT_NEXT_START
+
+    # The rewrite that prepares the file also gives back the room that was waiting.
+    size_before = db_module._db_path().stat().st_size
+    await db_module.init_db()
+    assert mode() == 2
+    assert db_module._db_path().stat().st_size < size_before - 1_000_000
+    assert db_module.compact_database() == db_module.NOTHING_TO_COMPACT
+    document = await documents.get_document(doc_id)
+    assert document["transcript"] == "A first paragraph." and document["recording_bytes"] == 0
+
+
+# Room is given back in many short steps, and between any two of them another connection
+# can save at once: nothing holds the write slot for the whole of the work.
+@pytest.mark.asyncio
+async def test_other_saves_go_on_while_room_is_given_back(tmp_path, use_data_dir, monkeypatch):
+    import sqlite3
+
+    monkeypatch.setattr(db_module, "COMPACT_WORTH_BYTES", 100_000)
+    monkeypatch.setattr(db_module, "COMPACT_STEP_BYTES", 16 * 1024)
+    _, doc_id = await recording_project(tmp_path, use_data_dir, os.urandom(3_000_000))
+    path = db_module._db_path()
+    # Remove the audio without the compaction that the request would run itself.
+    connection = sqlite3.connect(path, isolation_level=None)
+    connection.execute("UPDATE document SET content='' WHERE id=?", (doc_id,))
+    free = connection.execute("PRAGMA freelist_count").fetchone()[0] * (
+        connection.execute("PRAGMA page_size").fetchone()[0]
+    )
+    connection.close()
+    assert free > 2_000_000
+
+    # Another window's connection; it gives up after a tenth of a second instead of 15 s.
+    other = sqlite3.connect(path, timeout=0.1, isolation_level=None)
+    steps: list[int] = []
+    saved_after: list[int] = []
+    failed: list[str] = []
+    real_connect = sqlite3.connect
+
+    # SQLite drops what goes wrong inside this function, so every save says how it went.
+    def save_between_steps(statement: str) -> None:
+        if statement.startswith("PRAGMA incremental_vacuum"):
+            steps.append(1)
+        elif statement.startswith("PRAGMA wal_checkpoint(PASSIVE)"):
+            try:
+                other.execute(
+                    "INSERT OR REPLACE INTO setting (key, value) VALUES ('trial', ?)",
+                    (str(len(steps)),),
+                )
+                saved_after.append(len(steps))
+            except Exception as exc:
+                failed.append(str(exc))
+
+    def watched_connect(*args, **kwargs):
+        watched = real_connect(*args, **kwargs)
+        watched.set_trace_callback(save_between_steps)
+        return watched
+
+    monkeypatch.setattr(db_module.sqlite3, "connect", watched_connect)
+    try:
+        assert db_module.compact_database() == db_module.COMPACTED
+    finally:
+        monkeypatch.setattr(db_module.sqlite3, "connect", real_connect)
+    assert len(steps) > 100
+    # After every single step the other connection saved, and none of its saves failed.
+    assert not failed and saved_after == list(range(1, len(steps) + 1))
+
+    try:
+        saved = other.execute("SELECT value FROM setting WHERE key='trial'").fetchone()[0]
+        assert int(saved) == len(steps)
+        assert other.execute("PRAGMA freelist_count").fetchone()[0] == 0
+        assert other.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    finally:
+        other.close()
+
+
+# While another request reads for long (an export, a backup), the file cannot shrink. The
+# compaction then does not wait for it at length, does not let the moved pages pile up, and
+# does not say the space is back.
+@pytest.mark.asyncio
+async def test_a_long_read_makes_compaction_say_the_space_is_still_held(
+    tmp_path, use_data_dir, monkeypatch
+):
+    import sqlite3
+    import time
+
+    monkeypatch.setattr(db_module, "COMPACT_WORTH_BYTES", 100_000)
+    monkeypatch.setattr(db_module, "COMPACT_STEP_BYTES", 64 * 1024)
+    monkeypatch.setattr(db_module, "COMPACT_WAL_BYTES", 300_000)
+    _, doc_id = await recording_project(tmp_path, use_data_dir, os.urandom(3_000_000))
+    path = db_module._db_path()
+    wal = path.with_name(path.name + "-wal")
+    reader = sqlite3.connect(path, isolation_level=None)
+    reader.execute("BEGIN")
+    assert reader.execute("SELECT COUNT(*) FROM document").fetchone()[0] == 1
+
+    began = time.monotonic()
+    removed = await documents.remove_document_recording(doc_id)
+    assert removed["recording_bytes"] == 0 and removed["space_still_held"] is True
+    # It gave up within seconds, and the write-ahead file did not take up the whole of
+    # what was to be moved (about 4 MB as stored).
+    assert time.monotonic() - began < 15
+    assert wal.stat().st_size < 3_000_000
+    size_held = path.stat().st_size
+
+    # The reader is done: the next attempt gives the space back.
+    reader.execute("COMMIT")
+    reader.close()
+    assert db_module.compact_database() == db_module.COMPACTED
+    assert path.stat().st_size < size_held - 2_000_000
+    check = sqlite3.connect(path)
+    try:
+        assert check.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    finally:
+        check.close()
+
+
+# A compaction that cannot even open the database must not block all later ones.
+@pytest.mark.asyncio
+async def test_a_failed_compaction_does_not_block_the_next(tmp_path, use_data_dir, monkeypatch):
+    monkeypatch.setattr(db_module, "COMPACT_WORTH_BYTES", 100_000)
+    _, doc_id = await recording_project(tmp_path, use_data_dir, os.urandom(1_500_000))
+    real_connect = db_module.sqlite3.connect
+
+    def refuse(*args, **kwargs):
+        raise db_module.sqlite3.OperationalError("unable to open database file")
+
+    monkeypatch.setattr(db_module.sqlite3, "connect", refuse)
+    assert db_module.compact_database() == db_module.COMPACT_FAILED
+    monkeypatch.setattr(db_module.sqlite3, "connect", real_connect)
+
+    # The recording goes and its room comes back, as if nothing had happened before.
+    removed = await documents.remove_document_recording(doc_id)
+    assert removed["space_still_held"] is False
 
 
 # Exports that are read by people or other programs never carry a recording's audio; the

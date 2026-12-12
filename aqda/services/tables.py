@@ -6,7 +6,9 @@ text to code, the others can become document variables.
 
 import csv
 import io
+import re
 import zipfile
+from collections import Counter
 from datetime import date, datetime, time
 
 TABLE_EXTENSIONS = {".csv", ".tsv", ".xlsx"}
@@ -88,16 +90,77 @@ def _read_delimited(text: str, ext: str) -> list[list[str]]:
             delimiter = ","
     reader = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter)
     raw = list(reader)
-    if delimiter == "\t" and any("\t" in cell and "\n" in cell for row in raw for cell in row):
-        # Tab-separated files often come without any quoting. A cell that merely begins with
-        # a quotation mark then swallows the following rows, tabs and line ends included,
-        # which is how it shows: a cell holding both a line end and a tab. In such a file
-        # quotation marks are ordinary characters and every line is a row.
+    if delimiter == "\t" and _quotation_marks_swallowed_rows(text, raw):
+        # In such a file quotation marks are ordinary characters and every line is a row.
         reader = csv.reader(
             io.StringIO(text, newline=""), delimiter=delimiter, quoting=csv.QUOTE_NONE
         )
         raw = list(reader)
     return [[_cell_text(cell) for cell in row] for row in raw]
+
+
+# The lines of a file that one parsed row was read from, each as its number of cells. Empty
+# lines are left out: they are no row in either reading (the end of a file that a stray
+# quotation mark swallowed, or a blank line inside a real cell).
+def _line_widths(row: list[str]) -> list[int]:
+    lines = re.split(r"\r\n|\n|\r", "\t".join(row))
+    return [line.count("\t") + 1 for line in lines if line]
+
+
+# Whether the text ends inside a quoted cell: a line added after it does not come out as a
+# row of its own.
+def _ends_inside_quotation_marks(text: str) -> bool:
+    mark = "end-of-table-7f3a"
+    reader = csv.reader(io.StringIO(f"{text}\n{mark}\n", newline=""), delimiter="\t")
+    last: list[str] = []
+    for row in reader:
+        last = row or last
+    return last != [mark]
+
+
+def _quotation_marks_swallowed_rows(text: str, rows: list[list[str]]) -> bool:
+    """Whether a tab-separated file was written without quoting, told from how it parsed.
+
+    Tab-separated files often come without any quoting. A cell that merely begins with a
+    quotation mark then swallows what follows, tabs and line ends included, up to the next
+    quotation mark or the end of the file: whole rows vanish into one cell. A file with
+    proper quoting can hold such a cell too (an answer pasted with a tab and a line break),
+    so the cell alone does not tell. The signs, in this order:
+
+    1. No cell holds both a tab and a line end: nothing was swallowed.
+    2. The file ends inside a quoted cell. Proper quoting closes every cell it opens, so a
+       quotation mark was taken for one that was none: unquoted.
+    3. Some other cell holds a line end and no tab. Stray marks do not produce that (rows
+       are joined across tabs); it is a real multi-line cell, so the file is quoted.
+    4. Otherwise, what the cell is made of: where rows were swallowed, every line inside
+       it is a complete row, with as many cells as the table's ordinary rows; the lines of
+       a real cell are pieces of one cell and break that pattern.
+
+    What stays open: a real cell whose lines happen to be shaped like full rows (a pasted
+    dialogue with a tab after each speaker, in a table of matching width) is read as rows
+    unless the file shows proper quoting elsewhere (3); and rows swallowed between two
+    stray marks in a table whose lines differ in length stay in one cell.
+    """
+    def swallowed(row: list[str]) -> bool:
+        return any("\t" in cell and ("\n" in cell or "\r" in cell) for cell in row)
+
+    suspects = [row for row in rows if swallowed(row)]
+    if not suspects:
+        return False
+    if _ends_inside_quotation_marks(text):
+        return True
+    ordinary = [row for row in rows if row and not swallowed(row)]
+    if any("\n" in cell or "\r" in cell for row in ordinary for cell in row):
+        return False
+    # The usual number of cells, from the rows about which there is no doubt; if every row
+    # is in doubt, from the first line (the header).
+    widths = Counter(len(row) for row in ordinary)
+    if widths:
+        usual = widths.most_common(1)[0][0]
+    else:
+        first = next((line for line in re.split(r"\r\n|\n|\r", text) if line), "")
+        usual = first.count("\t") + 1
+    return any(all(width == usual for width in _line_widths(row)) for row in suspects)
 
 
 def xlsx_sheet_names(content: bytes) -> list[str]:
