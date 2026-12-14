@@ -367,7 +367,15 @@ async def _incoming_state(src, source_project) -> dict | None:
                 for entry in entries
             ):
                 raise ValueError("shape")
-        if not all(isinstance(n, int) for n in state["vector"].values()):
+            for entry in entries:
+                if len(entry) == 4 and not (isinstance(entry[3], list) and all(
+                    isinstance(dot, list) and len(dot) == 2 and isinstance(dot[0], str)
+                    and isinstance(dot[1], int) for dot in entry[3]
+                )):
+                    raise ValueError("shape")
+        if not all(isinstance(n, int) for n in state["vector"].values()) or not all(
+            isinstance(name, str) for name in state["writers"].values()
+        ):
             raise ValueError("shape")
         if rows[0]["sealed_revision"] != _value(source_project, "revision"):
             # A copy of a whole database (a backup) that holds work done after its

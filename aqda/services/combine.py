@@ -138,6 +138,10 @@ def seal(
     counter = max(counter, result["vector"].get(writer, 0) + 1)
     late: list[tuple[dict, str, object]] = []
     changed = False
+    # Records this step writes on, with whether they were removed or in the trash before,
+    # and the removals this step writes itself (see the end of the function).
+    was_removed: dict[int, tuple[dict, bool, bool]] = {}
+    rewritten: set[tuple[int, str]] = set()
 
     # An `ordinary` edit (the researcher changed what was on screen) replaces only the
     # version that was shown, where two people had changed the same thing: the other one,
@@ -148,6 +152,12 @@ def seal(
     def write(record: dict, group: str, value, ordinary: bool = False) -> None:
         nonlocal changed
         changed = True
+        if group in (TRASH, REMOVED):
+            rewritten.add((id(record), group))
+        elif id(record) not in was_removed:
+            was_removed[id(record)] = (
+                record, _removal_stands(record, TRASH), _removal_stands(record, REMOVED)
+            )
         if group in (TRASH, REMOVED) and value:
             late.append((record, group, value))
             return
@@ -160,7 +170,7 @@ def seal(
                     entry for entry in existing
                     if not _same(entry[2], was_shown) and not _same(entry[2], value)
                 ]
-        record["groups"][group] = others + [[writer, counter, value]]
+        record["groups"][group] = sorted(others + [[writer, counter, value]], key=_dot)
 
     for uid, row in now.items():
         old = before.get(uid)
@@ -203,11 +213,23 @@ def seal(
             # knowing of the removal brings the field back (see `derive`).
             name = f"field:{uid}"
             for other in records.values():
-                if any(entry[2] is not None for entry in other["groups"].get(name, [])):
-                    other["groups"][name] = [[writer, counter, None]]
+                if other["table"] == "coding" and any(
+                    entry[2] is not None for entry in other["groups"].get(name, [])
+                ):
+                    write(other, name, None)
         # A code merged into another says where it went, so that what a colleague
         # attaches to it meanwhile follows.
         write(record, REMOVED, {"into": merged[uid]} if uid in merged else True)
+    # A change that the application makes to something that is removed or in the trash
+    # (a merge moves a deleted coding to the other code, a removed field takes its
+    # answers along) is not a sign that someone was still working with it. The removal
+    # is written again, so that it has seen this change and still stands.
+    for record, in_trash, removed in was_removed.values():
+        for group, stood in ((TRASH, in_trash), (REMOVED, removed)):
+            if stood and (id(record), group) not in rewritten and (
+                not _removal_stands(record, group)
+            ):
+                late.append((record, group, _shown(record["groups"][group], group)))
     # Removals last: they must list the entries written in this same step as seen.
     for record, group, value in late:
         record["groups"][group] = [[writer, counter, value, _seen_now(record)]]
@@ -399,13 +421,13 @@ def derive(state: dict) -> tuple[dict, list[dict]]:
     # holds it): coded by someone who did not know the code was being removed.
     for uid in sorted(u for u, row in rows.items() if row["table"] == "coding"):
         code = group(uid, "code")
-        if code in rows:
-            continue
-        if in_use(uid) and records.get(code, {}).get("table") == "code":
+        if code not in rows and in_use(uid) and records.get(code, {}).get("table") == "code":
             rows[code] = build(code)
             rows[code]["groups"][TRASH] = None
             kept_after_removal.add(code)
-        else:
+    # Only then: a coding whose code is still not there goes (whatever its uid).
+    for uid in [u for u, row in rows.items() if row["table"] == "coding"]:
+        if group(uid, "code") not in rows:
             del rows[uid]
 
     def untrash(code: str) -> None:

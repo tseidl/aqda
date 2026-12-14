@@ -125,6 +125,9 @@ def _inspect_snapshot(path: Path) -> SnapshotInfo:
                 try:
                     vector = dict(unpack(stored["state"])["vector"])
                     epoch = stored["epoch"]
+                    if not all(isinstance(writer, str) and isinstance(number, int)
+                               for writer, number in vector.items()):
+                        raise ValueError("vector")
                 except Exception as exc:
                     raise ValueError("unreadable history of changes") from exc
         return SnapshotInfo(
@@ -550,6 +553,37 @@ async def _publish_project(
     }
 
 
+OWN_FILE_MESSAGE = (
+    "This computer's earlier file in the shared folder holds work that could not be read "
+    "yet, so AQDA does not write over it. This usually passes in a moment (the cloud "
+    "program is still fetching the file). If it stays: the file is {name} in the "
+    "project's folder under snapshots; deleting it lets AQDA write a new one."
+)
+
+
+# Whether writing this computer's file now could replace the only copy of some work: the
+# file is there and cannot be read at the moment, or it belongs to this start of sharing
+# and holds something the project's history does not (after a backup was restored, when
+# reading it failed).
+async def _own_file_holds_more(folder: Path, project_id: int) -> str | None:
+    own = _writer_snapshot_path(folder, await _device_id())
+    if not await asyncio.to_thread(own.is_file):
+        return None
+    project = await _project_row(project_id)
+    known = await _stored_state(project_id)
+    info = next((i for i in await _snapshot_infos(folder) if i.path == own), None)
+    if info is None:
+        return OWN_FILE_MESSAGE.format(name=own.name)
+    if (
+        known is not None and project is not None
+        and info.lineage_id == project["lineage_id"]
+        and info.epoch == known["state"]["epoch"]
+        and not combine.contains(known["state"], {"vector": info.vector})
+    ):
+        return OWN_FILE_MESSAGE.format(name=own.name)
+    return None
+
+
 async def share_project(project_id: int, root_path: str | None = None) -> dict:
     async with _sync_lock:
         project = await _project_row(project_id)
@@ -563,6 +597,7 @@ async def share_project(project_id: int, root_path: str | None = None) -> dict:
             await db.close()
         refuse_while_transcribing([project_id], "share this project")
         folder = Path(project["shared_folder"]) if project["shared_folder"] else None
+        newly_linked = folder is None
         if folder is not None and root_path:
             requested_root = Path(root_path).expanduser().resolve()
             current_root = folder.expanduser().resolve().parent
@@ -604,22 +639,19 @@ async def share_project(project_id: int, root_path: str | None = None) -> dict:
             # (in its own earlier file as well, after a backup was restored): that is
             # taken in before this computer's file is written anew.
             await _sync_project(project_id, publish=False)
-            known = await _stored_state(project_id)
-            own = _writer_snapshot_path(folder, await _device_id())
-            for info in await _snapshot_infos(folder):
-                if (
-                    info.path == own and known is not None
-                    and info.lineage_id == project["lineage_id"]
-                    and info.epoch == known["state"]["epoch"]
-                    and not combine.contains(known["state"], {"vector": info.vector})
-                ):
-                    # Writing now would replace the only copy of that work.
-                    raise HTTPException(
-                        409,
-                        "This computer's earlier file in the shared folder holds work that "
-                        "could not be read just now. Nothing was changed; try again in a "
-                        "moment.",
-                    )
+        refused = await _own_file_holds_more(folder, project_id)
+        if refused:
+            if newly_linked:
+                # Not shared after all: the next pass must not write the file either.
+                await _update_sync_state(
+                    project_id,
+                    shared_folder=None,
+                    shared_previous_folder=project["shared_previous_folder"],
+                    shared_last_published_revision=project["shared_last_published_revision"],
+                    shared_last_snapshot_id=project["shared_last_snapshot_id"],
+                    shared_sync_error=project["shared_sync_error"],
+                )
+            raise HTTPException(409, refused)
         result = await _publish_project(project_id, force=True, keep_status=known is not None)
         result["project_id"] = project_id
         return result
@@ -648,7 +680,6 @@ def _ready_to_publish(project, force: bool) -> bool:
         return True
 
 
-# Return the label of a model run in progress in this project, or None.
 # Whether the project's history can be brought up to date now: not while a model run or
 # a transcription keeps changing it.
 async def quiet_enough_to_record(project_id: int) -> bool:
@@ -657,6 +688,7 @@ async def quiet_enough_to_record(project_id: int) -> bool:
     )
 
 
+# Return the label of a model run in progress in this project, or None.
 async def _run_in_progress(project_id: int) -> str | None:
     db = await get_db()
     try:
@@ -779,9 +811,14 @@ async def _sync_project(
         project = await _project_row(project_id)
         own = _writer_snapshot_path(folder, await _device_id())
         # This computer's file is written when the project has changed since, and also
-        # when the file is missing (removed by hand, or by a cloud service).
+        # when the file is missing (removed by hand, or by a cloud service) or holds
+        # another project. Never over a file of its own whose work is not in the
+        # project, or that cannot be read just now.
         missing = not any(info.path == own for info in infos)
-        if (
+        refused = await _own_file_holds_more(folder, project_id)
+        if refused:
+            notices.append(refused)
+        elif (
             project
             and (not _is_published(project) or missing)
             and _ready_to_publish(project, force_publish or _is_published(project) or missing)

@@ -823,3 +823,121 @@ async def test_a_failed_opening_gives_the_local_copy_its_history_back(
         await open_shared_project(found[0]["folder"])
     assert await query("SELECT epoch, sealed_revision FROM shared_state") == was
     assert (await query("SELECT name FROM project WHERE id=?", (ben,)))[0]["name"] == "Study"
+
+
+# --- sequences from the third review of 2026-12-14 -----------------------------------------
+
+# What the application changes on something deleted (a merge moves a deleted coding to
+# the other code, a removed field takes its answers along) does not bring it back.
+@pytest.mark.asyncio
+async def test_deleted_things_stay_deleted_when_a_field_is_removed_or_codes_are_merged(
+    tmp_path, use_data_dir
+):
+    from aqda.routers import codes, coding_fields, codings
+
+    team = Team(tmp_path, use_data_dir)
+    anna = await team.start()
+    field = (await coding_fields.create_coding_field(
+        coding_fields.CodingFieldCreate(project_id=anna, name="Actor", kind="text")))["id"]
+    by_hand = await coding(anna, "Trust", 0, 5, "Anna")
+    with_code = await coding(anna, "Doubt", 23, 26, "Anna")
+    for coding_id in (by_hand, with_code):
+        await run("INSERT INTO coding_field_value (coding_id, field_id, value) VALUES (?, ?, 'Old')",
+                  (coding_id, field), anna)
+    await run("INSERT INTO code (project_id, name) VALUES (?, 'Third')", (anna,), anna)
+    await team.sync("anna")
+    ids = {row["name"]: row["id"] for row in await query("SELECT id, name FROM code")}
+    await codings.delete_coding(by_hand)
+    await codes.delete_code(ids["Doubt"])
+    await team.sync("anna")
+
+    async def deleted() -> dict:
+        return {
+            "codings": [row["deleted_at"] is not None for row in await query(
+                "SELECT deleted_at FROM coding ORDER BY id")],
+            "doubt": (await query("SELECT deleted_at FROM code WHERE name='Doubt'"))[0][
+                "deleted_at"] is not None,
+            "points": (await arrivals(anna))["points"],
+        }
+
+    assert await deleted() == {"codings": [True, True], "doubt": True, "points": []}
+    await coding_fields.delete_coding_field(field)
+    assert await deleted() == {"codings": [True, True], "doubt": True, "points": []}
+    await codes.merge_code(ids["Trust"], codes.CodeMerge(target_id=ids["Third"]))
+    await team.sync("anna")
+    assert await deleted() == {"codings": [True, True], "doubt": True, "points": []}
+
+
+# Choosing a version that points at a code which was merged away meanwhile works.
+@pytest.mark.asyncio
+async def test_choosing_a_version_whose_code_was_merged_away_meanwhile(tmp_path, use_data_dir):
+    from aqda.routers import codes
+
+    team = Team(tmp_path, use_data_dir)
+    anna = await team.start()
+    for name in ("Third", "Fourth"):
+        await run("INSERT INTO code (project_id, name) VALUES (?, ?)", (anna, name), anna)
+    await coding(anna, "Trust", 0, 5, "Anna")
+    await team.sync("anna")
+    ben = await team.join("ben")
+    # Both move the coding to another code at the same time.
+    for name, project, target in (("anna", anna, "Doubt"), ("ben", ben, "Third")):
+        await team.at(name)
+        code = (await query("SELECT id FROM code WHERE name=?", (target,)))[0]["id"]
+        await run("UPDATE coding SET code_id=?", (code,), project)
+    await team.settle(["anna", "ben"])
+    await team.at("anna")
+    point = next(p for p in (await arrivals(anna))["points"] if p["kind"] == "both_changed")
+    other = next(a for a in point["alternatives"] if not a["shown"])
+    # Before she chooses, the code of the version not shown is merged into another.
+    ids = {row["name"]: row["id"] for row in await query("SELECT id, name FROM code")}
+    await codes.merge_code(ids[other["text"]], codes.CodeMerge(target_id=ids["Fourth"]))
+    point = next(p for p in (await arrivals(anna))["points"] if p["kind"] == "both_changed")
+    other = next(a for a in point["alternatives"] if not a["shown"])
+    await shared_router.decide_point(anna, shared_router.PointDecision(
+        uid=point["uid"], group=point["group"], choice=other["index"], token=point["token"]))
+    assert (await query("SELECT c.name FROM coding k JOIN code c ON c.id=k.code_id"))[0][
+        "name"] == "Fourth"
+    await team.settle(["anna", "ben"])
+    assert [p for p in (await arrivals(anna))["points"] if p["kind"] == "both_changed"] == []
+
+
+# This computer's own file in the folder is not written over while it holds work that
+# the project here does not have (a backup was put back and the file cannot be read yet).
+@pytest.mark.asyncio
+async def test_the_own_file_is_not_written_over_while_it_holds_more(
+    tmp_path, use_data_dir, monkeypatch
+):
+    from aqda.services import shared_projects
+
+    team = Team(tmp_path, use_data_dir)
+    anna = await team.start()
+    before = await shared_state_row()
+    await coding(anna, "Trust", 0, 5, "Anna")
+    await team.sync("anna")
+    own = next((team.folder / "snapshots").glob("*.aqda"))
+    held = own.read_bytes()
+    # The database goes back to before that coding (as when a backup is restored).
+    await run("DELETE FROM coding", ())
+    await run("UPDATE shared_state SET state=?, view=?, sealed_revision=?",
+              (before["state"], before["view"], None))
+    shared_state.new_writer(anna)       # AQDA was started again in between
+    await run("UPDATE document SET label='x'", (), anna)
+
+    async def unreadable(info):
+        return None
+
+    monkeypatch.setattr(shared_projects, "_read_inspected", unreadable)
+    await team.sync("anna")
+    assert own.read_bytes() == held
+    assert "does not write over it" in (await query("SELECT shared_sync_error FROM project"))[0][
+        "shared_sync_error"]
+    monkeypatch.undo()
+    await team.at("anna")
+    await team.sync("anna")
+    assert len(await query("SELECT id FROM coding")) == 1      # taken in from the own file
+    assert (await query("SELECT shared_sync_error FROM project"))[0]["shared_sync_error"] is None
+
+
+async def shared_state_row() -> dict:
+    return (await query("SELECT state, view FROM shared_state"))[0]

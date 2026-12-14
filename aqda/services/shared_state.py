@@ -34,7 +34,7 @@ from aqda.services.project_rows import PROJECT_UID, apply_rows, read_rows
 _SESSION = uuid.uuid4().hex[:10]
 _WRITERS: dict[tuple[str, int], str] = {}
 # The open points last worked out for a project, with the mark of the history they are of.
-_POINTS: dict[tuple[str, int], tuple[tuple[str, str], list[dict]]] = {}
+_POINTS: dict[tuple[str, int], tuple[tuple, list[dict]]] = {}
 
 
 def _writer_key(project_id: int) -> tuple[str, int]:
@@ -644,15 +644,20 @@ async def decide_point(
             target[uid]["groups"].pop(group, None)
         else:
             target[uid]["groups"][group] = value
-    if target != rows:
-        await _write_view(db, project_id, target, _local_texts(db, project_id), known["hints"])
-    for decided_uid, decided_group in decisions:
-        await db.execute(
-            "INSERT OR IGNORE INTO shared_decision (project_id, uid, grp) VALUES (?, ?, ?)",
-            (project_id, decided_uid, decided_group),
-        )
-    await touch_project(db, project_id)
-    await seal_project(db, project_id)
+    # The choice is recorded first and the tables then follow what the rules make of it.
+    # A chosen version can point at something that is gone meanwhile (a code merged into
+    # another, a deleted document): written to the tables as it is, it would not fit.
+    state, _ = combine.seal(
+        known["state"], rows, target, writer_for(project_id), await _coder_name(db),
+        set(decisions),
+    )
+    view, _ = await _derive_here(db, project_id, state)
+    if view != rows:
+        await _write_view(db, project_id, view, _local_texts(db, project_id), known["hints"])
+    else:
+        await touch_project(db, project_id)
+    known.update(state=state, view=view)
+    await store(db, project_id, known)
 
 
 # --- what collaborators removed ------------------------------------------------------------
