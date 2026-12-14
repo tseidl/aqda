@@ -1,59 +1,9 @@
-"""Which incoming version counts as an update of a project, and which as a conflict."""
+"""What a project file may contain, and when the backup before an update is taken."""
 
 import pytest
 
 import aqda.db as db_module
 from aqda.routers import projects
-
-
-async def classify(project_id: int, head: str, revision: int, incoming: list[dict]) -> str:
-    db = await db_module.get_db()
-    try:
-        local = await (await db.execute("SELECT * FROM project WHERE id=?", (project_id,))).fetchone()
-        return await projects._classify_same_lineage(db, local, head, revision, incoming)
-    finally:
-        await db.close()
-
-
-def snapshot(snapshot_id: str, parent: str | None, revision: int) -> dict:
-    return {"snapshot_id": snapshot_id, "parent_snapshot_id": parent, "revision": revision}
-
-
-# A project that took over a colleague's version in a conflict still holds the snapshots of
-# the version it gave up. A later version built on the given-up one is a conflict with the
-# current version, not an update of it.
-@pytest.mark.asyncio
-async def test_a_version_built_on_an_abandoned_one_is_a_conflict(tmp_path, use_data_dir):
-    use_data_dir(tmp_path / "lineage")
-    await db_module.init_db()
-    project = (await projects.create_project(projects.ProjectCreate(name="Shared")))["id"]
-    db = await db_module.get_db()
-    try:
-        # S1 is the common start; S2 was this researcher's own version, given up for the
-        # colleague's S3, which is the current one. Both have revision 2.
-        for snapshot_id, parent, revision in [("S1", None, 1), ("S2", "S1", 2), ("S3", "S1", 2)]:
-            await db.execute(
-                "INSERT INTO project_snapshot (snapshot_id, project_id, parent_snapshot_id, "
-                "revision, created_at) VALUES (?, ?, ?, ?, '2026-01-01 00:00:00')",
-                (snapshot_id, project, parent, revision),
-            )
-        await db.execute(
-            "UPDATE project SET revision=2, head_snapshot_id='S3' WHERE id=?", (project,)
-        )
-        await db.commit()
-    finally:
-        await db.close()
-
-    start = snapshot("S1", None, 1)
-    # Built on the current version: an update.
-    assert await classify(project, "S5", 3, [start, snapshot("S3", "S1", 2), snapshot("S5", "S3", 3)]) == "update"
-    # Built on the given-up version: a conflict.
-    assert await classify(project, "S4", 3, [start, snapshot("S2", "S1", 2), snapshot("S4", "S2", 3)]) == "conflict"
-    # The given-up version itself is not "already here".
-    assert await classify(project, "S2", 2, [start, snapshot("S2", "S1", 2)]) == "conflict"
-    # The current version and its ancestors are.
-    assert await classify(project, "S3", 2, [start, snapshot("S3", "S1", 2)]) == "unchanged"
-    assert await classify(project, "S1", 1, [start]) == "local_newer"
 
 
 # A project file that holds a view or trigger was not written by AQDA and is refused: a view
@@ -222,10 +172,11 @@ async def test_the_update_backup_is_taken_before_the_write_step(
         assert calls == ["outside the write step"]
         assert row["description"] == "Alice 1" and result["backup_path"]
     elif mode == "auto":
-        # Bob's edit turned the update into concurrent work: nothing is replaced.
-        assert calls == ["outside the write step"]
-        assert result["imported"] == [] and result["backup_path"] is None
-        assert row["description"] == "Late edit"
+        # Bob's edit made in between is combined with Alice's version like any other; the
+        # backup taken before it no longer holds everything, so it is taken again.
+        assert calls == ["outside the write step", "inside the write step"]
+        assert result["imported"][0]["combined"] and result["backup_path"]
+        assert row["description"] in ("Late edit", "Alice 1")
     else:
         assert calls == ["outside the write step", "inside the write step"]
         assert row["description"] == "Alice 1"

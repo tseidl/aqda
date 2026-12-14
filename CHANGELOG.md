@@ -2,20 +2,39 @@
 
 ## 0.10.0
 
-Not released yet; this section collects what the next version will contain.
+The main change is in working together: AQDA now combines everyone's work in a shared
+project instead of asking you to choose between two versions. **If you share a project,
+read "After updating" below: sharing has to be started once more.**
 
-### New features
-- **Transcription shows its progress and can be stopped** — while a recording is transcribed,
-  AQDA shows what it is doing and how far it is (also after reloading the page, or when the
-  transcription was started in another window), and **Stop** ends it without changing
-  anything. The step that works out who speaks cannot be interrupted; Stop then takes effect
-  when that step is done.
-- **Speaker and time in the exports** — in the CSV exports of coded segments and of
-  statements, a coded passage of a transcript carries two more columns at the end: `speaker`,
-  and `time`, the moment its paragraph begins in the recording. Scripts that read the files
-  by column position are not affected; the columns are empty for other documents.
-- **Downloaded Whisper models are marked** — the list of models says which ones are already
-  on this computer and so work without an internet connection.
+### Working together, rebuilt
+- **Everyone's work is put together** — also when two people worked at the same time or one
+  was offline. Different codings, codes, memos and documents are simply all there. Nobody
+  saves, sends or chooses a version; the "Collaborator reference" projects are gone.
+- **A line at the top says what arrived** — "New from Ben: 1 code and 2 codings added", and
+  **Show what** lists it item by item: each new coding with its code, passage and document,
+  each new code or memo, and what was changed.
+- **Two versions of the same thing are both kept** — if two people rewrote a code's
+  definition or a memo at the same time, one is shown and the list **To look at** asks
+  which should stay. Until someone chooses, neither is lost.
+- **What a colleague removes can be brought back** — a document, code or memo that a
+  colleague's work removes from your project is kept on your computer under **Removed by
+  collaborators** and returns with its codings at one click. A code deleted while someone
+  else was still working with it stays.
+- **Files passed by hand are combined in the same way** — **Export → Save a copy to send**
+  and **Import Project** add a colleague's work to yours, for teams without a synced folder.
+- **A code's definition is not overwritten unseen** — if a definition you are typing was
+  changed elsewhere in the meantime (another window, a colleague's work arriving), your
+  text is not saved over it; AQDA shows both and lets you choose.
+- **A rewritten guide** — [Working together](https://github.com/tseidl/aqda/blob/main/docs/collaboration.md)
+  explains the setup and what happens when work overlaps, with pictures.
+- **After updating** — everyone who shares the project updates AQDA. A project that was
+  shared is then an ordinary project with a note. One person clicks **Collaborate** on it
+  and picks the same folder as before; the others open the project from **Shared projects
+  available**. Their own earlier copy stays in the project list under its name with "(my
+  earlier copy)", so work that had not reached the others is not lost; copy it over by hand
+  if needed. Project files from 0.9 and older still open, as separate projects.
+
+### Recordings and transcription
 - **Recordings up to 200 MB, and a say in what happens to them** — the limit for recordings
   rises from 50 to 200 MB (an hour of interview as MP3 did not fit). A recording is stored
   inside the project and makes it larger, so AQDA now shows its size and, once it is
@@ -28,6 +47,21 @@ Not released yet; this section collects what the next version will contain.
   the database for this once, which takes a few seconds for every gigabyte it holds.
   Making smaller needs the transcription extension and nothing else. See the transcription
   guide.
+- **Transcription shows its progress and can be stopped** — while a recording is transcribed,
+  AQDA shows what it is doing and how far it is (also after reloading the page, or when the
+  transcription was started in another window), and **Stop** ends it without changing
+  anything. The step that works out who speaks cannot be interrupted; Stop then takes effect
+  when that step is done.
+- **Long recordings open at once and play in Safari** — the player now fetches a recording
+  piece by piece instead of receiving it whole with the document. A document with a
+  recording opens immediately whatever its size, and jumping to a later minute works in
+  every browser. Coding and writing memos on a transcript no longer read the recording.
+- **Speaker and time in the exports** — in the CSV exports of coded segments and of
+  statements, a coded passage of a transcript carries two more columns at the end: `speaker`,
+  and `time`, the moment its paragraph begins in the recording. Scripts that read the files
+  by column position are not affected; the columns are empty for other documents.
+- **Downloaded Whisper models are marked** — the list of models says which ones are already
+  on this computer and so work without an internet connection.
 
 ### Changed
 - **AQDA now needs Python 3.11 or newer** (before: 3.10). With an older Python, `pipx upgrade
@@ -35,23 +69,19 @@ Not released yet; this section collects what the next version will contain.
   `pipx reinstall aqda --python python3.13` (or whichever version you installed).
 
 ### Improvements
-- **Long recordings open at once and play in Safari** — the player now fetches a recording
-  piece by piece instead of receiving it whole with the document. A document with a
-  recording opens immediately whatever its size, and jumping to a later minute works in
-  every browser. Coding and writing memos on a transcript no longer read the recording.
+- **Closing AQDA** syncs shared projects before it says so, and names the projects whose
+  latest changes could not be put in the shared folder.
+- **Backups no longer make other saves wait** — the backup before a colleague's version is
+  applied, or before a transcript is replaced, is a copy of the whole database and was made
+  while everything else had to wait, which could take long with many recordings.
+- **Importing many files at once** stores each document as soon as it is read, so a long PDF
+  no longer holds up other saves; a file over the size limit is refused before it is loaded.
 - **Moving a code is saved as one change** — dragging a code used to save every affected
   code separately, which could leave the order half saved after a failure.
 - **Text files with Windows line endings** are stored with single line ends, so positions of
   coded passages count the same way as in other programs that read an exported project.
 - **The analysis export (.json) explains its positions** and how a transcript's paragraphs
   (time and speaker) relate to the coded passages.
-- **Backups no longer make other saves wait** — the backup before a colleague's version is
-  applied, or before a transcript is replaced, is a copy of the whole database and was made
-  while everything else had to wait, which could take long with many recordings.
-- **Importing many files at once** stores each document as soon as it is read, so a long PDF
-  no longer holds up other saves; a file over the size limit is refused before it is loaded.
-- **Closing AQDA** syncs shared projects before it says so, and names the projects whose
-  latest changes could not be put in the shared folder.
 
 ### Bug fixes
 These came out of a second, general review of the whole application and its follow-up.
@@ -74,22 +104,11 @@ These came out of a second, general review of the whole application and its foll
 - **Memos**: an editor opened again right after saving could save the older text over the
   newer one; the text of a passage memo that could not be saved was lost (it is now kept in
   the Memos tab for copying); a memo title cut in the middle of an emoji could not be saved.
-- **Collaboration**: after you took over a colleague's version in a conflict, a later
-  version built on the one you gave up could replace your project as if it were an update;
-  it is now shown as a concurrent version. Exports made while a colleague's version arrived
-  could lose all document variables.
-- **Collaboration status**: the notice that a colleague's concurrent version waits for your
-  choice disappeared with your next edit; it now stays until you choose, and a reference
-  copy you deleted no longer counts as waiting. "Collaboration folder is unavailable" stayed
-  after the folder was back. A colleague's version that you took over was, in a rare case,
-  not passed on to the shared folder until your next edit.
-- **Collaboration, rare cases**: opening a shared project while an older copy of it lay in
-  the Trash replaced that copy without asking, also when it held work of its own; AQDA now
-  asks, as for a project that is not in the Trash. With "Use the reference version", an edit
-  made in the very moment of the switch could end up in neither version; the switch is now
-  refused and can be repeated. A shared file that the cloud program replaced while AQDA
+- **Collaboration**: exports made while a colleague's version arrived could lose all
+  document variables. "Collaboration folder is unavailable" stayed after the folder was back.
+- **Collaboration, rare cases**: a shared file that the cloud program replaced while AQDA
   read it is left for the next pass, and one colleague's unreadable file no longer keeps the
-  others' versions from arriving.
+  others' work from arriving.
 - **Deleting a document**: a memo linked only to a coded passage lost its link without the
   note that says which document and passage it was about. Deleting a very large number of
   documents at once (an imported table) could fail.
@@ -163,12 +182,7 @@ these:
   every document, and AQDA's own search stops sending a document excluded while it runs.
 - **Two windows choosing "Exclude documents" could undo each other's choice.**
 - **Shared projects**: a file in the shared folder that holds several projects is no longer
-  taken in; a reference copy you wrote in while it was being updated, or while you took its
-  version over, is no longer replaced or deleted; "Use this version for collaboration" no
-  longer takes a version newer than the one you were shown (AQDA updates the reference and
-  asks you to look again); when a colleague stops sharing and their file leaves the folder,
-  AQDA writes the current version there itself instead of leaving its own older file as the
-  newest.
+  taken in.
 - **A window could stay on old contents** after a colleague's version with the same
   revision number replaced the project in another window.
 - **Importing a damaged project file could turn model codings into hand codings** — a file

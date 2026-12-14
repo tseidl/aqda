@@ -48,7 +48,6 @@ export interface Project {
   shared_last_snapshot_id?: string | null;
   shared_last_sync_at?: string | null;
   shared_sync_error?: string | null;
-  is_conflict_mirror?: number;
 }
 
 export interface SharedDiscoveredProject {
@@ -61,6 +60,10 @@ export interface SharedDiscoveredProject {
   updated_by: string;
   head_count: number;
   local_project_id?: number | null;
+  /** The local copy belongs to the same start of sharing and will be combined. */
+  /** Saved by an older AQDA only: cannot be opened yet. */
+  needs_update?: boolean;
+  local_joins?: boolean;
   linked_project_id?: number | null;
 }
 
@@ -88,24 +91,68 @@ export interface SharedStatus {
   last_checked_at?: string | null;
 }
 
-export interface ConflictResolutionResult {
-  project_id: number;
-  choice: 'use_reference' | 'keep_current';
-  archived_project_id?: number | null;
-  archived_project_name?: string | null;
-  backup_path?: string | null;
-  message: string;
+/** A note about what a collaborator's version brought. */
+export interface ArrivalNote {
+  id: number;
+  created_at: string;
+  from: string[];
+  added: Record<string, number>;
+  changed: number;
+  removed: { kind: string; name: string }[];
+  removed_codings: number;
+  trashed: string[];
+  points: number;
+  /** One line per thing that arrived, for the list behind "Show what". */
+  details?: ArrivalDetail[];
+}
+
+export interface ArrivalDetail {
+  what: 'added' | 'changed' | 'removed' | 'restored';
+  kind: string;
+  name: string;
+  /** For a change: what was changed (definition, name, …). */
+  text: string;
+  code?: string;
+  document?: string;
+  by?: string;
+}
+
+/** Something two people changed at the same time, or that was kept although removed. */
+export interface OpenPoint {
+  uid: string;
+  group: string;
+  token: string;
+  table: string;
+  record: string;
+  name: string;
+  kind: 'both_changed' | 'kept' | 'set_aside';
+  what?: string;
+  document?: string;
+  code?: string;
+  alternatives?: { index: number; by: string; text: string; shown: boolean }[];
+}
+
+/** A document, code or memo that a collaborator's version removed here. */
+export interface RemovedItem {
+  id: number;
+  kind: 'document' | 'code' | 'memo';
+  name: string;
+  detail: string;
+  removed_by: string;
+  removed_at: string;
+}
+
+export interface Arrivals {
+  notes: ArrivalNote[];
+  points: OpenPoint[];
+  removed: RemovedItem[];
 }
 
 export interface OpenSharedProjectResult {
   project_id: number;
   name: string;
-  needs_local_newer_choice?: boolean;
-  local_relation?: 'newer' | 'divergent';
-  /** The copy on this computer lies in the Trash; either choice brings it back. */
-  local_trashed?: boolean;
-  shared_name?: string;
-  folder?: string;
+  /** A copy from before sharing was started anew, kept as a project of its own. */
+  set_aside_project_id?: number | null;
   backup_path?: string | null;
 }
 
@@ -121,7 +168,12 @@ export interface ProjectImportConflict {
 }
 
 export interface ProjectImportResult {
-  imported: { id: number; name: string; action: 'create' | 'update' | 'copy'; lineage_id: string }[];
+  imported: {
+    id: number; name: string; action: 'create' | 'update' | 'copy'; lineage_id: string;
+    /** The file's work was combined with the local project (nothing replaced). */
+    combined?: boolean;
+    note?: ArrivalNote | null;
+  }[];
   conflicts: ProjectImportConflict[];
   unchanged: { id: number; name: string; lineage_id: string; reason: 'unchanged' | 'local_newer' }[];
   count: number;
@@ -495,24 +547,29 @@ export const shared = {
   syncProject: (projectId: number) =>
     request(`/shared/projects/${projectId}/sync`, { method: 'POST' }),
   syncAll: () => request('/shared/sync', { method: 'POST' }),
-  openProject: (
-    folder: string,
-    localNewerChoice?: 'use_shared' | 'use_local',
-  ) => request<OpenSharedProjectResult>('/shared/open', {
-      method: 'POST', body: JSON.stringify({
-        folder,
-        local_newer_choice: localNewerChoice,
-      }),
-    }),
+  openProject: (folder: string) => request<OpenSharedProjectResult>('/shared/open', {
+    method: 'POST', body: JSON.stringify({ folder }),
+  }),
   /** `force` stops sharing also when the collaboration folder cannot be reached. */
   unlinkProject: (projectId: number, force = false) =>
     request<void>(`/shared/projects/${projectId}/link${force ? '?force=true' : ''}`, { method: 'DELETE' }),
-  resolveConflict: (
-    conflictProjectId: number,
-    choice: 'use_reference' | 'keep_current',
-  ) => request<ConflictResolutionResult>(`/shared/conflicts/${conflictProjectId}/resolve`, {
-    method: 'POST', body: JSON.stringify({ choice }),
-  }),
+  /** What came from collaborators: notes not yet read, open points, removed things. */
+  arrivals: (projectId: number) => request<Arrivals>(`/shared/projects/${projectId}/arrivals`),
+  notesSeen: (projectId: number) =>
+    request<void>(`/shared/projects/${projectId}/notes/seen`, { method: 'POST' }),
+  /** Put away AQDA's note on a project that is not shared. */
+  noteRead: (projectId: number) =>
+    request<void>(`/shared/projects/${projectId}/note/read`, { method: 'POST' }),
+  decidePoint: (projectId: number, point: OpenPoint, choice: number | 'keep' | 'place' | 'remove') =>
+    request<void>(`/shared/projects/${projectId}/points/decide`, {
+      method: 'POST',
+      body: JSON.stringify({ uid: point.uid, group: point.group, choice, token: point.token }),
+    }),
+  restoreRemoved: (projectId: number, itemId: number) =>
+    request<{ kind: string; name: string; codings: number }>(
+      `/shared/projects/${projectId}/removed/${itemId}/restore`, { method: 'POST' }),
+  discardRemoved: (projectId: number, itemId: number) =>
+    request<void>(`/shared/projects/${projectId}/removed/${itemId}`, { method: 'DELETE' }),
 };
 
 export const system = {
@@ -650,7 +707,7 @@ export const codes = {
   list: (projectId: number) => request<Code[]>(`/codes?project_id=${projectId}`),
   create: (data: { project_id: number; name: string; parent_id?: number; description?: string; color?: string }) =>
     request<Code>('/codes', { method: 'POST', body: JSON.stringify(data) }),
-  update: (id: number, data: Partial<Code>) =>
+  update: (id: number, data: Partial<Code> & { base_name?: string; base_description?: string }) =>
     request<Code>(`/codes/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
   /** Put codes under one parent in the given order, as one change (used by drag and drop). */
   reorder: (data: { project_id: number; parent_id: number | null; moved_id: number; ordered_ids: number[] }) =>

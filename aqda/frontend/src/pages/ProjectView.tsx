@@ -1,5 +1,5 @@
 import { useState, useCallback, useRef, useMemo, useEffect } from 'react';
-import { useParams, Link, useNavigate } from 'react-router-dom';
+import { useParams, Link } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowLeft, Upload, FileText, Tags, StickyNote, Search,
@@ -20,10 +20,11 @@ import type { MentionCandidate } from '../components/mentions';
 import { useSelectionRepair } from '../components/selectionRepair';
 import { CloseAqdaButton } from '../components/CloseAqdaButton';
 import { TableImportDialog } from '../components/TableImportDialog';
+import { CollaborationArrivals } from '../components/CollaborationArrivals';
 import { RUN_PAUSE_PREFIX } from '../components/coderLayers';
 import { orderCodes, type CodeSort } from '../components/codeOrder';
 import { useStoredState } from '../components/storedState';
-import { dropMemoDraftsOfProject, keepMemoDraft } from '../components/memoDrafts';
+import { keepMemoDraft } from '../components/memoDrafts';
 
 type Tab = 'codes' | 'documents' | 'memos' | 'segments' | 'ai';
 
@@ -52,7 +53,6 @@ export function ProjectView() {
   const { projectId: pid } = useParams();
   const projectId = Number(pid);
   const queryClient = useQueryClient();
-  const navigate = useNavigate();
 
   const [activeTab, setActiveTab] = useState<Tab>('documents');
   // The AI panel is created when first opened and then kept (hidden) while other tabs are
@@ -147,6 +147,8 @@ export function ProjectView() {
       queryClient.invalidateQueries({ queryKey: ['model-run'] });
       // An open merge confirmation states counts that may have changed.
       queryClient.invalidateQueries({ queryKey: ['merge-impact'] });
+      // What a collaborator's version brought, and what it left to decide.
+      queryClient.invalidateQueries({ queryKey: ['arrivals', projectId] });
     }
     lastProjectState.current = projectState;
   }, [projectState, projectId, queryClient]);
@@ -211,32 +213,6 @@ export function ProjectView() {
         alert(reason);
       }
     },
-  });
-
-  const resolveConflictMut = useMutation({
-    mutationFn: (choice: 'use_reference' | 'keep_current') =>
-      shared.resolveConflict(projectId, choice),
-    onSuccess: (result, choice) => {
-      // Taking over the reference version deletes the reference copy that is open here;
-      // memo edits kept for it in this browser go with it.
-      if (choice === 'use_reference') dropMemoDraftsOfProject(projectId);
-      setSelectedDocId(null);
-      setSelectedCodeId(null);
-      setSelectedMemoId(null);
-      lastProjectState.current = undefined;
-      queryClient.invalidateQueries({ queryKey: ['projects'] });
-      queryClient.invalidateQueries({ queryKey: ['projects-trash'] });
-      queryClient.invalidateQueries({ queryKey: ['shared-status'] });
-      queryClient.invalidateQueries({ queryKey: ['project', result.project_id] });
-      queryClient.invalidateQueries({ queryKey: ['documents', result.project_id] });
-      queryClient.invalidateQueries({ queryKey: ['codes', result.project_id] });
-      queryClient.invalidateQueries({ queryKey: ['codings'] });
-      queryClient.invalidateQueries({ queryKey: ['memos', result.project_id] });
-      queryClient.invalidateQueries({ queryKey: ['coding-fields', result.project_id] });
-      alert(result.message);
-      navigate(`/project/${result.project_id}`);
-    },
-    onError: (error: Error) => setCollaborationNotice(error.message),
   });
 
   const { data: docList = [], dataUpdatedAt: docsUpdatedAt } = useQuery({
@@ -689,7 +665,7 @@ export function ProjectView() {
           ) : (
             <div className="flex items-center gap-1.5">
               <h1 className="font-semibold text-gray-900">{project?.name ?? '...'}</h1>
-              {project && !project.is_conflict_mirror && (
+              {project && (
                 <button
                   onClick={() => {
                     setProjectNameDraft(project.name);
@@ -705,11 +681,7 @@ export function ProjectView() {
           )}
         </div>
         <div className="flex items-center gap-2">
-          {project?.is_conflict_mirror ? (
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-amber-50 text-amber-800 text-xs font-medium" title="This reference follows the collaborator's concurrent branch">
-              <AlertTriangle size={14} /> Collaborator reference
-            </span>
-          ) : project?.shared_folder ? (
+          {project?.shared_folder ? (
             <div className="flex items-center gap-1">
               <span className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium ${
                 syncPausedForRun
@@ -918,43 +890,23 @@ export function ProjectView() {
         ) : (
           <div className="shrink-0 flex items-start gap-3 border-b border-amber-200 bg-amber-50 px-4 py-2.5 text-sm text-amber-900">
             <AlertTriangle size={17} className="mt-0.5 shrink-0" />
-            <span>{project.shared_sync_error}</span>
+            <span className="flex-1">{project.shared_sync_error}</span>
+            {!project.shared_folder && (
+              <button
+                onClick={() => shared.noteRead(projectId).then(() => {
+                  queryClient.invalidateQueries({ queryKey: ['project', projectId] });
+                  queryClient.invalidateQueries({ queryKey: ['projects'] });
+                })}
+                className="text-xs font-medium text-amber-800 hover:text-amber-950 underline"
+              >
+                OK
+              </button>
+            )}
           </div>
         )
       )}
 
-      {Boolean(project?.is_conflict_mirror) && (
-        <div className="shrink-0 flex flex-wrap items-center gap-3 border-b border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-950">
-          <div className="flex-1 min-w-64">
-            <p className="font-medium">Which version should collaboration continue from?</p>
-            <p className="text-xs text-blue-800 mt-0.5">
-              Agree with your collaborator first. AQDA preserves the version you do not choose.
-            </p>
-          </div>
-          <button
-            onClick={() => {
-              if (confirm('Use this collaborator version as the shared project on this computer? AQDA will create a full backup and keep your current version as a clearly named local archive.')) {
-                resolveConflictMut.mutate('use_reference');
-              }
-            }}
-            disabled={resolveConflictMut.isPending}
-            className="px-3 py-1.5 rounded-md bg-blue-700 text-white text-xs font-medium hover:bg-blue-800 disabled:opacity-50"
-          >
-            Use this version for collaboration
-          </button>
-          <button
-            onClick={() => {
-              if (confirm('Keep your current shared version and move this collaborator reference to Trash? If the other branch keeps changing, AQDA will show it again.')) {
-                resolveConflictMut.mutate('keep_current');
-              }
-            }}
-            disabled={resolveConflictMut.isPending}
-            className="px-3 py-1.5 rounded-md bg-white border border-blue-300 text-blue-800 text-xs font-medium hover:bg-blue-100 disabled:opacity-50"
-          >
-            Keep my current shared version
-          </button>
-        </div>
-      )}
+      <CollaborationArrivals projectId={projectId} shared={Boolean(project?.shared_folder)} />
 
       {collaborationNotice && (
         <div className="shrink-0 flex items-start gap-3 border-b border-amber-200 bg-amber-50 px-4 py-2.5 text-sm text-amber-900">

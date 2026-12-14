@@ -376,18 +376,38 @@ async def test_a_database_copy_with_later_work_is_not_taken_for_an_older_version
     await projects.update_project(project, projects.ProjectUpdate(description="later work"))
     database = (home / "aqda.db").read_bytes()
 
+    # The copy holds work that no saved version of the project knows. It is neither
+    # reported as "nothing new" nor quietly mixed in: AQDA asks, and either answer works.
     use_data_dir(away)
     result = await projects.import_from_db(upload(database), mode="auto")
-    assert [item["action"] for item in result["imported"]] == ["update"]
-    assert (await rows("SELECT description FROM project"))[0]["description"] == "later work"
+    assert result["imported"] == [] and result["unchanged"] == []
+    assert [item["relation"] for item in result["conflicts"]] == ["conflict"]
+    lineage = result["conflicts"][0]["lineage_id"]
+    kept = await projects.import_from_db(upload(database), mode="copy", target_lineage_id=lineage)
+    assert kept["imported"][0]["action"] == "copy"
+    await projects.import_from_db(upload(database), mode="replace", target_lineage_id=lineage)
+    descriptions = {row["description"] for row in await rows("SELECT description FROM project")}
+    assert descriptions == {"later work"}
 
-    # Had the second computer gone on as well, neither would be an update of the other.
-    away_id = (await rows("SELECT id FROM project"))[0]["id"]
-    use_data_dir(home)
-    await projects.update_project(project, projects.ProjectUpdate(description="home again"))
-    database = (home / "aqda.db").read_bytes()
-    use_data_dir(away)
-    await projects.update_project(away_id, projects.ProjectUpdate(description="away too"))
-    result = await projects.import_from_db(upload(database), mode="auto")
-    assert result["imported"] == [] and len(result["conflicts"]) == 1
-    assert (await rows("SELECT description FROM project"))[0]["description"] == "away too"
+
+# A code's definition is saved a moment after typing stops. A save that started from a
+# text which has been replaced since (another window, a collaborator's version that
+# arrived) is refused instead of silently taking that change away.
+@pytest.mark.asyncio
+async def test_a_definition_save_does_not_replace_a_change_it_never_saw(tmp_path, use_data_dir):
+    project, _ = await project_with_document(tmp_path, use_data_dir)
+    code = (await codes.create_code(codes.CodeCreate(project_id=project, name="Trust")))["id"]
+    await codes.update_code(code, codes.CodeUpdate(description="Ben's careful definition"))
+    with pytest.raises(HTTPException) as refused:
+        await codes.update_code(
+            code, codes.CodeUpdate(description="Anna's draft", base_description="")
+        )
+    assert refused.value.status_code == 409
+    assert (await rows("SELECT description FROM code"))[0]["description"] == (
+        "Ben's careful definition")
+    # Started from the current text, or chosen knowingly over it, the save goes through.
+    await codes.update_code(
+        code,
+        codes.CodeUpdate(description="Anna's draft", base_description="Ben's careful definition"),
+    )
+    assert (await rows("SELECT description FROM code"))[0]["description"] == "Anna's draft"

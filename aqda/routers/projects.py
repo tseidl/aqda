@@ -18,6 +18,7 @@ from aqda.db import (
     id_chunks,
     read_snapshot_format_async,
 )
+from aqda.services import combine, shared_state
 from aqda.services.coding_fields import project_has_runs_or_fields
 from aqda import db as db_module
 from aqda.services.coding_runs import refuse_while_run_in_progress
@@ -43,9 +44,7 @@ async def list_projects():
         cursor = await db.execute(
             "SELECT p.*, "
             "(SELECT COUNT(*) FROM document WHERE project_id=p.id) as doc_count, "
-            "(SELECT COUNT(*) FROM code WHERE project_id=p.id AND deleted_at IS NULL) as code_count, "
-            "EXISTS(SELECT 1 FROM shared_conflict_branch b "
-            "WHERE b.conflict_project_id=p.id AND b.status='active') AS is_conflict_mirror "
+            "(SELECT COUNT(*) FROM code WHERE project_id=p.id AND deleted_at IS NULL) as code_count "
             "FROM project p WHERE p.deleted_at IS NULL ORDER BY p.modified_at DESC"
         )
         rows = await cursor.fetchall()
@@ -65,9 +64,7 @@ async def create_project(data: ProjectCreate):
         await db.commit()
         project_id = cursor.lastrowid
         cursor = await db.execute(
-            "SELECT p.*, EXISTS(SELECT 1 FROM shared_conflict_branch b "
-            "WHERE b.conflict_project_id=p.id AND b.status='active') "
-            "AS is_conflict_mirror FROM project p WHERE p.id=?",
+            "SELECT p.* FROM project p WHERE p.id=?",
             (project_id,),
         )
         return dict(await cursor.fetchone())
@@ -96,9 +93,7 @@ async def get_project(project_id: int):
     db = await get_db()
     try:
         cursor = await db.execute(
-            "SELECT p.*, EXISTS(SELECT 1 FROM shared_conflict_branch b "
-            "WHERE b.conflict_project_id=p.id AND b.status='active') "
-            "AS is_conflict_mirror FROM project p WHERE p.id=?",
+            "SELECT p.* FROM project p WHERE p.id=?",
             (project_id,),
         )
         row = await cursor.fetchone()
@@ -265,7 +260,8 @@ async def _check_newer_format(src) -> int:
 
 # Refuse to replace a project whose runs or fields an older-format package cannot carry.
 async def _check_older_format(dst, incoming_format: int, project) -> None:
-    if incoming_format < SNAPSHOT_FORMAT and await project_has_runs_or_fields(
+    # Model runs and coding fields are kept by every file from format 2 on.
+    if incoming_format < 2 and await project_has_runs_or_fields(
         dst, project["id"]
     ):
         raise SnapshotFormatError(older_format_message(project["name"]))
@@ -282,6 +278,9 @@ async def _delete_project_contents(dst, project_id: int) -> None:
     await dst.execute("DELETE FROM coding_run WHERE project_id=?", (project_id,))
     await dst.execute("DELETE FROM code_deletion_batch WHERE project_id=?", (project_id,))
     await dst.execute("DELETE FROM code WHERE project_id=?", (project_id,))
+    # Notes about arrivals and what collaborators removed belong to the contents that go.
+    await dst.execute("DELETE FROM shared_note WHERE project_id=?", (project_id,))
+    await dst.execute("DELETE FROM removed_item WHERE project_id=?", (project_id,))
 
 
 # Refuse a project file that holds views or triggers; see db.UNSAFE_PACKAGE_SQL.
@@ -344,108 +343,73 @@ async def _unique_project_name(dst, requested: str, suffix: str = "") -> str:
         counter += 1
 
 
-def _incoming_ancestor_ids(head_snapshot_id: str | None, snapshots: list[dict]) -> set[str]:
-    by_id = {item["snapshot_id"]: item for item in snapshots}
-    ancestors: set[str] = set()
-    current = head_snapshot_id
-    while current and current not in ancestors:
-        ancestors.add(current)
-        item = by_id.get(current)
-        current = item.get("parent_snapshot_id") if item else None
-    return ancestors
-
-
-# The versions a project knows, and which of them its current version descends from.
-# A project that took over a colleague's version in a conflict still holds the snapshots of
-# the version it gave up: those are known but not on the line to the current one.
-# Projects without a recorded current version (from older AQDA) count every known version
-# as their line. Returns (all known rows by snapshot ID, the IDs on the line).
-async def _known_versions(dst, local_project) -> tuple[dict, set[str]]:
-    cursor = await dst.execute(
-        "SELECT snapshot_id, parent_snapshot_id, revision FROM project_snapshot "
-        "WHERE project_id=?",
-        (local_project["id"],),
+# The history of changes a project file carries (None for a file of an older AQDA, and
+# for a copy of a whole database that holds work its history does not know).
+async def _incoming_state(src, source_project) -> dict | None:
+    rows = await _rows_if_table(
+        src, "SELECT * FROM shared_state WHERE project_id=?", (source_project["id"],)
     )
-    rows = {row["snapshot_id"]: row for row in await cursor.fetchall()}
-    head = _value(local_project, "head_snapshot_id")
-    if head not in rows:
-        return rows, set(rows)
-    lineage: set[str] = set()
-    current = head
-    while current in rows and current not in lineage:
-        lineage.add(current)
-        current = rows[current]["parent_snapshot_id"]
-    return rows, lineage
+    if not rows:
+        return None
+    try:
+        state = shared_state.unpack(rows[0]["state"])
+        if not (
+            isinstance(state, dict) and isinstance(state["records"], dict)
+            and isinstance(state["vector"], dict) and isinstance(state["writers"], dict)
+            and state["epoch"] == rows[0]["epoch"]
+        ):
+            raise ValueError("shape")
+        for record in state["records"].values():
+            entries = [entry for group in record["groups"].values() for entry in group]
+            if not isinstance(record["table"], str) or not all(
+                isinstance(entry, list) and len(entry) in (3, 4)
+                and isinstance(entry[0], str) and isinstance(entry[1], int)
+                for entry in entries
+            ):
+                raise ValueError("shape")
+        if not all(isinstance(n, int) for n in state["vector"].values()):
+            raise ValueError("shape")
+        if rows[0]["sealed_revision"] != _value(source_project, "revision"):
+            # A copy of a whole database (a backup) that holds work done after its
+            # history was last brought up to date. That work has no place in the history,
+            # and two such copies could not be told apart, so the file is not combined:
+            # it is offered as a separate project or in place of the local one.
+            return None
+    except Exception:
+        raise HTTPException(400, INCONSISTENT_FILE_MESSAGE)
+    return state
 
 
-async def _note_given_up_versions(dst, local_project, incoming_head, snapshots) -> None:
-    """Remember the versions a project gives up when another version replaces it.
-
-    Called in the step that replaces the project. The versions the project has held so far
-    and that the incoming one does not build on are the researcher's own, set aside by this
-    decision (and kept as a copy by the caller where that matters). A file in the shared
-    folder may still hold one of them: this computer's own file until the next version is
-    written, or the file of a colleague who has not moved on. The sync leaves those alone
-    (`shared_ignored_head`) instead of offering the researcher's discarded version again
-    as a colleague's concurrent work. Only what this project itself held is noted, never
-    what merely arrives in an incoming file's history: someone else's decision against a
-    version says nothing about whether this researcher has seen it. Work that a colleague
-    builds on a given-up version is new and arrives as a concurrent version.
-    """
-    rows, line = await _known_versions(dst, local_project)
-    if _value(local_project, "head_snapshot_id") not in rows:
-        return  # no recorded current version (older AQDA): nothing certain to note
-    for snapshot_id in line - _incoming_ancestor_ids(incoming_head, snapshots):
-        await dst.execute(
-            "INSERT OR IGNORE INTO shared_ignored_head (project_id, snapshot_id) VALUES (?, ?)",
-            (local_project["id"], snapshot_id),
-        )
-
-
-async def _classify_same_lineage(
-    dst,
-    local_project,
-    incoming_head: str | None,
-    incoming_revision: int,
-    incoming_snapshots: list[dict],
-) -> str:
-    """Return update, unchanged, local_newer, or conflict for a known lineage."""
-    if not incoming_head:
+# How a local project relates to a version in a file: "combine" (the file holds work this
+# computer lacks), "unchanged" (the same), "local_newer" (nothing new in it) or "conflict" (they cannot be
+# combined: one of them has no history of changes, or they come from different starts).
+async def _relation(dst, local_project, incoming_state: dict | None) -> str:
+    if incoming_state is None:
         return "conflict"
+    known = await shared_state.load(dst, local_project["id"])
+    if known is None or known["state"]["epoch"] != incoming_state["epoch"]:
+        return "conflict"
+    if not combine.contains(known["state"], incoming_state):
+        return "combine"
+    same = combine.contains(incoming_state, known["state"]) and (
+        known["sealed_revision"] == local_project["revision"]
+    )
+    return "unchanged" if same else "local_newer"
 
-    # Only the versions this project descends from count: a later version built on a
-    # given-up one is a conflict with the current one, not an update. So is the given-up
-    # version itself when it is imported by hand, which lets the researcher go back to it.
-    # The shared-folder sync does not ask about it again: replacing a project notes the
-    # versions it gave up (`_note_given_up_versions`).
-    rows, lineage = await _known_versions(dst, local_project)
-    local_snapshots = {snapshot_id: rows[snapshot_id]["revision"] for snapshot_id in lineage}
 
-    if incoming_head in local_snapshots:
-        # A file saved for sending records its version at the moment of saving. A copy of a
-        # whole database (a backup) can hold work done after the project's last recorded
-        # version, and then the version alone does not say which side is ahead.
-        recorded = next(
-            (s["revision"] for s in incoming_snapshots if s["snapshot_id"] == incoming_head),
-            incoming_revision,
-        )
-        if incoming_revision == recorded:
-            if local_project["revision"] == incoming_revision:
-                return "unchanged"
-            return "local_newer"
-        # The incoming project went on from that version. It is an update only if the local
-        # one still stands exactly there; otherwise both went on separately.
-        local_stands_there = (
-            _value(local_project, "head_snapshot_id") == incoming_head
-            and local_project["revision"] == local_snapshots[incoming_head]
-        )
-        return "update" if local_stands_there else "conflict"
+# Read a document's content or transcript from a project file, by the document's uid.
+def _texts_of(src, source_project_id: int):
+    async def texts(uid: str, kind: str):
+        column = "content" if kind == "content" else "transcript"
+        row = await (
+            await src.execute(
+                f"SELECT {column} FROM document WHERE project_id=? AND uid=?",
+                (source_project_id, uid),
+            )
+        ).fetchone()
+        return row[0] if row else None
 
-    incoming_ancestors = _incoming_ancestor_ids(incoming_head, incoming_snapshots)
-    for snapshot_id in incoming_ancestors:
-        if local_snapshots.get(snapshot_id) == local_project["revision"]:
-            return "update"
-    return "conflict"
+    return texts
 
 
 async def _rows_if_table(src, sql: str, params) -> list:
@@ -554,9 +518,10 @@ async def _copy_coding_fields(
     field_map: dict[int, int] = {}
     for field in fields:
         cursor = await dst.execute(
-            "INSERT INTO coding_field (project_id, name, kind, sort_order, created_at) "
-            "VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO coding_field (uid, project_id, name, kind, sort_order, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
             (
+                _value(field, "uid"),
                 target_project_id,
                 field["name"],
                 _value(field, "kind", "text") or "text",
@@ -602,10 +567,11 @@ async def _copy_project_contents(
     doc_map: dict[int, int] = {}
     for doc in docs:
         cursor = await dst.execute(
-            "INSERT INTO document (project_id, name, content, source_type, transcript, "
+            "INSERT INTO document (uid, project_id, name, content, source_type, transcript, "
             "transcript_info, label, exclude_from_ai, created_at, modified_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
+                _value(doc, "uid"),
                 target_project_id,
                 doc["name"],
                 doc["content"],
@@ -637,8 +603,7 @@ async def _copy_project_contents(
     source_batches = []
     try:
         cursor = await src.execute(
-            "SELECT id, root_code_id, deleted_at FROM code_deletion_batch "
-            "WHERE project_id=?",
+            "SELECT * FROM code_deletion_batch WHERE project_id=?",
             (source_project_id,),
         )
         source_batches = await cursor.fetchall()
@@ -652,10 +617,11 @@ async def _copy_project_contents(
     code_map: dict[int, int] = {}
     for code in source_codes:
         cursor = await dst.execute(
-            "INSERT INTO code (project_id, parent_id, name, description, color, sort_order, "
-            "created_at, deleted_at, deletion_batch_id) "
-            "VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO code (uid, project_id, parent_id, name, description, color, "
+            "sort_order, created_at, deleted_at, deletion_batch_id) "
+            "VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)",
             (
+                _value(code, "uid"),
                 target_project_id,
                 code["name"],
                 _value(code, "description", "") or "",
@@ -681,8 +647,9 @@ async def _copy_project_contents(
         if root_code_id is not None:
             await dst.execute(
                 "INSERT INTO code_deletion_batch "
-                "(id, project_id, root_code_id, deleted_at) VALUES (?, ?, ?, ?)",
+                "(uid, id, project_id, root_code_id, deleted_at) VALUES (?, ?, ?, ?, ?)",
                 (
+                    _value(batch, "uid"),
                     batch_map[batch["id"]],
                     target_project_id,
                     root_code_id,
@@ -713,7 +680,8 @@ async def _copy_project_contents(
             cursor = await dst.execute(
                 "INSERT INTO coding (document_id, code_id, start_pos, end_pos, selected_text, "
                 "coder, created_at, deleted_at, deletion_batch_id, offset_unit, repair_status, "
-                "run_id, accepted_from_run_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "run_id, accepted_from_run_id, uid, text_version) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     new_doc,
                     new_code,
@@ -728,6 +696,8 @@ async def _copy_project_contents(
                     _value(coding, "repair_status"),
                     run_map.get(_value(coding, "run_id")),
                     run_map.get(_value(coding, "accepted_from_run_id")),
+                    _value(coding, "uid"),
+                    _value(coding, "text_version"),
                 ),
             )
             coding_map[coding["id"]] = cursor.lastrowid
@@ -739,8 +709,8 @@ async def _copy_project_contents(
         for memo in await cursor.fetchall():
             await dst.execute(
                 "INSERT INTO memo (project_id, document_id, code_id, coding_id, start_pos, "
-                "end_pos, title, content, created_at, modified_at, offset_unit, repair_status) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "end_pos, title, content, created_at, modified_at, offset_unit, repair_status, "
+                "uid, text_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     target_project_id,
                     doc_map.get(_value(memo, "document_id")),
@@ -754,6 +724,8 @@ async def _copy_project_contents(
                     _value(memo, "modified_at"),
                     _value(memo, "offset_unit", "legacy_utf16") or "legacy_utf16",
                     _value(memo, "repair_status"),
+                    _value(memo, "uid"),
+                    _value(memo, "text_version"),
                 ),
             )
     except aiosqlite.OperationalError as exc:
@@ -875,7 +847,7 @@ async def import_package_bytes(
     content: bytes,
     mode: str = "auto",
     target_lineage_id: str | None = None,
-    copy_label: str = "conflicting copy",
+    copy_label: str = "separate copy",
     only_if_revision: int | None = None,
     only_if_head: str | None = None,
     only_lineage_id: str | None = None,
@@ -885,9 +857,7 @@ async def import_package_bytes(
     ``only_lineage_id`` limits the import to one project of the file, whatever else the
     file holds: the shared-folder sync names the project it looked at.
 
-    ``copy_label`` names a project kept beside the local one (mode "copy"): a file the
-    researcher imported stays a "conflicting copy", while shared-folder sync passes the
-    name its copy carries in the interface, "collaborator reference".
+    ``copy_label`` names a project kept beside the local one (mode "copy").
 
     ``only_if_revision`` and ``only_if_head`` (mode "replace") refuse the replacement when
     the local project has changed since the caller looked at it, for example since it was
@@ -941,6 +911,11 @@ async def import_package_bytes(
 
             incoming_format = await _check_newer_format(src)
 
+            states = {
+                source_project["id"]: await _incoming_state(src, source_project)
+                for source_project in source_projects
+            }
+
             # Decide what happens to each project in the file (create, copy, update) and
             # refuse what must not happen. It only reads, and is done twice: once to know
             # whether a backup is needed, and again inside the write step, where it counts.
@@ -955,6 +930,7 @@ async def import_package_bytes(
                     incoming_revision = int(_value(source_project, "revision", 0) or 0)
                     incoming_head = _value(source_project, "head_snapshot_id")
                     snapshots = await _source_snapshots(src, source_project["id"])
+                    incoming_state = states[source_project["id"]]
 
                     local_project = None
                     if lineage_id and mode in {"auto", "replace"}:
@@ -979,44 +955,27 @@ async def import_package_bytes(
                                 )
                             plans.append(("update", source_project, local_project, snapshots))
                             continue
-                        if local_project["deleted_at"] is not None:
-                            latest = next(
-                                (s for s in snapshots if s["snapshot_id"] == incoming_head), {}
-                            )
-                            conflicts.append({
-                                # How the project in the Trash relates to the incoming version
-                                # (update, unchanged, local_newer or conflict), for a caller
-                                # that may bring it back.
-                                "relation": await _classify_same_lineage(
-                                    dst, local_project, incoming_head, incoming_revision, snapshots
-                                ),
-                                "id": local_project["id"],
-                                "name": local_project["name"],
-                                "incoming_name": source_project["name"],
-                                "lineage_id": lineage_id,
-                                "local_revision": local_project["revision"],
-                                "incoming_revision": incoming_revision,
-                                "incoming_coder": latest.get("created_by", ""),
-                                "trashed": True,
-                            })
-                            continue
-                        classification = await _classify_same_lineage(
-                            dst, local_project, incoming_head, incoming_revision, snapshots
-                        )
-                        if classification == "update":
-                            plans.append(("update", source_project, local_project, snapshots))
-                        elif classification in {"unchanged", "local_newer"}:
+                        # Two versions of one project can be combined when both carry
+                        # the history of changes of the same start of sharing.
+                        relation = await _relation(dst, local_project, incoming_state)
+                        if local_project["deleted_at"] is None and relation == "combine":
+                            plans.append(("combine", source_project, local_project, snapshots))
+                        elif local_project["deleted_at"] is None and relation != "conflict":
                             unchanged.append({
                                 "id": local_project["id"],
                                 "name": local_project["name"],
                                 "lineage_id": lineage_id,
-                                "reason": classification,
+                                "reason": relation,
                             })
                         else:
                             latest = next(
                                 (s for s in snapshots if s["snapshot_id"] == incoming_head), {}
                             )
                             conflicts.append({
+                                # How the local project relates to the incoming version
+                                # (combine, unchanged or conflict), for a caller that may
+                                # bring a project back from the Trash.
+                                "relation": relation,
                                 "id": local_project["id"],
                                 "name": local_project["name"],
                                 "incoming_name": source_project["name"],
@@ -1033,7 +992,7 @@ async def import_package_bytes(
                 # Replacing a project re-creates every record ID, which a model run in
                 # progress would not survive; a new project from the file is always fine.
                 for action, _, local_project, _ in plans:
-                    if action == "update":
+                    if action in ("update", "combine"):
                         await refuse_while_run_in_progress(
                             dst, [local_project["id"]],
                             f"replace the contents of “{local_project['name']}”",
@@ -1043,7 +1002,8 @@ async def import_package_bytes(
                             [local_project["id"]],
                             f"replace the contents of “{local_project['name']}”",
                         )
-                        await _check_older_format(dst, incoming_format, local_project)
+                        if action == "update":
+                            await _check_older_format(dst, incoming_format, local_project)
                 return plans, conflicts, unchanged
 
             keep_row = await (
@@ -1062,7 +1022,7 @@ async def import_package_bytes(
             backed_up = {
                 local_project["id"]: state(local_project)
                 for action, _, local_project, _ in early_plans
-                if action == "update"
+                if action in ("update", "combine")
             }
             if backed_up:
                 backup_path = str(await asyncio.to_thread(create_shared_update_backup, keep))
@@ -1072,7 +1032,10 @@ async def import_package_bytes(
             # request that could edit the project.
             await dst.execute("BEGIN IMMEDIATE")
             plans, conflicts, unchanged = await plan_import()
-            updated = [local_project for action, _, local_project, _ in plans if action == "update"]
+            updated = [
+                local_project for action, _, local_project, _ in plans
+                if action in ("update", "combine")
+            ]
             if not updated:
                 backup_path = None
             elif any(backed_up.get(row["id"]) != state(row) for row in updated):
@@ -1084,9 +1047,24 @@ async def import_package_bytes(
                 incoming_revision = int(_value(source_project, "revision", 0) or 0)
                 incoming_head = _value(source_project, "head_snapshot_id")
 
-                if action == "update":
+                note = None
+                if action == "combine":
+                    # The colleague's work is combined into the project where it lies:
+                    # records keep their IDs, and nothing of either side is replaced.
                     project_id = local_project["id"]
-                    await _note_given_up_versions(dst, local_project, incoming_head, snapshots)
+                    note = await shared_state.receive_state(
+                        dst, project_id, states[source_project["id"]],
+                        _texts_of(src, source_project["id"]),
+                    )
+                    name = local_project["name"]
+                    if note is None:
+                        unchanged.append({
+                            "id": project_id, "name": name, "lineage_id": incoming_lineage,
+                            "reason": "local_newer",
+                        })
+                        continue
+                elif action == "update":
+                    project_id = local_project["id"]
                     kept_embeddings = await _set_embeddings_aside(dst, project_id)
                     await _delete_project_contents(dst, project_id)
                     await dst.execute(
@@ -1106,6 +1084,7 @@ async def import_package_bytes(
                         src, dst, source_project, project_id, snapshots
                     )
                     await _restore_embeddings(dst, project_id, kept_embeddings)
+                    await shared_state.adopt_state(dst, project_id, states[source_project["id"]])
                     name = source_project["name"]
                 else:
                     if action == "copy":
@@ -1145,12 +1124,20 @@ async def import_package_bytes(
                     await _copy_project_contents(
                         src, dst, source_project, project_id, history
                     )
+                    if action == "create":
+                        await shared_state.adopt_state(
+                            dst, project_id, states[source_project["id"]]
+                        )
 
                 imported.append({
                     "id": project_id,
                     "name": name,
-                    "action": action,
-                    "lineage_id": incoming_lineage if action == "update" else lineage_id,
+                    "action": "update" if action == "combine" else action,
+                    "combined": action == "combine",
+                    "note": note,
+                    "lineage_id": (
+                        incoming_lineage if action in ("update", "combine") else lineage_id
+                    ),
                 })
 
             if imported:
@@ -1179,122 +1166,3 @@ async def import_package_bytes(
         "count": len(imported),
         "backup_path": backup_path,
     }
-
-
-async def refresh_conflict_copy(
-    content: bytes,
-    target_project_id: int,
-    source_lineage_id: str,
-    only_if_revision: int | None = None,
-    branch_id: int | None = None,
-    branch_snapshot: tuple[str, str] | None = None,
-) -> dict | None:
-    """Refresh an untouched local conflict mirror from a newer remote snapshot.
-
-    Conflict mirrors deliberately have their own local lineage, so the normal
-    import classifier must not mistake them for the shared project itself. This
-    targeted replacement preserves the mirror's ID, name, and local-only status
-    while remapping all child-record IDs atomically.
-
-    ``only_if_revision`` is the state in which the caller found the copy untouched. The
-    write step looks again: a copy edited or put in the Trash since then is left alone
-    and None is returned. ``branch_id`` and ``branch_snapshot`` (version, file path) name
-    the record of the concurrent version, which takes the copy's new state in the same
-    write, so that no edit can fall between the two.
-    """
-    if not content:
-        raise HTTPException(400, "The project snapshot is empty")
-    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".db")
-
-    src = dst = None
-    try:
-        with tmp:
-            tmp.write(content)
-        src = await aiosqlite.connect(tmp.name)
-        src.row_factory = aiosqlite.Row
-        # First statement on a file from outside: nothing in its schema is trusted.
-        await src.execute("PRAGMA trusted_schema=OFF")
-        dst = await get_db()
-
-        check = await (await src.execute("PRAGMA quick_check")).fetchone()
-        if not check or check[0] != "ok":
-            raise HTTPException(400, "The collaboration snapshot is incomplete or corrupted")
-        await _refuse_unsafe_package(src)
-        try:
-            source_project = await (
-                await src.execute(
-                    "SELECT * FROM project WHERE lineage_id=? AND deleted_at IS NULL",
-                    (source_lineage_id,),
-                )
-            ).fetchone()
-        except aiosqlite.OperationalError as exc:
-            raise HTTPException(400, "The collaboration snapshot is missing lineage data") from exc
-        if not source_project:
-            raise HTTPException(400, "The expected project is missing from the collaboration snapshot")
-        incoming_format = await _check_newer_format(src)
-
-        await dst.execute("BEGIN IMMEDIATE")
-        target = await (
-            await dst.execute("SELECT * FROM project WHERE id=?", (target_project_id,))
-        ).fetchone()
-        if not target:
-            raise HTTPException(404, "Conflict copy no longer exists")
-        if only_if_revision is not None and (
-            target["revision"] != only_if_revision or target["deleted_at"] is not None
-        ):
-            await dst.rollback()
-            return None
-        await refuse_while_run_in_progress(
-            dst, [target_project_id], f"update the reference copy “{target['name']}”"
-        )
-        refuse_while_transcribing(
-            [target_project_id], f"update the reference copy “{target['name']}”"
-        )
-        await _check_older_format(dst, incoming_format, target)
-
-        kept_embeddings = await _set_embeddings_aside(dst, target_project_id)
-        await _delete_project_contents(dst, target_project_id)
-        await dst.execute(
-            "DELETE FROM project_snapshot WHERE project_id=?", (target_project_id,)
-        )
-        await dst.execute(
-            "UPDATE project SET description=?, modified_at=datetime('now'), "
-            "deleted_at=NULL, revision=revision+1, head_snapshot_id=NULL, "
-            "shared_folder=NULL, shared_last_published_revision=NULL, "
-            "shared_last_snapshot_id=NULL, shared_last_sync_at=NULL WHERE id=?",
-            (
-                _value(source_project, "description", "") or "",
-                target_project_id,
-            ),
-        )
-        await _copy_project_contents(src, dst, source_project, target_project_id, [])
-        await _restore_embeddings(dst, target_project_id, kept_embeddings)
-
-        from aqda.services.offsets import repair_legacy_offsets
-
-        await repair_legacy_offsets(dst, [target_project_id])
-        refreshed = await (
-            await dst.execute("SELECT * FROM project WHERE id=?", (target_project_id,))
-        ).fetchone()
-        if branch_id is not None:
-            assignments = ["conflict_base_revision=?", "updated_at=datetime('now')"]
-            values: list = [refreshed["revision"]]
-            if branch_snapshot is not None:
-                assignments += ["latest_snapshot_id=?", "latest_snapshot_path=?"]
-                values += list(branch_snapshot)
-            await dst.execute(
-                f"UPDATE shared_conflict_branch SET {', '.join(assignments)} WHERE id=?",
-                [*values, branch_id],
-            )
-        await dst.commit()
-        return dict(refreshed)
-    except Exception:
-        if dst and dst.in_transaction:
-            await dst.rollback()
-        raise
-    finally:
-        if src:
-            await src.close()
-        if dst:
-            await dst.close()
-        Path(tmp.name).unlink(missing_ok=True)

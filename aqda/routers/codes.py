@@ -8,7 +8,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from aqda import db as db_module
-from aqda.db import get_db, touch_project
+from aqda.db import ensure_uids, get_db, touch_project
 from aqda.services.coding_runs import next_code_color
 from aqda.services.coding_fields import field_answers_by_id, find_duplicate_coding
 
@@ -32,6 +32,17 @@ class CodeUpdate(BaseModel):
     description: str | None = None
     color: str | None = None
     sort_order: int | None = None
+    # What the editor started from. A definition is saved a moment after typing stops;
+    # if it was changed in between (another window, a collaborator's version), the save
+    # would silently replace that change. With the base given, it is refused instead.
+    base_name: str | None = None
+    base_description: str | None = None
+
+
+CODE_CHANGED_MESSAGE = (
+    "This code was changed somewhere else in the meantime (in another window, or by a "
+    "version from the shared folder), so your change was not saved over it."
+)
 
 
 async def _would_create_cycle(db, code_id: int, new_parent_id: int | None) -> bool:
@@ -201,6 +212,13 @@ async def update_code(code_id: int, data: CodeUpdate):
         # exclude_unset (not exclude_none) so an explicit parent_id=null — moving a
         # code back to the top level — is applied rather than silently dropped.
         fields = data.model_dump(exclude_unset=True)
+        for field, base in (("name", "base_name"), ("description", "base_description")):
+            given = fields.pop(base, None)
+            if (
+                given is not None and field in fields
+                and (current[field] or "") != given and (current[field] or "") != fields[field]
+            ):
+                raise HTTPException(409, CODE_CHANGED_MESSAGE)
 
         # Prevent circular hierarchy
         if "parent_id" in fields:
@@ -691,6 +709,16 @@ async def merge_code(code_id: int, data: CodeMerge):
         await db.execute(
             "UPDATE coding_run SET proposed_parent_code_id=NULL WHERE proposed_parent_code_id=?",
             (code_id,),
+        )
+        # For collaborators: where the code went, so that what they attach to it before
+        # they learn of the merge follows to the target (see `services/combine.py`).
+        # Both codes need their permanent identity for that, also one made a moment ago.
+        await ensure_uids(db)
+        await db.execute(
+            "INSERT OR REPLACE INTO shared_merge_hint (project_id, source_uid, target_uid) "
+            "SELECT ?, s.uid, t.uid FROM code s, code t WHERE s.id=? AND t.id=? "
+            "AND s.uid IS NOT NULL AND t.uid IS NOT NULL",
+            (project_id, code_id, target_id),
         )
         await db.execute("DELETE FROM code WHERE id=?", (code_id,))
         await touch_project(db, project_id)

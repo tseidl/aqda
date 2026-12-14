@@ -44,7 +44,8 @@ CREATE TABLE IF NOT EXISTS document (
     label TEXT DEFAULT '',
     exclude_from_ai INTEGER DEFAULT 0,
     created_at TEXT DEFAULT (datetime('now')),
-    modified_at TEXT DEFAULT (datetime('now'))
+    modified_at TEXT DEFAULT (datetime('now')),
+    uid TEXT DEFAULT NULL
 );
 
 CREATE TABLE IF NOT EXISTS code (
@@ -57,7 +58,8 @@ CREATE TABLE IF NOT EXISTS code (
     sort_order INTEGER DEFAULT 0,
     created_at TEXT DEFAULT (datetime('now')),
     deleted_at TEXT DEFAULT NULL,
-    deletion_batch_id TEXT DEFAULT NULL
+    deletion_batch_id TEXT DEFAULT NULL,
+    uid TEXT DEFAULT NULL
 );
 
 CREATE TABLE IF NOT EXISTS coding (
@@ -74,7 +76,9 @@ CREATE TABLE IF NOT EXISTS coding (
     offset_unit TEXT NOT NULL DEFAULT 'codepoint',
     repair_status TEXT DEFAULT NULL,
     run_id INTEGER DEFAULT NULL REFERENCES coding_run(id),
-    accepted_from_run_id INTEGER DEFAULT NULL REFERENCES coding_run(id)
+    accepted_from_run_id INTEGER DEFAULT NULL REFERENCES coding_run(id),
+    uid TEXT DEFAULT NULL,
+    text_version TEXT DEFAULT NULL
 );
 
 CREATE TABLE IF NOT EXISTS memo (
@@ -90,7 +94,9 @@ CREATE TABLE IF NOT EXISTS memo (
     created_at TEXT DEFAULT (datetime('now')),
     modified_at TEXT DEFAULT (datetime('now')),
     offset_unit TEXT NOT NULL DEFAULT 'codepoint',
-    repair_status TEXT DEFAULT NULL
+    repair_status TEXT DEFAULT NULL,
+    uid TEXT DEFAULT NULL,
+    text_version TEXT DEFAULT NULL
 );
 
 CREATE TABLE IF NOT EXISTS document_variable (
@@ -138,9 +144,13 @@ CREATE TABLE IF NOT EXISTS code_deletion_batch (
     id TEXT PRIMARY KEY,
     project_id INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
     root_code_id INTEGER NOT NULL,
-    deleted_at TEXT NOT NULL
+    deleted_at TEXT NOT NULL,
+    uid TEXT DEFAULT NULL
 );
 
+-- The next two tables are no longer used (until 0.9 they held the versions a researcher
+-- had decided against and the collaborator reference copies). They stay so that a
+-- database from those versions opens unchanged.
 CREATE TABLE IF NOT EXISTS shared_ignored_head (
     project_id INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
     snapshot_id TEXT NOT NULL,
@@ -223,6 +233,7 @@ _V12_STATEMENTS = [
     kind TEXT NOT NULL DEFAULT 'text',
     sort_order INTEGER NOT NULL DEFAULT 0,
     created_at TEXT DEFAULT (datetime('now')),
+    uid TEXT DEFAULT NULL,
     UNIQUE(project_id, name)
 )""",
     """CREATE TABLE IF NOT EXISTS coding_field_value (
@@ -234,6 +245,75 @@ _V12_STATEMENTS = [
     "CREATE INDEX IF NOT EXISTS idx_coding_field_value_field ON coding_field_value(field_id)",
 ]
 _SCHEMA_TEMPLATE += "".join(f"\n{statement};\n" for statement in _V12_STATEMENTS)
+
+# Schema version 15: every record gets a permanent identity (`uid`) that is the same on
+# every computer, so that two versions of a project can be combined record by record
+# (see `services/combine.py`). It is filled in by `ensure_uids` whenever a project is read
+# for sharing or export; code that creates a record does not have to think of it, and a
+# copy that carries its uid along keeps it. (Not by a trigger: project files with triggers
+# are refused on import, and a copy of this database is such a file.)
+_UID_TABLES = ("document", "code", "coding", "memo", "coding_field", "code_deletion_batch")
+_NEW_UID = "lower(hex(randomblob(16)))"
+_V15_COLUMNS = [f"ALTER TABLE {table} ADD COLUMN uid TEXT DEFAULT NULL" for table in _UID_TABLES]
+_V15_COLUMNS += [
+    # The text a coding or a passage memo was made on (fingerprint), so that it is never
+    # shown at the same position of another text.
+    "ALTER TABLE coding ADD COLUMN text_version TEXT DEFAULT NULL",
+    "ALTER TABLE memo ADD COLUMN text_version TEXT DEFAULT NULL",
+]
+_V15_STATEMENTS = [
+    *(f"UPDATE {table} SET uid={_NEW_UID} WHERE uid IS NULL" for table in _UID_TABLES),
+    *(f"CREATE INDEX IF NOT EXISTS idx_{table}_uid ON {table}(uid)" for table in _UID_TABLES),
+]
+# The tables of version 15, part of the fresh schema as well (a project file has them).
+_V15_TABLES = [
+    # What this computer knows of a project that is shared or was passed on: who wrote
+    # which value (`state`), and the rows last derived from it (`view`), both compressed
+    # JSON. `sealed_revision` is the project revision whose work is recorded in the state.
+    """CREATE TABLE IF NOT EXISTS shared_state (
+    project_id INTEGER PRIMARY KEY REFERENCES project(id) ON DELETE CASCADE,
+    epoch TEXT NOT NULL,
+    state BLOB NOT NULL,
+    view BLOB NOT NULL,
+    sealed_revision INTEGER DEFAULT NULL,
+    published_digest TEXT DEFAULT NULL
+)""",
+    # A researcher's decision on an open point that leaves the shown value as it is.
+    """CREATE TABLE IF NOT EXISTS shared_decision (
+    project_id INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+    uid TEXT NOT NULL,
+    grp TEXT NOT NULL,
+    PRIMARY KEY (project_id, uid, grp)
+)""",
+    # What arrived from collaborators, for the note shown in the project (local).
+    """CREATE TABLE IF NOT EXISTS shared_note (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+    created_at TEXT DEFAULT (datetime('now')),
+    body TEXT NOT NULL,
+    seen_at TEXT DEFAULT NULL
+)""",
+    # What a collaborator's version removed here, kept on this computer so that it can
+    # be looked at and brought back (compressed JSON rows).
+    """CREATE TABLE IF NOT EXISTS removed_item (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT '',
+    removed_by TEXT NOT NULL DEFAULT '',
+    removed_at TEXT DEFAULT (datetime('now')),
+    payload BLOB NOT NULL
+)""",
+    # A code merged into another, noted until the next sealing records where it went.
+    """CREATE TABLE IF NOT EXISTS shared_merge_hint (
+    project_id INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+    source_uid TEXT NOT NULL,
+    target_uid TEXT NOT NULL,
+    PRIMARY KEY (project_id, source_uid)
+)""",
+]
+_SCHEMA_TEMPLATE += "".join(f"\n{statement};\n" for statement in _V15_TABLES)
 _POST_MIGRATION_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_coding_run_id ON coding(run_id)",
 ]
@@ -241,8 +321,9 @@ _POST_MIGRATION_INDEXES = [
 # Version of the project content carried by `.aqda` snapshots, independent of
 # `schema_version`. Raise it only when project content tables change, so an older AQDA can
 # tell that it would drop content. 2 = model coding runs and coding fields. A snapshot
-# without the setting was written by an older AQDA (format 1).
-SNAPSHOT_FORMAT = 2
+# without the setting was written by an older AQDA (format 1). 3 = permanent identities of
+# records and the history of changes that lets two versions be combined.
+SNAPSHOT_FORMAT = 3
 
 
 def _format_from_parts(setting_value: str | None, tables: set[str]) -> int:
@@ -398,6 +479,8 @@ MIGRATIONS = {
     14: [
         "ALTER TABLE document ADD COLUMN transcript_info TEXT DEFAULT NULL",
     ],
+    # Permanent identities and what combining versions needs (see `_V15_STATEMENTS`).
+    15: [*_V15_COLUMNS],
 }
 
 LATEST_SCHEMA_VERSION = max(MIGRATIONS)
@@ -595,6 +678,14 @@ async def get_db() -> aiosqlite.Connection:
     return db
 
 
+SHARING_RENEWED_NOTE = (
+    "AQDA now combines everyone's work instead of making you choose a version. For that, "
+    "sharing has to be started once more: one of you clicks Collaborate on this project "
+    "and picks the same folder; the others then open the project from “Shared projects "
+    "available”. Their own earlier copy stays in the project list."
+)
+
+
 async def _run_migrations(db: aiosqlite.Connection):
     """Apply pending schema migrations."""
     cursor = await db.execute(
@@ -603,6 +694,7 @@ async def _run_migrations(db: aiosqlite.Connection):
     row = await cursor.fetchone()
     current = int(row["value"]) if row else 1
 
+    renew_sharing = current < 15
     for target in sorted(MIGRATIONS.keys()):
         if current >= target:
             continue
@@ -634,6 +726,20 @@ async def _run_migrations(db: aiosqlite.Connection):
     )
     for sql in _POST_MIGRATION_INDEXES:
         await db.execute(sql)
+    # Run on every start, like the indexes: on a fresh database the columns come from the
+    # schema and the migration is never run, and all of these statements are repeatable.
+    for sql in _V15_STATEMENTS:
+        await db.execute(sql)
+    if renew_sharing:
+        # Versions are combined from 0.10.0 on, which older files in a shared folder
+        # cannot take part in. Sharing ends here once; one person shares the project
+        # again and the others open it from the folder (Timo, 2026-12-14: the simplest way).
+        await db.execute(
+            "UPDATE project SET shared_previous_folder=shared_folder, shared_folder=NULL, "
+            "shared_last_published_revision=NULL, shared_last_snapshot_id=NULL, "
+            "shared_sync_error=? WHERE shared_folder IS NOT NULL",
+            (SHARING_RENEWED_NOTE,),
+        )
     cursor = await db.execute("SELECT value FROM setting WHERE key='device_id'")
     device = await cursor.fetchone()
     if not device or not device["value"].strip():
@@ -642,6 +748,12 @@ async def _run_migrations(db: aiosqlite.Connection):
             (str(uuid.uuid4()),),
         )
     await db.commit()
+
+
+# Give every record that has none yet its permanent identity (see `_V15_STATEMENTS`).
+async def ensure_uids(db: aiosqlite.Connection) -> None:
+    for table in _UID_TABLES:
+        await db.execute(f"UPDATE {table} SET uid={_NEW_UID} WHERE uid IS NULL")
 
 
 async def touch_project(db: aiosqlite.Connection, project_id: int | None):

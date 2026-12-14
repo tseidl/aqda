@@ -1,4 +1,10 @@
-"""Automatic shared-folder collaboration using immutable project snapshots."""
+"""Shared-folder collaboration.
+
+Every computer writes its whole project, with the history of who changed what, into one
+file of its own in the project's folder. A sync pass combines every file that holds work
+this computer lacks into the local project (`services/combine.py`: any order of arrival
+gives the same result) and then writes this computer's file again if it has changed.
+"""
 
 from __future__ import annotations
 
@@ -24,10 +30,12 @@ from aqda.db import (
     get_db,
     read_snapshot_format,
 )
+from aqda.services import combine, shared_state
+from aqda.services.shared_state import unpack
 from aqda.services.transcription import (
     TranscriptionInProgressError,
-    refuse_while_transcribing,
     transcription_in_progress,
+    refuse_while_transcribing,
 )
 from aqda.services.coding_runs import (
     RUN_PAUSE_PREFIX,
@@ -53,6 +61,10 @@ class SnapshotInfo:
     parent_by_id: dict[str, str | None]
     mtime_ns: int
     snapshot_format: int = 1
+    # The start of sharing the file belongs to and how much of each writer's work it
+    # holds (None for a file of an AQDA that cannot combine versions).
+    epoch: str | None = None
+    vector: dict | None = None
 
 
 _sync_lock = asyncio.Lock()
@@ -101,6 +113,20 @@ def _inspect_snapshot(path: Path) -> SnapshotInfo:
         )
         if head is None:
             raise ValueError("snapshot head is missing from its history")
+        epoch = vector = None
+        has_state = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='shared_state'"
+        ).fetchone()
+        if has_state:
+            stored = connection.execute(
+                "SELECT epoch, state FROM shared_state WHERE project_id=?", (project["id"],)
+            ).fetchone()
+            if stored:
+                try:
+                    vector = dict(unpack(stored["state"])["vector"])
+                    epoch = stored["epoch"]
+                except Exception as exc:
+                    raise ValueError("unreadable history of changes") from exc
         return SnapshotInfo(
             path=path,
             lineage_id=project["lineage_id"],
@@ -112,6 +138,8 @@ def _inspect_snapshot(path: Path) -> SnapshotInfo:
             parent_by_id=parent_by_id,
             mtime_ns=path.stat().st_mtime_ns,
             snapshot_format=read_snapshot_format(connection),
+            epoch=epoch,
+            vector=vector,
         )
     finally:
         connection.close()
@@ -157,7 +185,11 @@ async def _read_inspected(info: SnapshotInfo) -> bytes | None:
     except (OSError, sqlite3.DatabaseError, ValueError):
         _snapshot_cache.pop(info.path, None)
         return None
-    if read.head_snapshot_id != info.head_snapshot_id or read.lineage_id != info.lineage_id:
+    # The history counts as well: a file written right after an update of AQDA can carry
+    # the version name of the file it replaces.
+    if (read.head_snapshot_id, read.lineage_id, read.epoch, read.vector) != (
+        info.head_snapshot_id, info.lineage_id, info.epoch, info.vector
+    ):
         _snapshot_cache.pop(info.path, None)
         return None
     return data
@@ -525,22 +557,11 @@ async def share_project(project_id: int, root_path: str | None = None) -> dict:
             raise HTTPException(404, "Project not found")
         db = await get_db()
         try:
-            mirror = await (
-                await db.execute(
-                    "SELECT 1 FROM shared_conflict_branch "
-                    "WHERE conflict_project_id=? AND status='active'",
-                    (project_id,),
-                )
-            ).fetchone()
             # Sharing publishes at once, and a half-finished run should not go out.
             await refuse_while_run_in_progress(db, [project_id], "share this project")
         finally:
             await db.close()
-        if mirror:
-            raise HTTPException(
-                409,
-                "This is a reference copy of concurrent work and cannot be shared separately.",
-            )
+        refuse_while_transcribing([project_id], "share this project")
         folder = Path(project["shared_folder"]) if project["shared_folder"] else None
         if folder is not None and root_path:
             requested_root = Path(root_path).expanduser().resolve()
@@ -577,285 +598,44 @@ async def share_project(project_id: int, root_path: str | None = None) -> dict:
             project["name"],
             project["lineage_id"],
         )
-        result = await _publish_project(project_id, force=True)
+        known = await _stored_state(project_id)
+        if known is not None:
+            # The folder may hold work of this very project that is not on this computer
+            # (in its own earlier file as well, after a backup was restored): that is
+            # taken in before this computer's file is written anew.
+            await _sync_project(project_id, publish=False)
+            known = await _stored_state(project_id)
+            own = _writer_snapshot_path(folder, await _device_id())
+            for info in await _snapshot_infos(folder):
+                if (
+                    info.path == own and known is not None
+                    and info.lineage_id == project["lineage_id"]
+                    and info.epoch == known["state"]["epoch"]
+                    and not combine.contains(known["state"], {"vector": info.vector})
+                ):
+                    # Writing now would replace the only copy of that work.
+                    raise HTTPException(
+                        409,
+                        "This computer's earlier file in the shared folder holds work that "
+                        "could not be read just now. Nothing was changed; try again in a "
+                        "moment.",
+                    )
+        result = await _publish_project(project_id, force=True, keep_status=known is not None)
         result["project_id"] = project_id
         return result
 
 
-async def _mark_ignored(project_id: int, snapshot_id: str) -> None:
-    db = await get_db()
-    try:
-        await db.execute(
-            "INSERT OR IGNORE INTO shared_ignored_head (project_id, snapshot_id) VALUES (?, ?)",
-            (project_id, snapshot_id),
-        )
-        await db.commit()
-    finally:
-        await db.close()
-
-
-async def _ignored_heads(project_id: int) -> set[str]:
-    db = await get_db()
-    try:
-        rows = await (
-            await db.execute(
-                "SELECT snapshot_id FROM shared_ignored_head WHERE project_id=?",
-                (project_id,),
-            )
-        ).fetchall()
-        return {row["snapshot_id"] for row in rows}
-    finally:
-        await db.close()
-
-
-MIRROR_REMOVED_MESSAGE = (
-    "Concurrent work still exists in the shared folder. Its local reference "
-    "copy was removed, so AQDA is no longer recreating it automatically."
-)
 FOLDER_UNAVAILABLE_MESSAGE = "Collaboration folder is unavailable"
-
-
-# The status line of a project that has one reference copy of a colleague's version.
-def _reference_copy_message(name: str) -> str:
-    return (
-        f'Concurrent edits detected; “{name}” is the single local '
-        "reference copy of the collaborator's branch and will keep updating."
-    )
-
-
-# The status line of a project whose reference copy the researcher has edited.
-def _edited_copy_message(name: str) -> str:
-    return (
-        f'Concurrent work continues, but “{name}” was edited '
-        "locally. AQDA will not overwrite those edits; agree which version to keep."
-    )
-
-
-# The concurrent versions of a project that still wait for a decision: those whose
-# reference copy exists and is not in the Trash. A copy the researcher removed is a
-# decision already taken, and nothing in the interface could resolve it any more.
-async def _open_branches(db, project_id: int) -> list:
-    return await (
-        await db.execute(
-            "SELECT b.id, b.conflict_base_revision, mirror.name, mirror.revision "
-            "FROM shared_conflict_branch b "
-            "JOIN project mirror ON mirror.id=b.conflict_project_id "
-            "WHERE b.project_id=? AND b.status='active' AND mirror.deleted_at IS NULL "
-            "ORDER BY b.id",
-            (project_id,),
-        )
-    ).fetchall()
-
-
-# What a project's status line says while concurrent versions wait for a decision, or
-# None when none does. Publishing a local edit must not make this notice disappear.
-def _open_branches_message(branches: list) -> str | None:
-    if not branches:
-        return None
-    if len(branches) > 1:
-        return f"{len(branches)} concurrent versions still need a resolution choice."
-    branch = branches[0]
-    if branch["revision"] != branch["conflict_base_revision"]:
-        return _edited_copy_message(branch["name"])
-    return _reference_copy_message(branch["name"])
-
-
-def _descends_from(info: SnapshotInfo, ancestor_snapshot_id: str) -> bool:
-    current: str | None = info.head_snapshot_id
-    seen: set[str] = set()
-    while current and current not in seen:
-        if current == ancestor_snapshot_id:
-            return True
-        seen.add(current)
-        current = info.parent_by_id.get(current)
-    return False
-
-
-async def _active_conflict_branches(project_id: int) -> list[dict]:
-    db = await get_db()
-    try:
-        rows = await (
-            await db.execute(
-                "SELECT b.*, p.name AS conflict_name, p.revision AS conflict_revision, "
-                "p.deleted_at AS conflict_deleted_at FROM shared_conflict_branch b "
-                "LEFT JOIN project p ON p.id=b.conflict_project_id "
-                "WHERE b.project_id=? AND b.status='active' ORDER BY b.id",
-                (project_id,),
-            )
-        ).fetchall()
-        return [dict(row) for row in rows]
-    finally:
-        await db.close()
-
-
-async def _update_conflict_branch(branch_id: int, **fields) -> None:
-    if not fields:
-        return
-    db = await get_db()
-    try:
-        assignments = ", ".join(f"{key}=?" for key in fields)
-        await db.execute(
-            f"UPDATE shared_conflict_branch SET {assignments}, "
-            "updated_at=datetime('now') WHERE id=?",
-            [*fields.values(), branch_id],
-        )
-        await db.commit()
-    finally:
-        await db.close()
-
-
-async def _refresh_known_conflict_branch(
-    project_id: int,
-    info: SnapshotInfo,
-) -> dict | None:  # the project's own status line is set by the sync pass, not here
-    """Update one existing conflict mirror when the remote branch advances.
-
-    Returning ``None`` means this head belongs to no known branch and should go
-    through normal conflict classification. Any returned dictionary means the
-    head was handled (including a dismissed or locally edited mirror).
-    """
-    branches = await _active_conflict_branches(project_id)
-    branch = next(
-        (
-            item
-            for item in branches
-            if item["source_lineage_id"] == info.lineage_id
-            and _descends_from(info, item["latest_snapshot_id"])
-        ),
-        None,
-    )
-    if branch is None:
-        return None
-
-    # The head is marked as handled only once it is: a refused refresh (an older AQDA's
-    # version, a model run in the copy) is retried and its message shown on every pass.
-    common_updates = {
-        "latest_snapshot_id": info.head_snapshot_id,
-        "latest_snapshot_path": str(info.path),
-    }
-    conflict_id = branch["conflict_project_id"]
-    if conflict_id is None or branch["conflict_deleted_at"] is not None:
-        message = MIRROR_REMOVED_MESSAGE
-        await _mark_ignored(project_id, info.head_snapshot_id)
-        await _update_conflict_branch(branch["id"], **common_updates)
-        return {
-            "handled": True,
-            "updated": False,
-            "reason": "mirror_removed",
-            "sync_error": message,
-        }
-
-    if branch["conflict_revision"] != branch["conflict_base_revision"]:
-        message = _edited_copy_message(branch["conflict_name"])
-        await _mark_ignored(project_id, info.head_snapshot_id)
-        await _update_conflict_branch(branch["id"], **common_updates)
-        return {
-            "handled": True,
-            "updated": False,
-            "reason": "mirror_edited",
-            "sync_error": message,
-        }
-
-    from aqda.routers.projects import refresh_conflict_copy
-
-    data = await _read_inspected(info)
-    if data is None:
-        # The file changed while it was read. Nothing is marked as handled, so the next
-        # pass sees the newer version.
-        return {"handled": True, "updated": False}
-    # The copy is replaced only if it is still as this pass found it; the step that replaces
-    # it looks again and notes the new state of the branch in the same write.
-    refreshed = await refresh_conflict_copy(
-        data,
-        conflict_id,
-        info.lineage_id,
-        only_if_revision=branch["conflict_base_revision"],
-        branch_id=branch["id"],
-        branch_snapshot=(info.head_snapshot_id, str(info.path)),
-    )
-    if refreshed is None:
-        # Edited (or put in the Trash) while the file was read: left as it is. The next
-        # pass finds it edited or removed and says so.
-        return {
-            "handled": True,
-            "updated": False,
-            "reason": "mirror_edited",
-            "sync_error": _edited_copy_message(branch["conflict_name"]),
-        }
-    await _mark_ignored(project_id, info.head_snapshot_id)
-    mirror_message = (
-        "Reference copy of concurrent collaborator work. It updates automatically; "
-        "agree which version to keep before coding here."
-    )
-    await _update_sync_state(conflict_id, shared_sync_error=mirror_message)
-    return {"handled": True, "updated": True, "project": refreshed}
-
-
-async def _create_conflict_copy(
-    project_id: int, info: SnapshotInfo, data: bytes, set_status: bool = True
-) -> dict | None:
-    """Keep a collaborator's diverged version beside the local project, as its reference.
-
-    ``data`` is the content of the file that ``info`` describes, read once by the caller.
-    A sync pass sets the project's status line itself (``set_status`` false).
-    """
-    from aqda.routers.projects import import_package_bytes
-
-    # Named like its badge and the documentation: "… (collaborator reference from Ben, date)".
-    result = await import_package_bytes(
-        data,
-        mode="copy",
-        target_lineage_id=info.lineage_id,
-        copy_label="collaborator reference",
-    )
-    if not result["imported"]:
-        return None
-    copied = result["imported"][0]
-    copied_project = await _project_row(copied["id"])
-    mirror_message = (
-        "Reference copy of concurrent collaborator work. It updates automatically; "
-        "agree which version to keep before coding here."
-    )
-    await _update_sync_state(copied["id"], shared_sync_error=mirror_message)
-    db = await get_db()
-    try:
-        await _record_conflict_branch(db, project_id, info, copied["id"], copied_project)
-    except Exception:
-        # Without its record the copy would not be known as this version's reference, and
-        # the next pass would make another one. Take it back; the next pass starts afresh.
-        if db.in_transaction:
-            await db.rollback()
-        await db.execute("DELETE FROM project WHERE id=?", (copied["id"],))
-        await db.commit()
-        raise
-    finally:
-        await db.close()
-    await _mark_ignored(project_id, info.head_snapshot_id)
-    if set_status:
-        await _update_sync_state(
-            project_id, shared_sync_error=_reference_copy_message(copied["name"])
-        )
-    return copied
-
-
-# Note which reference copy stands for which concurrent version.
-async def _record_conflict_branch(db, project_id, info, copy_id, copied_project) -> None:
-    await db.execute(
-        "INSERT INTO shared_conflict_branch "
-        "(project_id, source_lineage_id, anchor_snapshot_id, latest_snapshot_id, "
-        "latest_snapshot_path, conflict_project_id, conflict_base_revision) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (
-            project_id,
-            info.lineage_id,
-            info.head_snapshot_id,
-            info.head_snapshot_id,
-            str(info.path),
-            copy_id,
-            copied_project["revision"],
-        ),
-    )
-    await db.commit()
+OTHER_START_MESSAGE = (
+    "The shared folder also holds this project from another start of sharing (someone "
+    "shared their own copy of it again). Those versions are not combined with yours: "
+    "agree on one, and let the others open it from the folder."
+)
+OLDER_AQDA_MESSAGE = (
+    "The shared folder holds a version saved by an older AQDA, which cannot be combined "
+    "with yours. Ask your collaborators to update AQDA and open the project from the "
+    "folder again."
+)
 
 
 def _ready_to_publish(project, force: bool) -> bool:
@@ -868,43 +648,15 @@ def _ready_to_publish(project, force: bool) -> bool:
         return True
 
 
-async def _older_writer_warning(
-    project_id: int, folder: Path, infos: list[SnapshotInfo]
-) -> str | None:
-    """Warn when a collaborator's latest version in the folder came from an older AQDA.
-
-    Such an AQDA drops model coding runs and coding fields when it saves, so the warning
-    is shown only for a project that has them. A collaborator who has since updated but
-    not saved again still leaves an older file behind, hence the cautious wording.
-    """
-    project = await _project_row(project_id)
-    if not project:
-        return None
-    own_path = _writer_snapshot_path(folder, await _device_id())
-    older = any(
-        info.snapshot_format < SNAPSHOT_FORMAT
-        and info.lineage_id == project["lineage_id"]
-        and info.path != own_path
-        for info in infos
-    )
-    if not older:
-        return None
-    from aqda.services.coding_fields import project_has_runs_or_fields
-
-    db = await get_db()
-    try:
-        if not await project_has_runs_or_fields(db, project_id):
-            return None
-    finally:
-        await db.close()
-    return (
-        "The shared folder holds a version saved by an older AQDA. An older AQDA cannot "
-        "keep model coding runs or coding fields; ask collaborators to update AQDA before "
-        "they edit this project."
-    )
-
-
 # Return the label of a model run in progress in this project, or None.
+# Whether the project's history can be brought up to date now: not while a model run or
+# a transcription keeps changing it.
+async def quiet_enough_to_record(project_id: int) -> bool:
+    return not transcription_in_progress(project_id) and (
+        await _run_in_progress(project_id) is None
+    )
+
+
 async def _run_in_progress(project_id: int) -> str | None:
     db = await get_db()
     try:
@@ -928,6 +680,14 @@ async def _pause_for_run(
     }
 
 
+async def _stored_state(project_id: int) -> dict | None:
+    db = await get_db()
+    try:
+        return await shared_state.load(db, project_id)
+    finally:
+        await db.close()
+
+
 async def _sync_project(
     project_id: int,
     publish: bool = True,
@@ -937,31 +697,23 @@ async def _sync_project(
     if not project or not project["shared_folder"]:
         return {"project_id": project_id, "linked": False}
     if transcription_in_progress(project_id):
-        # A collaborator's version would re-create the recording under a new ID and the
-        # transcript being made would be lost. Skip this pass; the next one is seconds away.
+        # The finished transcript is stored in one step that expects the document as it
+        # was. Skip this pass; the next one is seconds away.
         return {
             "project_id": project_id, "linked": True, "paused_for_transcription": True,
             "imported": [], "conflicts": [], "published": None,
         }
     waiting_for = await _run_in_progress(project_id)
     if waiting_for is not None:
-        # A collaborator's version would re-create every ID under the running program,
-        # and a half-finished run should not be published: wait until it ends.
+        # A half-finished run should not be published, and a colleague's version should
+        # not change the project under the running program: wait until it ends.
         return await _pause_for_run(project_id, waiting_for)
     if (project["shared_sync_error"] or "").startswith(RUN_PAUSE_PREFIX):
-        # The run has ended or gone quiet; later steps set a new status if needed.
         await _update_sync_state(project_id, shared_sync_error=None)
     folder = Path(project["shared_folder"])
     if folder.is_symlink() or not folder.is_dir():
         await _update_sync_state(project_id, shared_sync_error=FOLDER_UNAVAILABLE_MESSAGE)
         return {"project_id": project_id, "linked": True, "error": "folder unavailable"}
-
-    infos = await _snapshot_infos(folder)
-    heads = _head_infos(infos, project["lineage_id"])
-    ignored = await _ignored_heads(project_id)
-    imported = []
-    conflicts = []
-    branch_errors: list[str] = []
 
     from aqda.routers.projects import (
         NEWER_FORMAT_MESSAGE,
@@ -969,109 +721,86 @@ async def _sync_project(
         import_package_bytes,
     )
 
-    for info in heads:
-        if info.head_snapshot_id in ignored or info.head_snapshot_id == project["head_snapshot_id"]:
-            continue
+    known = await _stored_state(project_id)
+    if known is None:
+        # Shared before this project had a history of changes: writing its file gives it one.
+        await _publish_project(project_id, force=True, keep_status=True)
+        known = await _stored_state(project_id)
+    infos = [
+        info for info in await _snapshot_infos(folder)
+        if info.lineage_id == project["lineage_id"]
+    ]
+    imported = []
+    notices: list[str] = []
+    for info in infos:
         if info.snapshot_format > SNAPSHOT_FORMAT:
-            # Nothing of it can be applied; say so instead of failing every sync pass.
-            branch_errors.append(NEWER_FORMAT_MESSAGE)
+            notices.append(NEWER_FORMAT_MESSAGE)
             continue
+        if info.epoch is None:
+            who = f" by {info.created_by}" if info.created_by else ""
+            notices.append(
+                f"{OLDER_AQDA_MESSAGE} (It was saved{who}; the file is {info.path.name} in "
+                "the project's folder. If that computer no longer takes part, the file "
+                "can be deleted.)"
+            )
+            continue
+        if info.epoch != known["state"]["epoch"]:
+            notices.append(OTHER_START_MESSAGE)
+            continue
+        if combine.contains(known["state"], {"vector": info.vector}):
+            continue  # nothing in it that this computer lacks (its own file, usually)
         try:
-            handled_branch = await _refresh_known_conflict_branch(project_id, info)
-            if handled_branch is not None:
-                if handled_branch.get("updated"):
-                    conflicts.append(handled_branch["project"])
-                if handled_branch.get("sync_error"):
-                    branch_errors.append(handled_branch["sync_error"])
-                continue
             data = await _read_inspected(info)
             if data is None:
-                # Replaced or unreadable just now; the next pass looks at it again.
-                continue
+                continue  # replaced or unreadable just now; the next pass looks again
             result = await import_package_bytes(
                 data, mode="auto", only_lineage_id=info.lineage_id
             )
-            if result["conflicts"]:
-                copied = await _create_conflict_copy(project_id, info, data, set_status=False)
-                if copied:
-                    conflicts.append(copied)
         except TranscriptionInProgressError:
-            # A transcription started since the check at the top of this pass (here or in a
-            # reference copy). Nothing to report: the next pass tries again.
             continue
         except (SnapshotFormatError, RunInProgressError) as exc:
-            # An older AQDA's version would drop runs or fields, or a model run started
-            # meanwhile (here or in a reference copy): keep the local project, report it,
-            # and try again on the next pass.
-            branch_errors.append(exc.detail)
+            notices.append(exc.detail)
             continue
         except (HTTPException, OSError, sqlite3.Error) as exc:
-            # One colleague's file that cannot be applied must not keep the other
-            # colleagues' versions from arriving, nor this computer's from going out.
-            branch_errors.append(str(getattr(exc, "detail", "") or exc))
+            # One colleague's file that cannot be combined must not keep the others'
+            # from arriving, nor this computer's work from going out.
+            notices.append(str(getattr(exc, "detail", "") or exc))
             continue
-        if result["imported"] and not result["conflicts"]:
-            imported.extend(result["imported"])
+        imported.extend(result["imported"])
+        known = await _stored_state(project_id)
+        if result["imported"]:
             await _update_sync_state(
                 project_id,
-                shared_last_published_revision=info.revision,
-                shared_last_snapshot_id=info.head_snapshot_id,
                 shared_last_sync_at=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
             )
-        project = await _project_row(project_id)
 
     published = None
     if publish:
         project = await _project_row(project_id)
-        # A version received from a colleague counts as in the folder without this computer
-        # writing it again. That holds only while a file there contains it: the colleague
-        # may have stopped sharing and taken their file along, and the folder would be left
-        # with this computer's older file.
-        in_folder = bool(project) and any(
-            info.lineage_id == project["lineage_id"]
-            and _descends_from(info, project["head_snapshot_id"])
-            for info in infos
-        )
+        own = _writer_snapshot_path(folder, await _device_id())
+        # This computer's file is written when the project has changed since, and also
+        # when the file is missing (removed by hand, or by a cloud service).
+        missing = not any(info.path == own for info in infos)
         if (
             project
-            and (not _is_published(project) or not in_folder)
-            and _ready_to_publish(project, force_publish or _is_published(project))
+            and (not _is_published(project) or missing)
+            and _ready_to_publish(project, force_publish or _is_published(project) or missing)
         ):
-            # A program may have started a run since the check at the top of this pass.
             waiting_for = await _run_in_progress(project_id)
             if waiting_for is not None:
-                return await _pause_for_run(project_id, waiting_for, imported, conflicts)
-            published = await _publish_project(
-                project_id, force=not in_folder, keep_status=True
-            )
-    # The status line is written once, here. It names the concurrent versions that still
-    # wait for a decision, then what this pass could not do (or that an older AQDA writes to
-    # the folder). With nothing to say, a notice from an earlier pass (folder unavailable,
-    # a file that could not be applied) no longer holds and goes.
-    db = await get_db()
-    try:
-        waiting = _open_branches_message(await _open_branches(db, project_id))
-    finally:
-        await db.close()
-    notices = [waiting] if waiting else []
-    notices.extend(branch_errors)
-    warning = await _older_writer_warning(project_id, folder, infos)
-    if warning:
-        notices.append(warning)
-    project = await _project_row(project_id)
-    # The notice about a removed reference copy is given when that colleague's version
-    # changes, and stays until this computer next sends or receives a version.
-    exchanged = bool(imported) or bool(published and published.get("published"))
-    if project and not exchanged and MIRROR_REMOVED_MESSAGE in (project["shared_sync_error"] or ""):
-        notices.append(MIRROR_REMOVED_MESSAGE)
+                return await _pause_for_run(project_id, waiting_for, imported, [])
+            published = await _publish_project(project_id, force=missing, keep_status=True)
+    # The status line is written once, here, from what this pass found. With nothing to
+    # say, a notice from an earlier pass no longer holds and goes.
     message = " ".join(dict.fromkeys(notices)) or None
+    project = await _project_row(project_id)
     if project and project["shared_sync_error"] != message:
         await _update_sync_state(project_id, shared_sync_error=message)
     return {
         "project_id": project_id,
         "linked": True,
         "imported": imported,
-        "conflicts": conflicts,
+        "conflicts": [],
         "published": published,
     }
 
@@ -1121,8 +850,8 @@ async def discover_shared_projects() -> list[dict]:
     try:
         local_rows = await (
             await db.execute(
-                "SELECT id, lineage_id, shared_folder FROM project "
-                "WHERE deleted_at IS NULL"
+                "SELECT p.id, p.lineage_id, p.shared_folder, s.epoch FROM project p "
+                "LEFT JOIN shared_state s ON s.project_id=p.id WHERE p.deleted_at IS NULL"
             )
         ).fetchall()
         local_by_lineage = {row["lineage_id"]: row for row in local_rows}
@@ -1144,6 +873,10 @@ async def discover_shared_projects() -> list[dict]:
                     continue
                 latest = heads[0]
                 local = local_by_lineage.get(lineage_id)
+                # The file "Open project" would join: the same choice as there.
+                joined = _file_to_join(infos)
+                if joined is not None and joined.lineage_id != lineage_id:
+                    joined = None
                 local_shared_folder = (
                     Path(local["shared_folder"]).expanduser().resolve()
                     if local and local["shared_folder"]
@@ -1159,6 +892,15 @@ async def discover_shared_projects() -> list[dict]:
                     "updated_by": latest.created_by,
                     "head_count": len(heads),
                     "local_project_id": local["id"] if local else None,
+                    # Whether the copy on this computer belongs to the same start of
+                    # sharing: then both are put together, else the copy is set aside.
+                    "local_joins": bool(
+                        local and local["epoch"] is not None and joined is not None
+                        and joined.epoch == local["epoch"]
+                    ),
+                    # Saved by an older AQDA only: it cannot be opened before the
+                    # person who shares it has updated and shared it once more.
+                    "needs_update": joined is None,
                     "linked_project_id": (
                         local["id"] if local_shared_folder == folder.resolve() else None
                     ),
@@ -1166,193 +908,167 @@ async def discover_shared_projects() -> list[dict]:
     return discovered
 
 
-async def open_shared_project(
-    folder_path: str,
-    local_newer_choice: str | None = None,
-) -> dict:
+# The file whose start of sharing is joined when a project is opened from its folder: the
+# newest one that this AQDA can combine (None when all are from an older AQDA).
+def _file_to_join(infos: list[SnapshotInfo]) -> SnapshotInfo | None:
+    combinable = [
+        info for info in infos
+        if info.snapshot_format <= SNAPSHOT_FORMAT and info.epoch is not None
+    ]
+    return max(combinable, key=lambda info: info.mtime_ns) if combinable else None
+
+
+EARLIER_COPY_NOTE = (
+    "Your copy of this project from before it was shared anew. The shared project is a "
+    "separate entry in your project list; this copy is yours alone and is not updated."
+)
+
+
+# Make a local project that cannot be combined with the shared one an ordinary project of
+# its own (a new identity and a telling name), so that the shared one can be opened.
+async def _set_aside_local_copy(project_id: int, name: str) -> dict:
+    import uuid
+
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    db = await get_db()
+    try:
+        before = await (
+            await db.execute(
+                "SELECT id, lineage_id, name, deleted_at, shared_folder, shared_previous_folder, "
+                "shared_last_published_revision, shared_last_snapshot_id, shared_last_sync_at, "
+                "shared_sync_error FROM project WHERE id=?", (project_id,),
+            )
+        ).fetchone()
+        history = await (
+            await db.execute("SELECT * FROM shared_state WHERE project_id=?", (project_id,))
+        ).fetchone()
+        await db.execute(
+            "UPDATE project SET lineage_id=?, name=?, deleted_at=NULL, shared_folder=NULL, "
+            "shared_previous_folder=NULL, shared_last_published_revision=NULL, "
+            "shared_last_snapshot_id=NULL, shared_last_sync_at=NULL, shared_sync_error=? "
+            "WHERE id=?",
+            (str(uuid.uuid4()), f"{name} (my earlier copy, {stamp})", EARLIER_COPY_NOTE,
+             project_id),
+        )
+        await db.execute("DELETE FROM shared_state WHERE project_id=?", (project_id,))
+        await db.commit()
+        # For undoing, should the shared project then fail to open.
+        return {"project": dict(before), "history": dict(history) if history else None}
+    finally:
+        await db.close()
+
+
+async def open_shared_project(folder_path: str) -> dict:
+    """Open a project from a collaboration folder on this computer and link it."""
     async with _sync_lock:
-        if local_newer_choice not in {None, "use_shared", "use_local"}:
-            raise HTTPException(400, "Choose 'use_shared' or 'use_local'")
         roots = await get_shared_roots()
         if not roots:
             raise HTTPException(400, "Add a collaboration location in Settings first")
         folder = Path(folder_path).expanduser().resolve()
         if not any(folder.is_relative_to(root) for root in roots) or not folder.is_dir():
             raise HTTPException(400, "That project is not inside a saved collaboration location")
-        infos = await _snapshot_infos(folder)
-        heads = _head_infos(infos)
-        if not heads:
+        infos = [info for info in await _snapshot_infos(folder)
+                 if info.snapshot_format <= SNAPSHOT_FORMAT]
+        if not infos:
             raise HTTPException(400, "No valid AQDA snapshots were found in that project")
-        primary = heads[0]
-
+        primary = _file_to_join(infos)
+        if primary is None:
+            raise HTTPException(
+                409,
+                "This shared project was last saved by an older AQDA. Ask the person who "
+                "shares it to update AQDA and to click Collaborate on the project once "
+                "more, with the same folder; then open it here.",
+            )
         db = await get_db()
         try:
-            # Also a copy in the Trash: opening the shared project brings it back.
-            already_local = await (
+            local = await (
                 await db.execute(
                     "SELECT id, name, shared_folder, deleted_at FROM project "
                     "WHERE lineage_id=? LIMIT 1",
                     (primary.lineage_id,),
                 )
             ).fetchone()
+            known = await shared_state.load(db, local["id"]) if local else None
         finally:
             await db.close()
-        if already_local and already_local["shared_folder"]:
-            current_folder = Path(already_local["shared_folder"]).expanduser().resolve()
+        if local and local["shared_folder"]:
+            current_folder = Path(local["shared_folder"]).expanduser().resolve()
             if current_folder != folder:
-                if already_local["deleted_at"] is not None:
-                    raise HTTPException(
-                        409,
-                        f'“{already_local["name"]}” is in the Trash and still linked to '
-                        f'"{current_folder.parent}". Restore it and stop sharing it there, '
-                        "or delete it for good, before connecting the copy in this location.",
-                    )
                 raise HTTPException(
                     409,
-                    f'“{already_local["name"]}” is already collaborating from '
+                    f'“{local["name"]}” is already collaborating from '
                     f'"{current_folder.parent}". Stop sharing it there before connecting '
                     "the copy in this location.",
                 )
-
         from aqda.routers.projects import import_package_bytes
 
-        snapshot_data = await _read_inspected(primary)
-        if snapshot_data is None:
+        # The shared file is read before anything is changed on this computer.
+        data = await _read_inspected(primary)
+        if data is None:
             raise HTTPException(
                 409, "The shared project is being updated right now. Try again in a moment."
             )
-        result = await import_package_bytes(
-            snapshot_data, mode="auto", only_lineage_id=primary.lineage_id
-        )
-        trashed_conflict = next(
-            (item for item in result["conflicts"] if item.get("trashed")),
-            None,
-        )
-        if trashed_conflict:
-            # A copy of this project lies in the Trash. When the shared version contains
-            # all of it, it is simply brought back up to date. When the copy in the Trash
-            # holds work the shared version lacks, the researcher decides, as for a
-            # project that is not in the Trash.
-            if trashed_conflict.get("relation") in {"update", "unchanged"}:
-                result = await import_package_bytes(
-                    snapshot_data,
-                    mode="replace",
-                    target_lineage_id=primary.lineage_id,
-                )
-            elif local_newer_choice is None:
-                return {
-                    "project_id": trashed_conflict["id"],
-                    "name": trashed_conflict["name"],
-                    "needs_local_newer_choice": True,
-                    "local_relation": (
-                        "newer" if trashed_conflict.get("relation") == "local_newer"
-                        else "divergent"
-                    ),
-                    "local_trashed": True,
-                    "shared_name": primary.name,
-                    "folder": str(folder),
-                    "conflicts": [],
-                }
-            elif local_newer_choice == "use_shared":
-                # Replacing brings the project out of the Trash in the same step (after a
-                # backup); if it is refused, the copy stays in the Trash as it was.
-                result = await import_package_bytes(
-                    snapshot_data,
-                    mode="replace",
-                    target_lineage_id=primary.lineage_id,
-                )
-            else:
-                # "use_local" carries on with the copy, so it leaves the Trash; if the
-                # next step fails, it goes back.
-                trashed_row = await _project_row(trashed_conflict["id"])
-                if not trashed_row:
-                    raise HTTPException(404, "The project was deleted in the meantime")
-                await _update_sync_state(trashed_conflict["id"], deleted_at=None)
-                try:
-                    result = await import_package_bytes(
-                        snapshot_data, mode="auto", only_lineage_id=primary.lineage_id
-                    )
-                except Exception:
-                    await _update_sync_state(
-                        trashed_conflict["id"], deleted_at=trashed_row["deleted_at"]
-                    )
-                    raise
-
-        local_newer = next(
-            (
-                item
-                for item in result["unchanged"]
-                if item.get("reason") == "local_newer"
-            ),
-            None,
-        )
-        local_divergent = next(
-            (item for item in result["conflicts"] if not item.get("trashed")),
-            None,
-        )
-        local_relation = (
-            "newer" if local_newer else "divergent" if local_divergent else None
-        )
-        local_choice_project = local_newer or local_divergent
-        backup_path = result.get("backup_path")
-        if local_relation and local_newer_choice is None:
-            return {
-                "project_id": local_choice_project["id"],
-                "name": local_choice_project["name"],
-                "needs_local_newer_choice": True,
-                "local_relation": local_relation,
-                "shared_name": primary.name,
-                "folder": str(folder),
-                "conflicts": [],
-            }
-        if local_relation and local_newer_choice == "use_shared":
+        set_aside = None
+        as_it_was = None
+        if local and (known is None or known["state"]["epoch"] != primary.epoch):
+            # A copy from before sharing was started anew (after an update of AQDA, for
+            # example): it stays, as a project of its own.
+            as_it_was = await _set_aside_local_copy(local["id"], local["name"])
+            set_aside, local = local["id"], None
+        elif local and local["deleted_at"] is not None:
+            as_it_was = {"project": {"id": local["id"], "deleted_at": local["deleted_at"]},
+                         "history": None}
+            db = await get_db()
+            try:
+                await db.execute("UPDATE project SET deleted_at=NULL WHERE id=?", (local["id"],))
+                await db.commit()
+            finally:
+                await db.close()
+        try:
             result = await import_package_bytes(
-                snapshot_data,
-                mode="replace",
-                target_lineage_id=primary.lineage_id,
+                data, mode="auto", only_lineage_id=primary.lineage_id
             )
-            backup_path = result.get("backup_path")
-        if result["conflicts"]:
-            local_id = result["conflicts"][0]["id"]
-            await _update_sync_state(
-                local_id,
-                shared_folder=str(folder),
-                shared_last_published_revision=None,
-                shared_last_snapshot_id=None,
-                shared_last_sync_at=None,
-            )
-            await _publish_project(local_id, force=True)
-            copied = await _create_conflict_copy(local_id, primary, snapshot_data)
-            if not copied:
-                raise HTTPException(409, "Concurrent versions were detected")
-            project_id = local_id
-            return {
-                "project_id": project_id,
-                "name": result["conflicts"][0]["name"],
-                "conflicts": result["conflicts"],
-            }
-        elif result["imported"]:
-            project_id = result["imported"][0]["id"]
-        elif result["unchanged"]:
-            project_id = result["unchanged"][0]["id"]
-        else:
-            raise HTTPException(400, "The shared project could not be opened")
-
+            if not (result["imported"] or result["unchanged"]):
+                raise HTTPException(400, "The shared project could not be opened")
+        except Exception:
+            # Nothing was opened: the copy on this computer goes back to how it was.
+            if as_it_was:
+                db = await get_db()
+                try:
+                    was = as_it_was["project"]
+                    columns = [key for key in was if key != "id"]
+                    await db.execute(
+                        f"UPDATE project SET {', '.join(f'{c}=?' for c in columns)} WHERE id=?",
+                        [was[c] for c in columns] + [was["id"]],
+                    )
+                    history = as_it_was["history"]
+                    if history:
+                        await db.execute(
+                            f"INSERT OR REPLACE INTO shared_state ({', '.join(history)}) "
+                            f"VALUES ({', '.join('?' for _ in history)})",
+                            list(history.values()),
+                        )
+                    await db.commit()
+                finally:
+                    await db.close()
+            raise
+        project_id = (result["imported"] or result["unchanged"])[0]["id"]
         await _update_sync_state(
             project_id,
             shared_folder=str(folder),
-            shared_last_published_revision=primary.revision,
-            shared_last_snapshot_id=primary.head_snapshot_id,
+            shared_previous_folder=str(folder),
+            shared_last_published_revision=None,
+            shared_last_snapshot_id=None,
             shared_last_sync_at=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
             shared_sync_error=None,
         )
-        await _publish_project(project_id, force=True)
+        # Combine what the other files hold and write this computer's own.
+        await _sync_project(project_id, force_publish=True)
         return {
             "project_id": project_id,
             "name": primary.name,
-            "conflicts": result["conflicts"],
-            "needs_local_newer_choice": False,
-            "backup_path": backup_path,
+            "backup_path": result.get("backup_path"),
+            "set_aside_project_id": set_aside,
         }
 
 
@@ -1399,266 +1115,15 @@ async def unlink_shared_project(project_id: int, force: bool = False) -> None:
             _snapshot_cache.pop(path, None)
         db = await get_db()
         try:
-            mirrors = await (
-                await db.execute(
-                    "SELECT conflict_project_id FROM shared_conflict_branch "
-                    "WHERE project_id=? AND conflict_project_id IS NOT NULL",
-                    (project_id,),
-                )
-            ).fetchall()
             await db.execute(
                 "UPDATE project SET shared_previous_folder=shared_folder, shared_folder=NULL, "
                 "shared_last_published_revision=NULL, shared_last_snapshot_id=NULL, "
                 "shared_last_sync_at=NULL, shared_sync_error=NULL WHERE id=?",
                 (project_id,),
             )
-            for mirror in mirrors:
-                await db.execute(
-                    "UPDATE project SET shared_sync_error=? WHERE id=?",
-                    (
-                        "Local archive of a former concurrent version. It no longer updates "
-                        "because collaboration was stopped.",
-                        mirror["conflict_project_id"],
-                    ),
-                )
-            await db.execute(
-                "DELETE FROM shared_conflict_branch WHERE project_id=?", (project_id,)
-            )
-            await db.execute("DELETE FROM shared_ignored_head WHERE project_id=?", (project_id,))
             await db.commit()
         finally:
             await db.close()
-
-
-async def _rename_as_local_archive(project_id: int, original_name: str) -> dict:
-    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    base = f"{original_name} (previous local version, {stamp})"
-    db = await get_db()
-    try:
-        candidate = base
-        counter = 2
-        while await (
-            await db.execute(
-                "SELECT 1 FROM project WHERE name=? AND id<>?", (candidate, project_id)
-            )
-        ).fetchone():
-            candidate = f"{base} {counter}"
-            counter += 1
-        await db.execute(
-            "UPDATE project SET name=?, shared_sync_error=? WHERE id=?",
-            (
-                candidate,
-                "Local archive kept when collaboration switched to the other version. "
-                "It no longer updates automatically.",
-                project_id,
-            ),
-        )
-        await db.commit()
-        row = await (
-            await db.execute("SELECT * FROM project WHERE id=?", (project_id,))
-        ).fetchone()
-        return dict(row)
-    finally:
-        await db.close()
-
-
-async def resolve_conflict_copy(conflict_project_id: int, choice: str) -> dict:
-    """Resolve one local collaboration branch without discarding either side's work."""
-    if choice not in {"use_reference", "keep_current"}:
-        raise HTTPException(400, "Choose 'use_reference' or 'keep_current'")
-
-    async with _sync_lock:
-        db = await get_db()
-        try:
-            branch = await (
-                await db.execute(
-                    "SELECT b.*, original.name AS original_name, "
-                    "original.shared_folder AS original_shared_folder, "
-                    "mirror.name AS mirror_name, mirror.revision AS mirror_revision, "
-                    "mirror.deleted_at AS mirror_deleted_at "
-                    "FROM shared_conflict_branch b "
-                    "JOIN project original ON original.id=b.project_id "
-                    "LEFT JOIN project mirror ON mirror.id=b.conflict_project_id "
-                    "WHERE b.conflict_project_id=? AND b.status='active'",
-                    (conflict_project_id,),
-                )
-            ).fetchone()
-        finally:
-            await db.close()
-        if not branch or branch["mirror_deleted_at"] is not None:
-            raise HTTPException(404, "This collaborator reference is no longer active")
-
-        original_id = branch["project_id"]
-        # Either choice publishes the original, and taking the reference also replaces it.
-        db = await get_db()
-        try:
-            await refuse_while_run_in_progress(
-                db, [original_id, conflict_project_id], "resolve this concurrent version"
-            )
-        finally:
-            await db.close()
-        # Taking the reference replaces the original's documents; a transcript being made
-        # for one of them would have no place afterwards.
-        refuse_while_transcribing(
-            [original_id, conflict_project_id], "resolve this concurrent version"
-        )
-        if choice == "keep_current":
-            await _publish_project(original_id, force=True)
-            db = await get_db()
-            try:
-                await db.execute(
-                    "UPDATE shared_conflict_branch SET status='resolved', "
-                    "updated_at=datetime('now') WHERE id=?",
-                    (branch["id"],),
-                )
-                await db.execute(
-                    "UPDATE project SET deleted_at=datetime('now'), "
-                    "modified_at=datetime('now'), shared_sync_error=? WHERE id=?",
-                    (
-                        "Local archive of a resolved concurrent version. Restore it from "
-                        "Trash if you need to inspect it again.",
-                        conflict_project_id,
-                    ),
-                )
-                await db.execute(
-                    "UPDATE project SET shared_sync_error=? WHERE id=?",
-                    (
-                        _open_branches_message(await _open_branches(db, original_id)),
-                        original_id,
-                    ),
-                )
-                await db.commit()
-            finally:
-                await db.close()
-            return {
-                "project_id": original_id,
-                "choice": choice,
-                "archived_project_id": conflict_project_id,
-                "message": "Kept the current shared version; the reference is in Trash.",
-            }
-
-        if branch["mirror_revision"] != branch["conflict_base_revision"]:
-            raise HTTPException(
-                409,
-                "This reference was edited locally, so AQDA will not replace either version "
-                "automatically. Export it as an .aqda copy before resolving manually.",
-            )
-        if not branch["original_shared_folder"]:
-            raise HTTPException(409, "The original project is no longer shared")
-
-        snapshot_path = Path(branch["latest_snapshot_path"])
-        if not _is_plain_file(snapshot_path):
-            raise HTTPException(409, "The collaborator snapshot is currently unavailable")
-        try:
-            incoming_data = await asyncio.to_thread(snapshot_path.read_bytes)
-            info = await asyncio.to_thread(_inspect_snapshot_bytes, incoming_data)
-        except (OSError, sqlite3.DatabaseError, ValueError):
-            # Typically a file the cloud program is still writing.
-            raise HTTPException(
-                409, "The collaborator snapshot is being updated. Try again in a moment."
-            )
-        if (
-            info.lineage_id != branch["source_lineage_id"]
-            or not _descends_from(info, branch["latest_snapshot_id"])
-        ):
-            raise HTTPException(
-                409,
-                "The collaborator snapshot changed unexpectedly. Wait for AQDA to sync and try again.",
-            )
-        if info.head_snapshot_id != branch["latest_snapshot_id"]:
-            # The colleague saved again since this reference was last brought up to date.
-            # What would be taken over is not what the researcher has looked at.
-            raise HTTPException(
-                409,
-                "Your collaborator has saved a newer version since this reference was last "
-                "updated. AQDA updates the reference within a few seconds; look at it again "
-                "and then choose.",
-            )
-        from aqda.routers.export import build_aqda_snapshot
-        from aqda.routers.projects import import_package_bytes
-
-        local_data, archived_state, archived_version = await build_aqda_snapshot(original_id)
-        archive_id: int | None = None
-        replaced = False
-        try:
-            archive_result = await import_package_bytes(
-                local_data,
-                mode="copy",
-                target_lineage_id=branch["source_lineage_id"],
-            )
-            if not archive_result["imported"]:
-                raise RuntimeError("AQDA could not preserve the previous local version")
-            archive_id = archive_result["imported"][0]["id"]
-            archive = await _rename_as_local_archive(archive_id, branch["original_name"])
-
-            # Only if nothing was edited since the archive copy was taken: an edit made in
-            # between would be in neither version.
-            replace_result = await import_package_bytes(
-                incoming_data,
-                mode="replace",
-                target_lineage_id=branch["source_lineage_id"],
-                only_if_revision=int(archived_state["revision"]),
-                only_if_head=archived_version,
-            )
-            if not replace_result["imported"]:
-                raise RuntimeError("AQDA could not switch to the collaborator version")
-            replaced = True
-
-            remaining_message: str | None = None
-            db = await get_db()
-            try:
-                await db.execute("BEGIN IMMEDIATE")
-                await db.execute(
-                    "UPDATE shared_conflict_branch SET status='resolved', "
-                    "updated_at=datetime('now') WHERE id=?",
-                    (branch["id"],),
-                )
-                # The reference has done its work and goes, unless something was written in
-                # it since the check above: then it stays as an ordinary local project.
-                deleted = await db.execute(
-                    "DELETE FROM project WHERE id=? AND revision=?",
-                    (conflict_project_id, branch["conflict_base_revision"]),
-                )
-                if deleted.rowcount == 0:
-                    await db.execute(
-                        "UPDATE project SET shared_sync_error=? WHERE id=?",
-                        (
-                            "Local archive of a former concurrent version. It was edited "
-                            "while collaboration switched to that version, so it was kept.",
-                            conflict_project_id,
-                        ),
-                    )
-                remaining_message = _open_branches_message(
-                    await _open_branches(db, original_id)
-                )
-                await db.execute(
-                    "UPDATE project SET shared_sync_error=? WHERE id=?",
-                    (remaining_message, original_id),
-                )
-                await db.commit()
-            finally:
-                await db.close()
-            await _publish_project(original_id, force=True, keep_status=True)
-            return {
-                "project_id": original_id,
-                "choice": choice,
-                "archived_project_id": archive["id"],
-                "archived_project_name": archive["name"],
-                "backup_path": replace_result["backup_path"],
-                "message": (
-                    "Switched collaboration to this version and kept the previous local "
-                    f'version as “{archive["name"]}”.'
-                ),
-            }
-        except Exception:
-            if archive_id is not None and not replaced:
-                cleanup = await get_db()
-                try:
-                    await cleanup.execute("DELETE FROM project WHERE id=?", (archive_id,))
-                    await cleanup.commit()
-                finally:
-                    await cleanup.close()
-            raise
 
 
 async def _sync_loop() -> None:

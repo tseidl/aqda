@@ -64,9 +64,12 @@ def edit_package(data: bytes, *statements: str) -> bytes:
 # What an AQDA from before coding runs and fields writes: no format marker, no new tables.
 OLDER_FORMAT = (
     "DELETE FROM setting WHERE key='snapshot_format'",
+    "DROP TABLE shared_state",
     *(f"DROP TABLE {table}" for table in reversed(NEW_TABLES)),
 )
-NEWER_FORMAT = ("UPDATE setting SET value='3' WHERE key='snapshot_format'",)
+NEWER_FORMAT = (
+    f"UPDATE setting SET value='{db_module.SNAPSHOT_FORMAT + 1}' WHERE key='snapshot_format'",
+)
 
 
 async def build_run_project(name="Run study") -> dict:
@@ -220,7 +223,8 @@ async def test_migration_from_version_11_matches_a_fresh_database(tmp_path, use_
         schema_v11 = schema_v11.replace(f"\n{statement};\n", "")
     schema_v11 = schema_v11.replace(
         ",\n    run_id INTEGER DEFAULT NULL REFERENCES coding_run(id)"
-        ",\n    accepted_from_run_id INTEGER DEFAULT NULL REFERENCES coding_run(id)\n",
+        ",\n    accepted_from_run_id INTEGER DEFAULT NULL REFERENCES coding_run(id)"
+        ",\n    uid TEXT DEFAULT NULL,\n    text_version TEXT DEFAULT NULL\n",
         "\n",
     ).replace(
         f"('schema_version', '{db_module.LATEST_SCHEMA_VERSION}')", "('schema_version', '11')"
@@ -251,7 +255,7 @@ async def test_migration_from_version_11_matches_a_fresh_database(tmp_path, use_
         (key[0], key[2], key[4]) for key in migrated["coding_run"]["foreign_keys"]
     ]
     version = await rows("SELECT value FROM setting WHERE key='schema_version'")
-    assert int(version[0]["value"]) == 14 == db_module.LATEST_SCHEMA_VERSION
+    assert int(version[0]["value"]) == db_module.LATEST_SCHEMA_VERSION
     listed = await codings.list_codings(project_id=1)
     assert listed[0]["run_id"] is None
     assert listed[0]["run_label"] is None
@@ -400,23 +404,6 @@ async def test_repeated_collaborator_updates_do_not_accumulate_runs_or_fields(
 
 
 @pytest.mark.asyncio
-async def test_refreshing_a_conflict_copy_replaces_its_runs_and_fields(tmp_path, use_data_dir):
-    use_data_dir(tmp_path / "mirror")
-    await db_module.init_db()
-    source = await build_run_project()
-    package, project, _ = await build_aqda_snapshot(source["id"])
-    copy = await projects.import_package_bytes(
-        package, mode="copy", target_lineage_id=project["lineage_id"]
-    )
-    copy_id = copy["imported"][0]["id"]
-    expected = await run_content(copy_id)
-    for _ in range(2):
-        await projects.refresh_conflict_copy(package, copy_id, project["lineage_id"])
-        assert await run_content(copy_id) == expected
-    assert (await rows("SELECT COUNT(*) AS n FROM coding_run"))[0]["n"] == 2
-
-
-@pytest.mark.asyncio
 async def test_a_newer_format_is_refused_on_import(tmp_path, use_data_dir):
     use_data_dir(tmp_path / "newer")
     await db_module.init_db()
@@ -458,21 +445,26 @@ async def test_an_older_format_does_not_replace_runs_or_fields(tmp_path, use_dat
     use_data_dir(alice)
     before = await run_content(source["id"])
     revision = (await projects.get_project(source["id"]))["revision"]
-    for mode in ("auto", "replace"):
-        with pytest.raises(HTTPException) as refused:
-            await projects.import_package_bytes(
-                older_runs, mode=mode,
-                target_lineage_id=(await projects.get_project(source["id"]))["lineage_id"],
-            )
-        assert refused.value.status_code == 409
-        assert "update AQDA" in refused.value.detail
+    lineage = (await projects.get_project(source["id"]))["lineage_id"]
+    # A file of an older AQDA has no history of changes and is never combined in: the
+    # researcher is asked, and nothing happens before the answer.
+    asked = await projects.import_package_bytes(older_runs)
+    assert asked["imported"] == [] and len(asked["conflicts"]) == 1
+    # Replacing the project with it on request is refused: it would drop runs and fields.
+    with pytest.raises(HTTPException) as refused:
+        await projects.import_package_bytes(older_runs, mode="replace", target_lineage_id=lineage)
+    assert refused.value.status_code == 409
+    assert "update AQDA" in refused.value.detail
     assert await run_content(source["id"]) == before
     assert (await projects.get_project(source["id"]))["revision"] == revision
     assert (await projects.get_project(source["id"]))["description"] == ""
     assert not list((alice / "backups").glob("aqda-before-shared-update-*.db"))
 
-    # A project without runs or fields still accepts the older format.
-    updated = await projects.import_package_bytes(older_plain)
+    # A project without runs or fields can be replaced by the older file on request.
+    updated = await projects.import_package_bytes(
+        older_plain, mode="replace",
+        target_lineage_id=(await projects.get_project(plain["id"]))["lineage_id"],
+    )
     assert updated["imported"][0]["action"] == "update"
     assert (await projects.get_project(plain["id"]))["description"] == "Saved by an older AQDA"
 
@@ -509,15 +501,17 @@ async def test_shared_sync_reports_formats_it_cannot_apply_and_keeps_going(
     )
     bob_package = bob_file.read_bytes()
 
-    # A collaborator with an older AQDA: the update would drop the run and the fields.
+    # A collaborator with an older AQDA: their file cannot be combined, and AQDA says so.
     bob_file.write_bytes(edit_package(bob_package, *OLDER_FORMAT))
     use_data_dir(alice)
+    await sync_project(source["id"])
     before = await run_content(source["id"])
+    description = (await projects.get_project(source["id"]))["description"]
     for _ in range(2):
         await sync_project(source["id"])
         project = await projects.get_project(source["id"])
         assert "older AQDA" in project["shared_sync_error"]
-        assert project["description"] == ""
+        assert project["description"] == description
     assert await run_content(source["id"]) == before
 
     # A collaborator with a newer AQDA: refused, while local work is still published.
@@ -530,40 +524,3 @@ async def test_shared_sync_reports_formats_it_cannot_apply_and_keeps_going(
     assert project["shared_last_published_revision"] == project["revision"]
     assert project["description"] == "Alice"
     assert await run_content(source["id"]) == before
-
-
-@pytest.mark.asyncio
-async def test_shared_sync_warns_when_an_older_aqda_wrote_to_the_folder(
-    tmp_path, use_data_dir
-):
-    shared_root = tmp_path / "Drive"
-    alice = use_data_dir(tmp_path / "alice")
-    await db_module.init_db()
-    await set_shared_root(str(shared_root))
-    plain = await projects.create_project(projects.ProjectCreate(name="Plain"))
-    folder = Path((await share_project(plain["id"]))["folder"])
-
-    use_data_dir(tmp_path / "bob")
-    await db_module.init_db()
-    await set_shared_root(str(shared_root))
-    bob_id = (await open_shared_project(str(folder)))["project_id"]
-    await projects.update_project(bob_id, projects.ProjectUpdate(description="Bob"))
-    await sync_project(bob_id)
-    bob_file = await writer_file(folder)
-    bob_file.write_bytes(edit_package(bob_file.read_bytes(), *OLDER_FORMAT))
-
-    # Without runs or fields, the older version applies and nothing needs saying.
-    use_data_dir(alice)
-    await sync_project(plain["id"])
-    project = await projects.get_project(plain["id"])
-    assert project["description"] == "Bob"
-    assert project["shared_sync_error"] is None
-
-    # Once the project has a coding field, the older writer is worth a warning.
-    await fields_router.create_coding_field(
-        fields_router.CodingFieldCreate(project_id=plain["id"], name="Actor")
-    )
-    await sync_project(plain["id"])
-    project = await projects.get_project(plain["id"])
-    assert "older AQDA" in project["shared_sync_error"]
-    assert project["shared_last_published_revision"] == project["revision"]

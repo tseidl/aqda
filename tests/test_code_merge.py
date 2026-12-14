@@ -150,7 +150,8 @@ async def test_merge_moves_codings_memos_and_children_including_trashed(
     assert [row["fields"] for row in listed] == [{"Actor": "Alice"}]
     # The trashed coding moved unchanged and stays in the trash.
     after_trashed = (await rows("SELECT * FROM coding WHERE id=?", (trashed,)))[0]
-    assert after_trashed == {**trashed_before, "code_id": target}
+    # (Its permanent identity for collaboration is given at the latest in this step.)
+    assert {**after_trashed, "uid": None} == {**trashed_before, "code_id": target, "uid": None}
 
     memo_rows = {row["id"]: row for row in await rows("SELECT * FROM memo")}
     assert memo_rows[code_memo["id"]]["code_id"] == target

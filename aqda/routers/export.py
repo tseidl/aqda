@@ -712,10 +712,16 @@ async def build_aqda_snapshot(project_id: int) -> tuple[bytes, dict, str]:
     db = await get_db()
     try:
         await db.execute("BEGIN IMMEDIATE")
+        cursor = await db.execute("SELECT id FROM project WHERE id=?", (project_id,))
+        if not await cursor.fetchone():
+            raise HTTPException(404, "Project not found")
+        # Every file carries who changed what, so that it can be combined with another
+        # version of the project later (see `services/combine.py`).
+        from aqda.services.shared_state import pack, seal_project
+
+        known = await seal_project(db, project_id, create=True)
         cursor = await db.execute("SELECT * FROM project WHERE id=?", (project_id,))
         current = await cursor.fetchone()
-        if not current:
-            raise HTTPException(404, "Project not found")
 
         existing_head = None
         if current["head_snapshot_id"]:
@@ -774,7 +780,7 @@ async def build_aqda_snapshot(project_id: int) -> tuple[bytes, dict, str]:
         )
         snapshot_history = [dict(row) for row in await cursor.fetchall()]
         cursor = await db.execute(
-            "SELECT id, root_code_id, deleted_at FROM code_deletion_batch "
+            "SELECT id, root_code_id, deleted_at, uid FROM code_deletion_batch "
             "WHERE project_id=? ORDER BY deleted_at",
             (project_id,),
         )
@@ -795,6 +801,7 @@ async def build_aqda_snapshot(project_id: int) -> tuple[bytes, dict, str]:
         _write_standalone_snapshot,
         project, documents, codes, codings, memos,
         doc_vars, snapshot_history, deletion_batches, run_content,
+        pack(known["state"]), known["state"]["epoch"],
     )
     return data, project, snapshot_id
 
@@ -843,6 +850,8 @@ def _write_standalone_snapshot(
     snapshot_history: list[dict],
     deletion_batches: list[dict],
     run_content: dict[str, list[dict]] | None = None,
+    shared_state: bytes | None = None,
+    epoch: str = "",
 ) -> bytes:
     """Write one project into a fresh single-project database and return its bytes."""
     run_content = run_content or {}
@@ -873,6 +882,16 @@ def _write_standalone_snapshot(
             ),
         )
 
+        if shared_state is not None:
+            from aqda.services.shared_state import pack
+
+            con.execute(
+                "INSERT INTO shared_state (project_id, epoch, state, view, sealed_revision) "
+                "VALUES (1, ?, ?, ?, ?)",
+                # The revision says that the history accounts for everything in this file.
+                (epoch, shared_state, pack({"rows": {}, "hints": {}}), project["revision"]),
+            )
+
         for snapshot in snapshot_history:
             con.execute(
                 "INSERT INTO project_snapshot "
@@ -892,10 +911,10 @@ def _write_standalone_snapshot(
         for i, doc in enumerate(documents, 1):
             doc_map[doc["id"]] = i
             con.execute(
-                "INSERT INTO document (id, project_id, name, content, source_type, transcript, "
-                "transcript_info, label, exclude_from_ai, created_at, modified_at) "
-                "VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (i, doc["name"], doc["content"], doc["source_type"], doc.get("transcript"),
+                "INSERT INTO document (id, project_id, uid, name, content, source_type, "
+                "transcript, transcript_info, label, exclude_from_ai, created_at, modified_at) "
+                "VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (i, doc.get("uid"), doc["name"], doc["content"], doc["source_type"], doc.get("transcript"),
                  doc.get("transcript_info"), doc.get("label", ""), doc.get("exclude_from_ai", 0),
                  doc["created_at"], doc["modified_at"]),
             )
@@ -920,18 +939,18 @@ def _write_standalone_snapshot(
             if root_code_id is not None:
                 con.execute(
                     "INSERT INTO code_deletion_batch "
-                    "(id, project_id, root_code_id, deleted_at) VALUES (?, 1, ?, ?)",
-                    (batch["id"], root_code_id, batch["deleted_at"]),
+                    "(id, project_id, root_code_id, deleted_at, uid) VALUES (?, 1, ?, ?, ?)",
+                    (batch["id"], root_code_id, batch["deleted_at"], batch.get("uid")),
                 )
         for i, code in enumerate(codes, 1):
             new_parent = code_map.get(code["parent_id"]) if code["parent_id"] else None
             con.execute(
                 "INSERT INTO code (id, project_id, parent_id, name, description, color, "
-                "sort_order, created_at, deleted_at, deletion_batch_id) "
-                "VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "sort_order, created_at, deleted_at, deletion_batch_id, uid) "
+                "VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (i, new_parent, code["name"], code["description"], code["color"],
                  code["sort_order"], code["created_at"], code.get("deleted_at"),
-                 code.get("deletion_batch_id")),
+                 code.get("deletion_batch_id"), code.get("uid")),
             )
 
         # Model coding runs and the documents each one read; the uuid and the captured
@@ -971,13 +990,14 @@ def _write_standalone_snapshot(
                 cursor = con.execute(
                     "INSERT INTO coding (document_id, code_id, start_pos, end_pos, selected_text, "
                     "coder, created_at, deleted_at, deletion_batch_id, offset_unit, repair_status, "
-                    "run_id, accepted_from_run_id) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "run_id, accepted_from_run_id, uid, text_version) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (new_doc, new_code, cg["start_pos"], cg["end_pos"], cg["selected_text"],
                      cg.get("coder", ""), cg["created_at"], cg.get("deleted_at"),
                      cg.get("deletion_batch_id"), cg.get("offset_unit", "codepoint"),
                      cg.get("repair_status"), run_map.get(cg.get("run_id")),
-                     run_map.get(cg.get("accepted_from_run_id"))),
+                     run_map.get(cg.get("accepted_from_run_id")), cg.get("uid"),
+                     cg.get("text_version")),
                 )
                 coding_map[cg["id"]] = cursor.lastrowid
 
@@ -986,9 +1006,10 @@ def _write_standalone_snapshot(
         for i, field in enumerate(run_content.get("fields", []), 1):
             field_map[field["id"]] = i
             con.execute(
-                "INSERT INTO coding_field (id, project_id, name, kind, sort_order, created_at) "
-                "VALUES (?, 1, ?, ?, ?, ?)",
-                (i, field["name"], field["kind"], field["sort_order"], field["created_at"]),
+                "INSERT INTO coding_field (id, project_id, name, kind, sort_order, created_at, "
+                "uid) VALUES (?, 1, ?, ?, ?, ?, ?)",
+                (i, field["name"], field["kind"], field["sort_order"], field["created_at"],
+                 field.get("uid")),
             )
         for value in run_content.get("field_values", []):
             new_coding = coding_map.get(value["coding_id"])
@@ -1003,13 +1024,14 @@ def _write_standalone_snapshot(
         for memo in memos:
             con.execute(
                 "INSERT INTO memo (project_id, document_id, code_id, coding_id, start_pos, "
-                "end_pos, title, content, created_at, modified_at, offset_unit, repair_status) "
-                "VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "end_pos, title, content, created_at, modified_at, offset_unit, repair_status, "
+                "uid, text_version) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (doc_map.get(memo["document_id"]), code_map.get(memo["code_id"]),
                  coding_map.get(memo.get("coding_id")),
                  memo.get("start_pos"), memo.get("end_pos"),
                  memo["title"], memo["content"], memo["created_at"], memo["modified_at"],
-                 memo.get("offset_unit", "codepoint"), memo.get("repair_status")),
+                 memo.get("offset_unit", "codepoint"), memo.get("repair_status"),
+                 memo.get("uid"), memo.get("text_version")),
             )
 
         con.commit()

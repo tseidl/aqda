@@ -67,14 +67,10 @@ async def test_shared_snapshot_fast_forwards_clean_project_and_creates_backup(
     use_data_dir(alice)
     update_result = await projects.import_from_db(upload(second_snapshot), mode="auto")
     assert update_result["conflicts"] == []
-    assert update_result["imported"] == [
-        {
-            "id": alice_id,
-            "name": "Study",
-            "action": "update",
-            "lineage_id": lineage_id,
-        }
-    ]
+    arrived = update_result["imported"][0]
+    assert (arrived["id"], arrived["name"], arrived["action"], arrived["lineage_id"]) == (
+        alice_id, "Study", "update", lineage_id)
+    assert arrived["combined"] is True
     assert update_result["backup_path"]
     assert list((alice / "backups").glob("aqda-before-shared-update-*.db"))
     backup = sqlite3.connect(update_result["backup_path"])
@@ -113,10 +109,11 @@ async def test_divergent_snapshot_never_overwrites_and_can_be_kept_as_copy(
 
     use_data_dir(alice)
     await projects.update_project(alice_id, projects.ProjectUpdate(description="Alice branch"))
-    conflict = await projects.import_from_db(upload(bob_snapshot), mode="auto")
-    assert conflict["count"] == 0
-    assert conflict["conflicts"][0]["lineage_id"] == lineage_id
-    assert (await project_row(alice_id))["description"] == "Alice branch"
+    # Work on both sides is combined; where both changed the same thing, both are kept
+    # for a decision (see tests/test_shared_combining.py). Nothing becomes a second project.
+    combined = await projects.import_from_db(upload(bob_snapshot), mode="auto")
+    assert combined["conflicts"] == [] and combined["imported"][0]["combined"]
+    assert combined["imported"][0]["note"]["points"] == 1
     assert await project_count() == 1
 
     kept = await projects.import_from_db(
@@ -125,8 +122,7 @@ async def test_divergent_snapshot_never_overwrites_and_can_be_kept_as_copy(
         target_lineage_id=lineage_id,
     )
     assert kept["imported"][0]["action"] == "copy"
-    # A copy kept from an imported file is not a collaborator reference (no badge, no updates).
-    assert "conflicting copy" in kept["imported"][0]["name"]
+    assert "separate copy" in kept["imported"][0]["name"]
     assert kept["imported"][0]["lineage_id"] != lineage_id
     assert await project_count() == 2
 

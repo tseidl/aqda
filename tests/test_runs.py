@@ -1111,43 +1111,6 @@ async def test_imports_that_replace_a_project_wait_for_a_run(tmp_path, use_data_
     updated = await projects.import_package_bytes(newer)
     assert updated["imported"][0]["action"] == "update"
 
-    # Refreshing a reference copy that has a run going is refused the same way.
-    copy_id = copy["imported"][0]["id"]
-    run_id = await running_run(copy_id, "Copy run")
-    with pytest.raises(HTTPException) as refused:
-        await projects.refresh_conflict_copy(newer, copy_id, lineage)
-    assert refused_for_run(refused, "Copy run")
-    await end_run(run_id)
-    assert (await projects.refresh_conflict_copy(newer, copy_id, lineage))["id"] == copy_id
-
-
-@pytest.mark.asyncio
-async def test_resolving_a_concurrent_version_waits_for_a_run(tmp_path, use_data_dir):
-    from aqda.services.shared_projects import resolve_conflict_copy
-
-    use_data_dir(tmp_path / "resolve")
-    await db_module.init_db()
-    original = await make_project("Original")
-    mirror = await make_project("Reference copy")
-    await execute(
-        "INSERT INTO shared_conflict_branch (project_id, source_lineage_id, "
-        "anchor_snapshot_id, latest_snapshot_id, latest_snapshot_path, conflict_project_id, "
-        "conflict_base_revision) VALUES (?, 'lineage', 'head', 'head', '/nowhere', ?, 0)",
-        (original["id"], mirror["id"]),
-    )
-    for project_id, label in ((original["id"], "In the original"), (mirror["id"], "In the copy")):
-        run_id = await running_run(project_id, label)
-        for choice in ("use_reference", "keep_current"):
-            with pytest.raises(HTTPException) as refused:
-                await resolve_conflict_copy(mirror["id"], choice)
-            assert refused_for_run(refused, label)
-        await end_run(run_id)
-    branch = await rows("SELECT status FROM shared_conflict_branch")
-    assert branch == [{"status": "active"}]
-    assert (await rows("SELECT deleted_at FROM project WHERE id=?", (mirror["id"],)))[0][
-        "deleted_at"
-    ] is None
-
 
 @pytest.mark.asyncio
 async def test_background_sync_checks_for_a_run_again_before_publishing(

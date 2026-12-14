@@ -193,8 +193,8 @@ work with others through such a folder, use AQDA's collaboration feature (below)
 
 - **Automatic backups** — AQDA keeps seven verified daily backups in `~/.aqda/backups/`. It
   makes an extra backup before updating the database format, before merging codes, and before
-  replacing a project with a collaborator's version (the ten newest collaboration backups are
-  kept; adjustable in Settings).
+  adding a collaborator's work to a project (the ten newest collaboration backups are kept;
+  adjustable in Settings).
 - **Restoring a backup** — close AQDA, keep the current `aqda.db` as an extra copy, and copy
   the chosen backup into its place as `aqda.db`.
 - **Moving or archiving a project** — **Export → Save a copy to send (.aqda)** gives a
@@ -214,15 +214,13 @@ folder. Your colleague adds the same folder under **Settings → Collaboration**
 project from **Shared projects available**. Each of you should set a name in Settings so that
 codings show who made them.
 
-AQDA works on a local copy and publishes complete snapshots to the shared folder after a short
-delay; you never save manually. Incoming changes appear automatically, after AQDA has made and
-verified a full backup.
-
-AQDA does not merge two independently edited versions. If two people work at the same time, or
-one computer was offline, AQDA keeps both: your project, and a **Collaborator reference**
-project to compare it with. You then choose which version everyone continues from.
+From then on you simply work; nobody saves, sends or merges anything. AQDA carries each
+person's codings, codes and memos to the others through the folder and puts them together,
+also when two of you worked at the same time or one of you was offline. If two people
+rewrote the same thing, such as a code's definition, AQDA keeps both texts and asks which one
+should stay. Before a colleague's work is added, AQDA makes a full backup.
 [Working together](https://github.com/tseidl/aqda/blob/main/docs/collaboration.md) explains
-the steps.
+the steps, with pictures.
 
 ---
 

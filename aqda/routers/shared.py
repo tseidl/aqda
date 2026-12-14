@@ -3,6 +3,7 @@
 import asyncio
 import platform
 import shutil
+import sqlite3
 import subprocess
 from pathlib import Path
 
@@ -11,14 +12,15 @@ from pydantic import BaseModel
 
 import aqda.db as db_module
 from aqda.db import get_db
+from aqda.services import shared_state
 from aqda.services.shared_projects import (
     discover_shared_projects,
     get_shared_root,
     get_shared_roots,
     get_sync_health,
     open_shared_project,
+    quiet_enough_to_record,
     remove_shared_root,
-    resolve_conflict_copy,
     set_shared_root,
     share_project,
     sync_all_shared_projects,
@@ -35,11 +37,6 @@ class FolderUpdate(BaseModel):
 
 class OpenSharedProject(BaseModel):
     folder: str
-    local_newer_choice: str | None = None
-
-
-class ConflictResolution(BaseModel):
-    choice: str
 
 
 class ShareProjectRequest(BaseModel):
@@ -215,12 +212,100 @@ async def sync_everything():
 
 @router.post("/open")
 async def open_project(data: OpenSharedProject):
-    return await open_shared_project(data.folder, data.local_newer_choice)
+    return await open_shared_project(data.folder)
 
 
-@router.post("/conflicts/{conflict_project_id}/resolve")
-async def resolve_conflict(conflict_project_id: int, data: ConflictResolution):
-    return await resolve_conflict_copy(conflict_project_id, data.choice)
+# Run one step on a project inside the write slot and save it.
+async def _in_write_step(step):
+    db = await get_db()
+    try:
+        await db.execute("BEGIN IMMEDIATE")
+        result = await step(db)
+        await db.commit()
+        return result
+    except Exception:
+        if db.in_transaction:
+            await db.rollback()
+        raise
+    finally:
+        await db.close()
+
+
+class PointDecision(BaseModel):
+    uid: str
+    group: str
+    choice: int | str
+    token: str
+
+
+@router.get("/projects/{project_id}/arrivals")
+async def project_arrivals(project_id: int):
+    """What came from collaborators: notes not yet read, open points, removed things."""
+    db = await get_db()
+    try:
+        # The lists are of the project as it is now: work that the history does not hold
+        # yet (a code removed "in the usual way" a moment ago) is recorded first.
+        pending = await shared_state.has_unrecorded_work(db, project_id)
+    finally:
+        await db.close()
+    # Not under a model run or a transcription (the project changes all the time then),
+    # and never an error for a list that is only read: it is shown as it was last.
+    if pending and await quiet_enough_to_record(project_id):
+        try:
+            await _in_write_step(lambda step: shared_state.seal_project(step, project_id))
+        except (HTTPException, sqlite3.Error):
+            pass  # the next sync pass reports what is wrong
+    db = await get_db()
+    try:
+        return {
+            "notes": await shared_state.unseen_notes(db, project_id),
+            "points": await shared_state.list_points(db, project_id),
+            "removed": await shared_state.list_removed(db, project_id),
+        }
+    finally:
+        await db.close()
+
+
+@router.post("/projects/{project_id}/notes/seen", status_code=204)
+async def notes_seen(project_id: int):
+    await _in_write_step(lambda db: shared_state.mark_notes_seen(db, project_id))
+
+
+# A project that is not shared can carry a note from AQDA (sharing has to be started once
+# more after the update; this is your earlier copy). Reading it puts it away. The status
+# line of a shared project is not touched: every sync pass works that one out anew.
+@router.post("/projects/{project_id}/note/read", status_code=204)
+async def project_note_read(project_id: int):
+    async def clear(db):
+        await db.execute(
+            "UPDATE project SET shared_sync_error=NULL WHERE id=? AND shared_folder IS NULL",
+            (project_id,),
+        )
+
+    await _in_write_step(clear)
+
+
+@router.post("/projects/{project_id}/points/decide", status_code=204)
+async def decide_point(project_id: int, data: PointDecision):
+    await _in_write_step(
+        lambda db: shared_state.decide_point(
+            db, project_id, data.uid, data.group, data.choice, data.token
+        )
+    )
+
+
+@router.post("/projects/{project_id}/removed/{item_id}/restore")
+async def restore_removed(project_id: int, item_id: int):
+    return await _in_write_step(
+        lambda db: shared_state.restore_removed(db, project_id, item_id)
+    )
+
+
+@router.delete("/projects/{project_id}/removed/{item_id}", status_code=204)
+async def discard_removed(project_id: int, item_id: int):
+    await _in_write_step(lambda db: shared_state.discard_removed(db, project_id, item_id))
+    # A kept recording can be large: its room goes back to the disk (in small steps).
+    await asyncio.to_thread(db_module.compact_database)
 
 
 @router.delete("/projects/{project_id}/link", status_code=204)

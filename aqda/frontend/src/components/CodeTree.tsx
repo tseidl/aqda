@@ -326,16 +326,40 @@ function CodeDescriptionEditor({ code, projectId, codes, memos, onJumpToMention 
   const confirmedRef = useRef(code.description);
   const pendingRef = useRef<string | null>(null);
 
+  // Set when a save was refused because the definition was changed somewhere else in the
+  // meantime (another window, a collaborator's version). The researcher's text stays in
+  // the box, the other text is shown beside it, and they choose.
+  const [changedElsewhere, setChangedElsewhere] = useState(false);
   const updateMut = useMutation({
-    mutationFn: (description: string) => codesApi.update(code.id, { description }),
-    onSuccess: (_, value) => {
+    // The save says what the editor started from, so that it cannot replace a change it
+    // never saw. `overwrite` is the researcher's choice to keep their own text.
+    mutationFn: ({ description, overwrite }: { description: string; overwrite?: boolean }) =>
+      codesApi.update(code.id, {
+        description,
+        base_description: overwrite ? code.description : confirmedRef.current,
+      }),
+    onSuccess: (_, { description: value }) => {
       confirmedRef.current = value;
       if (pendingRef.current === value) pendingRef.current = null;
       setSaveFailed(false);
+      setChangedElsewhere(false);
       queryClient.invalidateQueries({ queryKey: ['codes', projectId] });
     },
-    onError: () => setSaveFailed(true),
+    onError: (error) => {
+      if (error instanceof Error && error.message.startsWith('409')) {
+        setChangedElsewhere(true);
+        queryClient.invalidateQueries({ queryKey: ['codes', projectId] });
+      } else {
+        setSaveFailed(true);
+      }
+    },
   });
+  const takeTheirs = () => {
+    confirmedRef.current = code.description;
+    pendingRef.current = null;
+    setDesc(code.description);
+    setChangedElsewhere(false);
+  };
 
   // Accept a change made elsewhere (another tab, a sync) only while the draft is
   // pristine, nothing is waiting to be saved, and the editor is not focused. A
@@ -356,7 +380,7 @@ function CodeDescriptionEditor({ code, projectId, codes, memos, onJumpToMention 
     clearTimeout(saveTimer.current);
     saveTimer.current = setTimeout(() => {
       saveTimer.current = undefined;
-      saveDescription(value);
+      saveDescription({ description: value });
     }, 800);
   };
 
@@ -366,16 +390,18 @@ function CodeDescriptionEditor({ code, projectId, codes, memos, onJumpToMention 
     if (saveTimer.current === undefined) return;
     clearTimeout(saveTimer.current);
     saveTimer.current = undefined;
-    if (pendingRef.current !== null) saveDescription(pendingRef.current);
+    if (pendingRef.current !== null) saveDescription({ description: pendingRef.current });
   }, [saveDescription]);
   useEffect(() => flushSave, [flushSave]);
   // "Close AQDA" sends a definition that still waits and learns whether it was saved.
   const { mutateAsync: saveDescriptionNow } = updateMut;
   useSaveBeforeClosing(() => {
+    // A text that was refused or could not be saved is still only in this window.
+    if (changedElsewhere || saveFailed) return false;
     if (saveTimer.current === undefined || pendingRef.current === null) return true;
     clearTimeout(saveTimer.current);
     saveTimer.current = undefined;
-    return saveDescriptionNow(pendingRef.current).then(() => true, () => false);
+    return saveDescriptionNow({ description: pendingRef.current }).then(() => true, () => false);
   });
 
   const handleSummarize = async () => {
@@ -435,6 +461,35 @@ function CodeDescriptionEditor({ code, projectId, codes, memos, onJumpToMention 
           className="min-h-[4.5rem] max-h-40 overflow-auto border border-gray-200 rounded-md bg-white px-2.5 py-2 text-sm text-gray-800"
           placeholder="Define this code: what it means, when to apply it… (type @ to reference a code or memo)"
         />
+      )}
+      {changedElsewhere && (
+        <div className="mt-1.5 rounded-md border border-amber-200 bg-amber-50 px-2.5 py-2 text-xs text-amber-900">
+          <p>
+            Your text above was not saved: this definition was changed somewhere else in the
+            meantime (in another window, or by a collaborator). It now reads:
+          </p>
+          <p className="mt-1 max-h-24 overflow-auto whitespace-pre-wrap rounded bg-white/70 px-2 py-1 text-gray-800">
+            {code.description || '(empty)'}
+          </p>
+          <div className="mt-1.5 flex gap-3">
+            {/* Pressing a button must not take the focus from the text box first: leaving
+                the box changes the layout, and the click would then miss the button. */}
+            <button
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => saveDescription({ description: desc, overwrite: true })}
+              className="font-medium text-amber-900 underline"
+            >
+              Keep my text
+            </button>
+            <button
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={takeTheirs}
+              className="font-medium text-amber-900 underline"
+            >
+              Use the other text
+            </button>
+          </div>
+        </div>
       )}
       <div className="flex items-center justify-between mt-1">
         <p className="text-xs text-gray-400">

@@ -31,13 +31,9 @@ export function ProjectList() {
     file: File;
     conflicts: ProjectImportConflict[];
   } | null>(null);
-  const [pendingLocalConnection, setPendingLocalConnection] = useState<{
-    folder: string;
-    name: string;
-    relation: 'newer' | 'divergent';
-    // The copy on this computer lies in the Trash.
-    trashed: boolean;
-  } | null>(null);
+
+  // Offer to open a file that holds an earlier state of a local project as a separate project.
+  const [copyOffer, setCopyOffer] = useState<{ file: File; lineageId: string; name: string } | null>(null);
 
   const { data: projectList = [], isLoading } = useQuery({
     queryKey: ['projects'],
@@ -58,34 +54,15 @@ export function ProjectList() {
   });
 
   const openSharedMut = useMutation({
-    mutationFn: ({
-      folder,
-      choice,
-    }: {
-      folder: string;
-      choice?: 'use_shared' | 'use_local';
-      relation?: 'newer' | 'divergent';
-    }) => shared.openProject(folder, choice),
-    onSuccess: (result, variables) => {
-      if (result.needs_local_newer_choice) {
-        setPendingLocalConnection({
-          folder: result.folder ?? variables.folder,
-          name: result.shared_name ?? result.name,
-          relation: result.local_relation ?? 'newer',
-          trashed: result.local_trashed ?? false,
-        });
-        return;
-      }
-      setPendingLocalConnection(null);
+    mutationFn: ({ folder }: { folder: string }) => shared.openProject(folder),
+    onSuccess: (result) => {
       queryClient.invalidateQueries({ queryKey: ['projects'] });
       queryClient.invalidateQueries({ queryKey: ['shared-status'] });
-      if (variables.choice === 'use_shared') {
-        alert('Connected to the shared version. AQDA created a full safety backup of your previous local data.');
-      } else if (variables.choice === 'use_local') {
+      if (result.set_aside_project_id) {
         alert(
-          variables.relation === 'divergent'
-            ? 'Connected both versions. AQDA kept the shared branch as a single collaborator reference so you can compare and resolve them.'
-            : 'Connected and published the changes from this computer.'
+          'You already had a copy of this project from before it was shared anew. It is kept, '
+          + 'under the name “… (my earlier copy)”, as a project of its own; the shared project '
+          + 'is the one that opens now.',
         );
       }
       navigate(`/project/${result.project_id}`);
@@ -187,10 +164,18 @@ export function ProjectList() {
       const updated = result.imported.filter((item) => item.action === 'update');
       const copied = result.imported.filter((item) => item.action === 'copy');
       const created = result.imported.filter((item) => item.action === 'create');
-      if (updated.length === 1) {
+      setCopyOffer(null);
+      if (updated.length === 1 && updated[0].combined) {
+        const points = updated[0].note?.points ?? 0;
         setImportMsg({
           ok: true,
-          text: `Updated "${updated[0].name}" from the shared snapshot. A safety backup was created.`,
+          text: `Combined the file with “${updated[0].name}”: your work and the work in the file are both kept. A safety backup was made first.`
+            + (points ? ` ${points} ${points === 1 ? 'thing needs' : 'things need'} a look; open the project to see.` : ''),
+        });
+      } else if (updated.length === 1) {
+        setImportMsg({
+          ok: true,
+          text: `Replaced “${updated[0].name}” with the version in the file. A safety backup was made first.`,
         });
       } else if (copied.length === 1) {
         setImportMsg({ ok: true, text: `Kept both versions. The incoming work is "${copied[0].name}".` });
@@ -199,9 +184,13 @@ export function ProjectList() {
       } else if (result.count > 1) {
         setImportMsg({ ok: true, text: `Imported or updated ${result.count} projects.` });
       } else if (result.unchanged.some((item) => item.reason === 'local_newer')) {
-        setImportMsg({ ok: true, text: 'Your local project is already newer than this snapshot; nothing was replaced.' });
+        // An earlier state of a project one has: nothing to combine, but it can be opened
+        // beside the current one, for example to look something up or copy it back.
+        const older = result.unchanged.find((item) => item.reason === 'local_newer')!;
+        setImportMsg({ ok: true, text: `“${older.name}” on this computer already holds everything in this file, so nothing changed.` });
+        setCopyOffer({ file: variables.file, lineageId: older.lineage_id, name: older.name });
       } else if (result.unchanged.length) {
-        setImportMsg({ ok: true, text: 'This snapshot has already been imported; nothing changed.' });
+        setImportMsg({ ok: true, text: 'This file holds exactly what your project holds; nothing changed.' });
       } else if (result.conflicts.length) {
         setImportMsg(null);
       } else if (result.count === 0) {
@@ -312,10 +301,14 @@ export function ProjectList() {
               <AlertTriangle size={18} className="mt-0.5 shrink-0 text-amber-600" />
               <div className="flex-1">
                 <p className="font-medium">
-                  {conflict.trashed ? `“${conflict.name}” is currently in your trash` : `Both copies of “${conflict.name}” were edited`}
+                  {conflict.trashed
+                    ? `“${conflict.name}” is currently in your trash`
+                    : `You already have “${conflict.name}”, and this file cannot be combined with it`}
                 </p>
                 <p className="text-xs text-amber-800 mt-1">
-                  AQDA did not overwrite either version. Keep both, or use the incoming version after creating a full safety backup.
+                  {conflict.trashed
+                    ? 'Nothing was changed. Keep the file as a second project, or use it in place of the one in the trash.'
+                    : 'The file comes from an older AQDA, from a separate start of sharing, or from a backup of the whole database. Nothing was changed. Keep the file as a second project beside yours, or use it in place of yours after a full safety backup.'}
                 </p>
                 <div className="flex gap-2 mt-3">
                   <button
@@ -356,68 +349,21 @@ export function ProjectList() {
           </div>
         ))}
 
-        {pendingLocalConnection && (
-          <div className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 mb-4 text-sm text-amber-950">
-            <div className="flex items-start gap-3">
-              <AlertTriangle size={18} className="mt-0.5 shrink-0 text-amber-700" />
-              <div className="flex-1">
-                <p className="font-medium">
-                  {pendingLocalConnection.relation === 'divergent'
-                    ? `This computer and the shared folder contain different changes to “${pendingLocalConnection.name}”`
-                    : `This computer has additional local changes to “${pendingLocalConnection.name}”`}
-                </p>
-                <p className="text-xs text-amber-800 mt-1">
-                  {pendingLocalConnection.relation === 'divergent'
-                    ? 'Use the shared version and archive your local data, or connect both versions for comparison. AQDA will not publish or discard either version until you choose.'
-                    : 'Choose which version should become the shared project. AQDA will not combine or discard them silently.'}
-                  {pendingLocalConnection.trashed && ' The copy on this computer is in the Trash; either choice takes it out again.'}
-                </p>
-                <div className="flex flex-wrap gap-2 mt-3">
-                  <button
-                    onClick={() => {
-                      if (confirm('Replace this computer’s local project with the shared version? AQDA will create a full database backup first.')) {
-                        openSharedMut.mutate({
-                          folder: pendingLocalConnection.folder,
-                          choice: 'use_shared',
-                          relation: pendingLocalConnection.relation,
-                        });
-                      }
-                    }}
-                    disabled={openSharedMut.isPending}
-                    className="px-3 py-1.5 rounded-md bg-amber-700 text-white text-xs font-medium hover:bg-amber-800 disabled:opacity-50"
-                  >
-                    Use shared version
-                  </button>
-                  <button
-                    onClick={() => {
-                      const message = pendingLocalConnection.relation === 'divergent'
-                        ? 'Connect both versions? AQDA will publish this computer’s branch and keep the shared branch as a single collaborator reference that you must resolve manually.'
-                        : 'Publish the changes currently saved on this computer to the collaboration folder?';
-                      if (confirm(message)) {
-                        openSharedMut.mutate({
-                          folder: pendingLocalConnection.folder,
-                          choice: 'use_local',
-                          relation: pendingLocalConnection.relation,
-                        });
-                      }
-                    }}
-                    disabled={openSharedMut.isPending}
-                    className="px-3 py-1.5 rounded-md bg-white border border-amber-300 text-amber-900 text-xs font-medium hover:bg-amber-100 disabled:opacity-50"
-                  >
-                    {pendingLocalConnection.relation === 'divergent'
-                      ? 'Keep both versions'
-                      : 'Publish my local changes'}
-                  </button>
-                  <button
-                    onClick={() => setPendingLocalConnection(null)}
-                    disabled={openSharedMut.isPending}
-                    className="px-3 py-1.5 text-xs text-amber-800 hover:text-amber-950 disabled:opacity-50"
-                  >
-                    Cancel
-                  </button>
-                </div>
-              </div>
-            </div>
+        {copyOffer && (
+          <div className="rounded-lg border border-gray-200 bg-white px-4 py-3 mb-4 text-sm text-gray-700 flex items-center gap-3">
+            <span className="flex-1">
+              Want to look at the earlier state in this file? It can be opened as a separate project beside “{copyOffer.name}”.
+            </span>
+            <button
+              onClick={() => importMut.mutate({ file: copyOffer.file, mode: 'copy', targetLineageId: copyOffer.lineageId })}
+              disabled={importMut.isPending}
+              className="px-3 py-1.5 rounded-md border border-gray-300 text-xs font-medium hover:bg-gray-50 disabled:opacity-50"
+            >
+              Open as a separate project
+            </button>
+            <button onClick={() => setCopyOffer(null)} className="text-xs text-gray-500 hover:text-gray-800">
+              No, thanks
+            </button>
           </div>
         )}
 
@@ -447,15 +393,18 @@ export function ProjectList() {
                   <div>
                     <p className="text-sm font-medium text-gray-800">{item.name}</p>
                     <p className="text-xs text-gray-500">
-                      {item.local_project_id
-                        ? 'Your existing local project is ready to connect'
+                      {item.needs_update
+                        ? 'Saved by an older AQDA: whoever shares it needs to update and click Collaborate on it once more'
+                        : item.local_project_id
+                        ? item.local_joins
+                          ? 'You already have this project; your work and the shared work are put together'
+                          : 'You have an earlier copy of this project; it will be kept as a separate project'
                         : item.updated_by
                           ? `Last saved by ${item.updated_by}`
                           : 'Shared AQDA project'}
                       {item.root
                         ? ` · ${item.root.split(/[/\\]/).filter(Boolean).pop() ?? item.root}`
                         : ''}
-                      {item.head_count > 1 ? ' · concurrent versions detected' : ''}
                     </p>
                   </div>
                   <button
@@ -463,7 +412,7 @@ export function ProjectList() {
                     disabled={openSharedMut.isPending}
                     className="px-3 py-1.5 rounded-md bg-blue-600 text-white text-xs font-medium hover:bg-blue-700 disabled:opacity-50"
                   >
-                    {item.local_project_id ? 'Connect existing project' : 'Open project'}
+                    Open project
                   </button>
                 </div>
               ))}
@@ -527,11 +476,7 @@ export function ProjectList() {
                 <div>
                   <div className="flex items-center gap-2">
                     <h3 className="font-medium text-gray-900">{p.name}</h3>
-                    {p.is_conflict_mirror ? (
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-amber-100 text-amber-800">
-                        <AlertTriangle size={11} /> Collaborator reference
-                      </span>
-                    ) : p.shared_folder && (
+                    {p.shared_folder && (
                       <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium ${
                         p.shared_sync_error?.startsWith(RUN_PAUSE_PREFIX)
                           ? 'bg-blue-100 text-blue-700'
