@@ -15,6 +15,7 @@ from aqda.services.combine import (
     contains,
     derive,
     empty_state,
+    is_removed,
     seal,
 )
 
@@ -737,6 +738,13 @@ def _rich_edit(rng: random.Random, desk: Desk, serial: list[int]) -> None:
             ):
                 row["groups"]["trash"] = None
         del rows[batch]
+        # As the application does: a restored code whose parent is still deleted moves
+        # to the top level.
+        for row in rows.values():
+            if row["table"] == "code" and not row["groups"]["trash"] and (
+                row["groups"]["parent"] in rows and rows[row["groups"]["parent"]]["groups"]["trash"]
+            ):
+                row["groups"]["parent"] = None
     elif choice == 6 and len(codes) > 1:
         source, target = rng.sample(codes, 2)
         above, current = set(), target
@@ -845,6 +853,38 @@ def _decide_all(desk: Desk) -> None:
         desk.seal()
 
 
+# Record a desk's own work and check that it brought nothing back: what was in the trash
+# or removed before, and what the researcher did not restore, is still so afterwards.
+# (The application changes deleted things too: a merge moves a deleted coding to the other
+# code, a removed field takes its answers along. That must not look like someone still
+# working with them.)
+def _seal_keeping_deletions(desk: Desk) -> None:
+    in_trash = {
+        uid for uid, row in desk.rows.items()
+        if row["groups"].get("trash") and (desk.view.get(uid) or {"groups": {}})["groups"].get(
+            "trash")
+    }
+    # Removed, that is; not merely left out by a rule (a group of deleted codes whose
+    # top code is in use counts again once nothing uses that code any more).
+    gone = {
+        uid for uid in set(desk.state["records"]) - set(desk.view) - set(desk.rows)
+        if is_removed(desk.state, uid)
+    }
+    # A coding the researcher restores can hold an answer given without knowing that its
+    # field was removed: that field then comes back, as the rule for fields says.
+    if any(
+        row["table"] == "coding" and not row["groups"]["trash"]
+        and (desk.view.get(uid) or {"groups": {}})["groups"].get("trash")
+        for uid, row in desk.rows.items()
+    ):
+        gone = {uid for uid in gone if desk.state["records"][uid]["table"] != "field"}
+    desk.seal()
+    for uid in in_trash:
+        assert uid not in desk.rows or desk.rows[uid]["groups"]["trash"], (
+            f"{uid} came out of the trash by itself")
+    assert not gone & set(desk.rows), f"{sorted(gone & set(desk.rows))} came back by itself"
+
+
 def test_invented_histories_with_trash_merges_transcripts_fields_and_runs():
     for seed in range(300):
         rng = random.Random(seed)
@@ -861,7 +901,7 @@ def test_invented_histories_with_trash_merges_transcripts_fields_and_runs():
             else:
                 _rich_edit(rng, desk, serial)
                 if rng.random() < 0.5:
-                    desk.seal()
+                    _seal_keeping_deletions(desk)
                     _sound(desk.rows)
         states = [desk.published() for desk in desks]
         final = all_orders_agree(states)
