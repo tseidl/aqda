@@ -149,7 +149,9 @@ async def test_document_delete_reports_impact_and_keeps_memos(tmp_path, use_data
     ))
 
     impact = await documents.documents_delete_impact(documents.BulkDeleteRequest(ids=[doc["id"]]))
-    assert impact == {"document_count": 1, "coding_count": 1, "memo_count": 2}
+    assert impact == {
+        "document_count": 1, "coding_count": 1, "trashed_coding_count": 0, "memo_count": 2,
+    }
 
     await documents.delete_document(doc["id"])
     remaining = {m["id"]: m for m in await memos.list_memos(project_id=project["id"])}
@@ -744,7 +746,9 @@ async def test_many_documents_are_deleted_in_pieces(tmp_path, use_data_dir, monk
     assert (await projects.get_project(project["id"]))["revision"] == 10
 
     impact = await documents.documents_delete_impact(documents.BulkDeleteRequest(ids=ids[:8]))
-    assert impact == {"document_count": 8, "coding_count": 0, "memo_count": 0}
+    assert impact == {
+            "document_count": 8, "coding_count": 0, "trashed_coding_count": 0, "memo_count": 0,
+        }
     await documents.delete_documents_bulk(documents.BulkDeleteRequest(ids=ids[:8]))
     left = await documents.list_documents(project_id=project["id"])
     assert [d["id"] for d in left] == ids[8:]

@@ -227,6 +227,8 @@ export interface CodingField {
   created_at?: string;
   /** How many active codings answer this field. */
   value_count: number;
+  /** How many codings out of use (code in the trash, removed model run) answer it. */
+  trashed_value_count?: number;
 }
 
 /** The statuses of a model run: still coding, done, or ended early. */
@@ -587,14 +589,17 @@ export const documents = {
   deleteBulk: (ids: number[]) =>
     request<void>('/documents/bulk-delete', { method: 'POST', body: JSON.stringify({ ids }) }),
   deleteImpact: (ids: number[]) =>
-    request<{ document_count: number; coding_count: number; memo_count: number }>(
+    request<{ document_count: number; coding_count: number; trashed_coding_count: number; memo_count: number }>(
       '/documents/delete-impact', { method: 'POST', body: JSON.stringify({ ids }) }
     ),
-  setAiExclusions: (projectId: number, excludedIds: number[], listedIds: number[]) =>
+  /** `startedFromIds`: the exclusions when the choice was opened; only what was changed
+   *  from there is applied, so another window's exclusions are not undone. */
+  setAiExclusions: (projectId: number, excludedIds: number[], listedIds: number[], startedFromIds: number[]) =>
     request<{ excluded_ids: number[] }>('/documents/ai-exclusions', {
       method: 'PUT',
       body: JSON.stringify({
         project_id: projectId, excluded_ids: excludedIds, listed_ids: listedIds,
+        started_from_ids: startedFromIds,
       }),
     }),
   parseVariables: (projectId: number) =>
@@ -730,9 +735,12 @@ export const memos = {
     if (params.code_id !== undefined) qs.set('code_id', String(params.code_id));
     return request<Memo[]>(`/memos?${qs}`);
   },
-  create: (data: Partial<Memo> & { project_id: number }) =>
+  /** `passage`: the selected words of a passage memo, checked against the document's text. */
+  create: (data: Partial<Memo> & { project_id: number; passage?: string }) =>
     request<Memo>('/memos', { method: 'POST', body: JSON.stringify(data) }),
-  update: (id: number, data: { title?: string; content?: string }) =>
+  /** Send only what was changed, with the text the change started from (`base_…`): the
+   *  server refuses (409) to write over a change made elsewhere in the meantime. */
+  update: (id: number, data: { title?: string; content?: string; base_title?: string; base_content?: string }) =>
     request<Memo>(`/memos/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
   delete: (id: number) =>
     request<void>(`/memos/${id}`, { method: 'DELETE' }),

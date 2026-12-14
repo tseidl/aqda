@@ -13,6 +13,7 @@ import { TranscriptionProgress } from './TranscriptionProgress';
 import { SpeakerNames, TranscriptMargin, type MarginMark } from './TranscriptMargin';
 import { RecordingKeptNote, RecordingRemovedNote, RecordingStorage } from './RecordingStorage';
 import { keepMemoDraft as keepUnsavedMemoText } from './memoDrafts';
+import { useSaveBeforeClosing } from './saveBeforeClosing';
 import { CoderLabel } from './CoderLabel';
 import { CoderVisibilityControl } from './CoderVisibilityControl';
 import { codingLayerKey, sameAnswers, useCoderLayers, useCoderName, useHiddenLayers, useModelRuns } from './coderLayers';
@@ -31,7 +32,8 @@ interface Props {
   ) => void;
   onDeleteCoding: (id: number) => void;
   onSelectCode: (id: number) => void;
-  onAddMemo?: (documentId: number, startPos: number, endPos: number, text: string, title?: string, content?: string) => void;
+  /** Resolves to whether the memo was saved (a memo that was not keeps its text under Memos). */
+  onAddMemo?: (documentId: number, startPos: number, endPos: number, text: string, title?: string, content?: string) => Promise<boolean> | void;
   /** Open a memo (from the mark its passage carries in the text). */
   onOpenMemo?: (memoId: number) => void;
   highlightRange?: { start: number; end: number } | null;
@@ -644,7 +646,7 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
     (documentId: number, sel: TextSelection | null, draft: { title: string; content: string } | null) => {
       if (!sel || !draft || !onAddMemo) return;
       if (!draft.title.trim() && !draft.content.trim()) return;
-      onAddMemo(documentId, sel.start, sel.end, sel.text, draft.title, draft.content);
+      return onAddMemo(documentId, sel.start, sel.end, sel.text, draft.title, draft.content);
     },
     [onAddMemo],
   );
@@ -658,6 +660,14 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
   // The popup state as last rendered, for saving a draft when the document changes.
   const popupState = useRef({ selection, memoDraft, keepMemoDraft });
   useEffect(() => { popupState.current = { selection, memoDraft, keepMemoDraft }; });
+
+  // "Close AQDA" saves a memo that is being typed in the popup, as leaving the document
+  // does, and learns whether it was saved. The popup closes, so it is not saved twice.
+  useSaveBeforeClosing(() => {
+    const saved = keepMemoDraft(doc.id, selection, memoDraft);
+    if (memoDraft) setMemoDraft(null);
+    return saved ?? true;
+  });
 
   // Switching documents (or leaving the project) closes the popup: its passage belongs to the
   // previous document. A memo typed in it is saved to that document.

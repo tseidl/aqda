@@ -7,6 +7,7 @@ import { buildMentionCandidates, type MentionCandidate } from './mentions';
 import {
   dropMemoDraft, keepMemoDraft, memoDraftKey, memoForDraft, queueMemoRequest, useMemoDrafts,
 } from './memoDrafts';
+import { useSaveBeforeClosing } from './saveBeforeClosing';
 
 interface Props {
   projectId: number;
@@ -43,21 +44,33 @@ function MemoDetail({ memo, codes, memos, projectId, onBack, onNavigate, onJumpT
   // The memo as last loaded from the server, for naming a kept edit.
   const latestMemo = useRef(memo);
   // State is seeded from the memo on mount; MemoPanel remounts this via key on memo switch.
-  // The memo's text as last received from the server. When it changes and nothing was typed
-  // since the previous one, the editor takes the new text over. The list this editor opens
-  // from can be a moment old (a memo opened again right after a save), and the server adds
-  // a note to a memo when its document is deleted or transcribed again; without this, the
-  // next keystroke would save the older text over the newer one.
-  const [serverText, setServerText] = useState({ title: memo.title, content: memo.content });
-  // What was typed last and is not known to be saved yet (null: nothing). Comparing the
-  // text alone is not enough: typing something and taking it back leaves the text as it
-  // was while a save of the taken-back version is still to come.
-  const [unsaved, setUnsaved] = useState<{ title: string; content: string } | null>(null);
-  if (memo.title !== serverText.title || memo.content !== serverText.content) {
-    setServerText({ title: memo.title, content: memo.content });
-    if (unsaved === null) {
-      setTitle(memo.title);
-      setContent(memo.content);
+  // The title and text on the server that this editor's own changes start from. A field
+  // (title or text) counts as changed here while it differs from this. Only changed fields
+  // are sent, together with what they started from, and AQDA refuses to write over a
+  // change made somewhere else in the meantime (another window, a note AQDA added when the
+  // memo's document was deleted or transcribed again).
+  const [base, setBase] = useState({ title: memo.title, content: memo.content });
+  const baseRef = useRef(base);
+  useEffect(() => { baseRef.current = base; }, [base]);
+  // The memo as last received from the server, to notice when it arrives changed.
+  const [received, setReceived] = useState(
+    { title: memo.title, content: memo.content, modifiedAt: memo.modified_at },
+  );
+  // When this editor last saved, as the server stamped it: a list of memos loaded before
+  // that save can still arrive after it and must not bring the older text back.
+  const [savedAt, setSavedAt] = useState('');
+  if (
+    memo.title !== received.title || memo.content !== received.content
+    || memo.modified_at !== received.modifiedAt
+  ) {
+    setReceived({ title: memo.title, content: memo.content, modifiedAt: memo.modified_at });
+    if (memo.modified_at >= savedAt) {
+      // A field not changed here takes the server's text; a field changed here keeps what
+      // was typed, and what it started from, so that saving it shows the conflict.
+      const next = { ...base };
+      if (title === base.title) { next.title = memo.title; setTitle(memo.title); }
+      if (content === base.content) { next.content = memo.content; setContent(memo.content); }
+      if (next.title !== base.title || next.content !== base.content) setBase(next);
     }
   }
 
@@ -85,29 +98,61 @@ function MemoDetail({ memo, codes, memos, projectId, onBack, onNavigate, onJumpT
   );
 
   // Queue one save behind every earlier memo request; a rejected save is kept as a draft.
-  const save = useCallback((edit: { title: string; content: string }) => {
-    queueMemoRequest(() => memosApi.update(memo.id, edit))
-      .then(
-        () => {
-          dropOwnDraft();
-          if (mounted.current) {
-            // Saved, unless something else was typed in the meantime.
-            setUnsaved((typed) => (
-              typed && typed.title === edit.title && typed.content === edit.content ? null : typed
-            ));
-          }
-          if (mounted.current) setSaveFailed(false);
-          queryClient.invalidateQueries({ queryKey: ['memos', projectId] });
-        },
-        () => {
-          dropOwnDraft();
-          keepMemoDraft({ key: memoDraftKey(latestMemo.current), projectId, ...edit });
-          if (mounted.current) {
+  // `overwrite` sends the whole edit whatever the memo holds now (restoring a kept edit).
+  // Resolves to whether the edit was saved.
+  const save = useCallback((edit: { title: string; content: string }, overwrite = false): Promise<boolean> => {
+    const sent: { title?: string; content?: string } = {};
+    return queueMemoRequest(() => {
+      // Read when the request's turn comes: an earlier save may have moved the base.
+      const from = baseRef.current;
+      const data: { title?: string; content?: string; base_title?: string; base_content?: string } = {};
+      if (overwrite || edit.title !== from.title) {
+        data.title = sent.title = edit.title;
+        if (!overwrite) data.base_title = from.title;
+      }
+      if (overwrite || edit.content !== from.content) {
+        data.content = sent.content = edit.content;
+        if (!overwrite) data.base_content = from.content;
+      }
+      if (sent.title === undefined && sent.content === undefined) return Promise.resolve(null);
+      return memosApi.update(memo.id, data);
+    }).then(
+      (saved) => {
+        dropOwnDraft();
+        // What was sent is on the server now. A field that was not sent keeps its base:
+        // if it was changed elsewhere, the next list of memos brings that change.
+        baseRef.current = { ...baseRef.current, ...sent };
+        if (mounted.current) {
+          setBase((current) => ({ ...current, ...sent }));
+          if (saved) setSavedAt(saved.modified_at);
+          setSaveFailed(false);
+        }
+        if (saved) queryClient.invalidateQueries({ queryKey: ['memos', projectId] });
+        return true;
+      },
+      (error: Error) => {
+        dropOwnDraft();
+        keepMemoDraft({ key: memoDraftKey(latestMemo.current), projectId, ...edit });
+        // 409: the memo was changed somewhere else since this edit began.
+        const changedElsewhere = /^409:/.test(error.message);
+        if (mounted.current) {
+          if (changedElsewhere) {
+            // Show the memo as it is now; the edit is offered above it, to restore or drop.
+            clearTimeout(saveTimer.current);
+            pendingSave.current = null;
+            setTitle(baseRef.current.title);
+            setContent(baseRef.current.content);
+            setSaveFailed(false);
+            setOwnsDraft(false);
+          } else {
             setSaveFailed(true);
             setOwnsDraft(true);
           }
-        },
-      );
+        }
+        if (changedElsewhere) queryClient.invalidateQueries({ queryKey: ['memos', projectId] });
+        return false;
+      },
+    );
   }, [memo.id, projectId, queryClient, dropOwnDraft]);
 
   // While the memo is being deleted, an edit that still waits is not sent: leaving the memo
@@ -138,7 +183,6 @@ function MemoDetail({ memo, codes, memos, projectId, onBack, onNavigate, onJumpT
     // Typing while the memo is being deleted must not be saved after it: that would fail
     // and leave a kept edit of a memo that no longer exists.
     if (deleting.current) return;
-    setUnsaved({ title: t, content: c });
     clearTimeout(saveTimer.current);
     pendingSave.current = { title: t, content: c };
     saveTimer.current = setTimeout(() => {
@@ -154,10 +198,10 @@ function MemoDetail({ memo, codes, memos, projectId, onBack, onNavigate, onJumpT
     setOwnsDraft(true);
     setTitle(keptDraft.title);
     setContent(keptDraft.content);
-    setUnsaved({ title: keptDraft.title, content: keptDraft.content });
     clearTimeout(saveTimer.current);
     pendingSave.current = null;
-    save({ title: keptDraft.title, content: keptDraft.content });
+    // The researcher has seen both versions and chose this one: it replaces the other.
+    save({ title: keptDraft.title, content: keptDraft.content }, true);
   };
 
   // Leaving the memo (Back, another memo) sends a save that is still waiting instead of dropping it.
@@ -168,6 +212,15 @@ function MemoDetail({ memo, codes, memos, projectId, onBack, onNavigate, onJumpT
     pendingSave.current = null;
     if (pending) save(pending);
   }, [save]);
+
+  // "Close AQDA" sends an edit that still waits and learns whether it was saved.
+  useSaveBeforeClosing(() => {
+    clearTimeout(saveTimer.current);
+    if (deleting.current) return true;
+    const pending = pendingSave.current;
+    pendingSave.current = null;
+    return pending ? save(pending) : true;
+  });
 
   const candidates = buildMentionCandidates(codes, memos, memo.id);
 
@@ -200,7 +253,7 @@ function MemoDetail({ memo, codes, memos, projectId, onBack, onNavigate, onJumpT
       )}
       {draftDiffers && (
         <div className="mx-3 mt-2 rounded-md border border-amber-200 bg-amber-50 p-2 text-xs text-amber-900">
-          <p>An edit you made could not be saved, probably because the memo was updated from the shared folder.</p>
+          <p>An edit you made could not be saved, because the memo was changed somewhere else in the meantime (in another window, or by a version from the shared folder).</p>
           <p className="mt-1 italic text-amber-800">
             {keptDraft && (keptDraft.title !== title ? `“${keptDraft.title}”: ` : '')}
             {keptDraft && (keptDraft.content.length > 160 ? `${keptDraft.content.slice(0, 160)}…` : keptDraft.content)}

@@ -1015,3 +1015,153 @@ def test_published_state_and_the_notice_for_several_versions():
     assert "“Copy A” is the single local reference copy" in shared_service._open_branches_message([one])
     assert "was edited locally" in shared_service._open_branches_message([edited])
     assert shared_service._open_branches_message([one, edited]).startswith("2 concurrent versions")
+
+
+# A file in the folder that holds several projects is not a version of the shared project.
+# Taking it in would create projects here that nobody shared with this researcher.
+@pytest.mark.asyncio
+async def test_a_shared_file_with_several_projects_is_left_alone(tmp_path, use_data_dir):
+    use_data_dir(tmp_path / "data")
+    await db_module.init_db()
+    await set_shared_root(str(tmp_path / "Drive"))
+    project = await projects.create_project(projects.ProjectCreate(name="Study"))
+    folder = Path((await share_project(project["id"]))["folder"])
+
+    package, _, _ = await build_aqda_snapshot(project["id"])
+    crafted = folder / "snapshots" / "writer-someone-else.aqda"
+    crafted.write_bytes(package)
+    connection = sqlite3.connect(crafted)
+    connection.execute(
+        "INSERT INTO project (name, lineage_id, revision) VALUES ('Unrelated', 'other', 3)"
+    )
+    connection.execute("UPDATE project SET revision=revision+5 WHERE name='Study'")
+    connection.commit()
+    connection.close()
+
+    with pytest.raises(ValueError):
+        shared_service._inspect_snapshot(crafted)
+    result = await sync_project(project["id"])
+    assert result["imported"] == [] and result["conflicts"] == []
+    assert [row["name"] for row in await project_rows()] == ["Study"]
+
+    # Even handed to the import directly, only the project that was asked for is looked at.
+    result = await projects.import_package_bytes(
+        crafted.read_bytes(), mode="auto", only_lineage_id=project["lineage_id"]
+    )
+    assert [row["name"] for row in await project_rows()] == ["Study"]
+
+
+# The reference copy is brought up to date only if nothing was written in it. That is
+# looked at again in the step that replaces it: a memo saved while the colleague's file was
+# being read stays.
+@pytest.mark.asyncio
+async def test_a_reference_edited_during_its_refresh_is_not_replaced(
+    tmp_path, use_data_dir, monkeypatch
+):
+    _, alice_data, alice, bob_data, bob = await diverged_pair(tmp_path, use_data_dir)
+    mirror = next(row for row in await project_rows() if row["id"] != bob)
+
+    use_data_dir(alice_data)
+    await projects.update_project(alice, projects.ProjectUpdate(description="Alice 2"))
+    await sync_project(alice)
+
+    use_data_dir(bob_data)
+    read = shared_service._read_inspected
+
+    async def edit_then_read(info):
+        await projects.update_project(
+            mirror["id"], projects.ProjectUpdate(description="Bob's note in the reference")
+        )
+        return await read(info)
+
+    monkeypatch.setattr(shared_service, "_read_inspected", edit_then_read)
+    await sync_project(bob)
+    monkeypatch.setattr(shared_service, "_read_inspected", read)
+    assert (await project_row(mirror["id"]))["description"] == "Bob's note in the reference"
+    await sync_project(bob)
+    assert (await project_row(mirror["id"]))["description"] == "Bob's note in the reference"
+    assert "was edited locally" in (await project_row(bob))["shared_sync_error"]
+
+
+# "Use this version" takes the version the reference shows. If the colleague has saved
+# again and the reference has not caught up, the researcher is asked to look again.
+@pytest.mark.asyncio
+async def test_a_version_newer_than_the_reference_is_not_taken_over_unseen(
+    tmp_path, use_data_dir
+):
+    _, alice_data, alice, bob_data, bob = await diverged_pair(tmp_path, use_data_dir)
+    mirror = next(row for row in await project_rows() if row["id"] != bob)
+
+    use_data_dir(alice_data)
+    await projects.update_project(alice, projects.ProjectUpdate(description="Alice 2"))
+    await sync_project(alice)
+
+    use_data_dir(bob_data)
+    with pytest.raises(HTTPException) as refused:
+        await resolve_conflict_copy(mirror["id"], "use_reference")
+    assert refused.value.status_code == 409 and "newer version" in refused.value.detail
+    assert (await project_row(bob))["description"] == "Bob branch"
+
+    await sync_project(bob)
+    assert (await project_row(mirror["id"]))["description"] == "Alice 2"
+    await resolve_conflict_copy(mirror["id"], "use_reference")
+    assert (await project_row(bob))["description"] == "Alice 2"
+
+
+# A reference in which something was written while collaboration switched to its version
+# is kept as an ordinary project instead of being deleted with that text.
+@pytest.mark.asyncio
+async def test_a_reference_edited_while_it_is_taken_over_is_kept(
+    tmp_path, use_data_dir, monkeypatch
+):
+    _, _, _, _, bob = await diverged_pair(tmp_path, use_data_dir)
+    mirror = next(row for row in await project_rows() if row["id"] != bob)
+    rename = shared_service._rename_as_local_archive
+
+    async def edit_then_rename(project_id, original_name):
+        await projects.update_project(
+            mirror["id"], projects.ProjectUpdate(description="written meanwhile")
+        )
+        return await rename(project_id, original_name)
+
+    monkeypatch.setattr(shared_service, "_rename_as_local_archive", edit_then_rename)
+    await resolve_conflict_copy(mirror["id"], "use_reference")
+    assert (await project_row(bob))["description"] == "Alice 1"
+    kept = await project_row(mirror["id"])
+    assert kept["description"] == "written meanwhile" and "was kept" in kept["shared_sync_error"]
+
+
+# A version received from a colleague is in the folder through their file. When they stop
+# sharing and their file goes, this computer writes the version itself; otherwise the
+# folder would be left with its older file.
+@pytest.mark.asyncio
+async def test_a_received_version_is_written_when_its_file_leaves_the_folder(
+    tmp_path, use_data_dir
+):
+    shared_root = tmp_path / "Drive"
+    alice_data = use_data_dir(tmp_path / "alice")
+    await db_module.init_db()
+    await set_shared_root(str(shared_root))
+    alice = (await projects.create_project(projects.ProjectCreate(name="Study")))["id"]
+    folder = Path((await share_project(alice))["folder"])
+    bob_data = use_data_dir(tmp_path / "bob")
+    await db_module.init_db()
+    await set_shared_root(str(shared_root))
+    bob = (await open_shared_project(str(folder)))["project_id"]
+
+    use_data_dir(alice_data)
+    await projects.update_project(alice, projects.ProjectUpdate(description="Version 2"))
+    await sync_project(alice)
+    use_data_dir(bob_data)
+    assert (await sync_project(bob))["imported"]
+    head = (await project_row(bob))["head_snapshot_id"]
+    own_file = shared_service._writer_snapshot_path(folder, await shared_service._device_id())
+    assert shared_service._inspect_snapshot(own_file).head_snapshot_id != head
+
+    use_data_dir(alice_data)
+    await unlink_shared_project(alice)
+    use_data_dir(bob_data)
+    shared_service._snapshot_cache.clear()
+    await shared_service.sync_all_shared_projects()
+    assert shared_service._inspect_snapshot(own_file).head_snapshot_id == head
+    assert (await project_row(bob))["description"] == "Version 2"

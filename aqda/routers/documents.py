@@ -651,6 +651,10 @@ class AiExclusionUpdate(BaseModel):
     excluded_ids: list[int]
     # Every document the researcher saw while choosing; the choice only applies to that list.
     listed_ids: list[int]
+    # The documents that were excluded when the researcher began to choose. Only what they
+    # changed from there is applied, so that a choice made in one window does not undo an
+    # exclusion made in another in the meantime.
+    started_from_ids: list[int] | None = None
 
 
 # Longest passage quoted in the note added to a memo whose document is deleted.
@@ -714,12 +718,20 @@ async def _detach_memos(db, ids: list[int]) -> None:
 
 @router.post("/delete-impact")
 async def documents_delete_impact(data: BulkDeleteRequest):
-    """Count what deleting these documents removes (codings) and keeps (memos)."""
+    """Count what deleting these documents removes (codings) and keeps (memos).
+
+    ``trashed_coding_count`` are the codings out of use that could still come back
+    (their code is in the trash, their model run was removed, or they were removed one by
+    one in a run): deleting the document deletes them for good as well.
+    """
+    empty = {
+        "document_count": 0, "coding_count": 0, "trashed_coding_count": 0, "memo_count": 0,
+    }
     if not data.ids:
-        return {"document_count": 0, "coding_count": 0, "memo_count": 0}
+        return empty
     db = await get_db()
     try:
-        counts = {"document_count": 0, "coding_count": 0, "memo_count": 0}
+        counts = dict(empty)
         for chunk in id_chunks(dict.fromkeys(data.ids)):
             marks = ",".join("?" * len(chunk))
             # One statement per count, so that none is given more IDs than a piece holds.
@@ -727,6 +739,9 @@ async def documents_delete_impact(data: BulkDeleteRequest):
                 ("document_count", f"SELECT COUNT(*) FROM document WHERE id IN ({marks})"),
                 ("coding_count", f"SELECT COUNT(*) FROM coding WHERE document_id IN ({marks}) "
                                  "AND deleted_at IS NULL"),
+                ("trashed_coding_count",
+                 f"SELECT COUNT(*) FROM coding WHERE document_id IN ({marks}) "
+                 "AND deleted_at IS NOT NULL"),
                 ("memo_count", f"SELECT COUNT(*) {_DOCUMENT_MEMOS_FROM} "
                                f"WHERE {_DOCUMENT_MEMOS_OF.format(marks=marks)}"),
             ):
@@ -757,16 +772,27 @@ async def set_ai_exclusions(data: AiExclusionUpdate):
             raise HTTPException(
                 409, "The document list changed while you were choosing. Please choose again."
             )
-        changes = [
-            (1 if row["id"] in wanted else 0, row["id"])
+        started_from = None if data.started_from_ids is None else set(data.started_from_ids)
+        # What each document is to be: as chosen where the researcher changed it (or where
+        # it is not known what they started from), otherwise as it is now.
+        result = {
+            row["id"]: (
+                row["id"] in wanted
+                if started_from is None or (row["id"] in wanted) != (row["id"] in started_from)
+                else bool(row["exclude_from_ai"])
+            )
             for row in rows
-            if bool(row["exclude_from_ai"]) != (row["id"] in wanted)
+        }
+        changes = [
+            (1 if result[row["id"]] else 0, row["id"])
+            for row in rows
+            if bool(row["exclude_from_ai"]) != result[row["id"]]
         ]
         if changes:
             await db.executemany("UPDATE document SET exclude_from_ai=? WHERE id=?", changes)
             await touch_project(db, data.project_id)
         await db.commit()
-        return {"excluded_ids": sorted(row["id"] for row in rows if row["id"] in wanted)}
+        return {"excluded_ids": sorted(doc_id for doc_id, excluded in result.items() if excluded)}
     except Exception:
         if db.in_transaction:
             await db.rollback()
@@ -814,6 +840,10 @@ async def delete_documents_bulk(data: BulkDeleteRequest):
     try:
         ids = list(dict.fromkeys(data.ids))
         project_ids: set[int] = set()
+        # The memos are looked up and the documents deleted in one write step. A memo
+        # saved from another window in between would otherwise be deleted with its
+        # document, or an edit to one be written over with its earlier text.
+        await db.execute("BEGIN IMMEDIATE")
         for chunk in id_chunks(ids):
             marks = ",".join("?" * len(chunk))
             cursor = await db.execute(
@@ -829,6 +859,10 @@ async def delete_documents_bulk(data: BulkDeleteRequest):
             )
         await touch_projects(db, project_ids)
         await db.commit()
+    except Exception:
+        if db.in_transaction:
+            await db.rollback()
+        raise
     finally:
         await db.close()
     # Deleted recordings leave much unused room in the database file.
@@ -982,6 +1016,8 @@ async def update_document(document_id: int, data: DocumentUpdate):
 async def delete_document(document_id: int):
     db = await get_db()
     try:
+        # One write step, as in `delete_documents_bulk`.
+        await db.execute("BEGIN IMMEDIATE")
         cursor = await db.execute("SELECT project_id FROM document WHERE id=?", (document_id,))
         row = await cursor.fetchone()
         await _detach_memos(db, [document_id])
@@ -989,6 +1025,10 @@ async def delete_document(document_id: int):
         if row:
             await touch_project(db, row["project_id"])
         await db.commit()
+    except Exception:
+        if db.in_transaction:
+            await db.rollback()
+        raise
     finally:
         await db.close()
     # A deleted recording leaves much unused room in the database file.
@@ -1659,8 +1699,10 @@ async def _transcribe_marked(
     try:
         with transcription_running(doc["project_id"]):
             with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp:
-                tmp.write(audio_bytes)
+                # Noted before writing: a disk that fills up must not leave a part of an
+                # interview behind.
                 tmp_path = tmp.name
+                tmp.write(audio_bytes)
             del audio_bytes, content, doc["content"]
 
             # Transcribe off the event loop: loading the model and decoding are CPU-bound

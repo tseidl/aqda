@@ -296,6 +296,39 @@ def test_driver_leaves_out_documents_without_text(tmp_path, use_data_dir, monkey
     assert (run["status"], run["documents_read"], run["codings"]) == ("finished", 2, 2)
 
 
+def test_driver_does_not_send_a_document_excluded_during_the_run(
+    tmp_path, use_data_dir, monkeypatch, capsys
+):
+    """A document excluded from AI features after the run began goes to no model."""
+    prompts = []
+
+    def model(prompt):
+        prompts.append(prompt)
+        # While the model reads the first document, the researcher excludes the second.
+        client.put("/api/documents/ai-exclusions", json={
+            "project_id": pid, "excluded_ids": [ids["Second.txt"]],
+            "listed_ids": list(ids.values()), "started_from_ids": [],
+        })
+        return json.dumps({"passages": [{"quote": "We want jobs.", "code_path": ["Economy"]}]})
+
+    client, pid, fake_http_json = _aqda_with_documents(tmp_path, use_data_dir, [
+        ("First.txt", "We want jobs.", "text", None),
+        ("Second.txt", "Confidential: we want jobs.", "text", None),
+    ], model)
+    ids = {doc["name"]: doc["id"] for doc in client.get(f"/api/documents?project_id={pid}").json()}
+    monkeypatch.setattr(driver, "http_json", fake_http_json)
+    instructions = tmp_path / "instructions.txt"
+    instructions.write_text("Code what people want.", encoding="utf-8")
+
+    assert driver.main([
+        "--project", str(pid), "--base-url", "http://model.test/v1", "--model", "m",
+        "--label", "Excluded meanwhile", "--instructions", str(instructions),
+    ]) == 0
+    output = capsys.readouterr().out
+    assert "[2/2] Second.txt: excluded from AI features in the meantime, skipped" in output
+    assert len(prompts) == 1 and "Confidential" not in prompts[0]
+
+
 def test_driver_marks_a_run_that_ends_by_an_error_as_stopped(
     tmp_path, use_data_dir, monkeypatch, capsys
 ):

@@ -56,6 +56,8 @@ function DocumentExclusions({ projectId, disabled }: { projectId: number; disabl
   // The documents listed when the choice was opened; if one has since disappeared (deleted,
   // or replaced by a collaborator's version) the choice refers to old documents.
   const [openedWith, setOpenedWith] = useState<number[]>([]);
+  // The exclusions when the choice was opened: only what is changed from there is saved.
+  const [startedFrom, setStartedFrom] = useState<number[]>([]);
   const [filter, setFilter] = useState('');
   const excludedCount = docs.filter((d) => d.exclude_from_ai).length;
   const listChanged =
@@ -64,12 +66,14 @@ function DocumentExclusions({ projectId, disabled }: { projectId: number; disabl
   // Start the choice from the current exclusions of the current documents.
   const openChoice = () => {
     setFilter('');
-    setDraft(new Set(docs.filter((d) => d.exclude_from_ai).map((d) => d.id)));
+    const excluded = docs.filter((d) => d.exclude_from_ai).map((d) => d.id);
+    setDraft(new Set(excluded));
+    setStartedFrom(excluded);
     setOpenedWith(docs.map((d) => d.id));
   };
 
   const saveMut = useMutation({
-    mutationFn: (ids: number[]) => documentsApi.setAiExclusions(projectId, ids, openedWith),
+    mutationFn: (ids: number[]) => documentsApi.setAiExclusions(projectId, ids, openedWith, startedFrom),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['documents', projectId] });
       queryClient.invalidateQueries({ queryKey: ['document'] });

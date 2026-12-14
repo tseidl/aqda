@@ -178,8 +178,10 @@ interface FormProps {
 export function CodingFieldsForm({
   fields, initial, heading, saveLabel, backLabel, onSave, onBack, autoFocus,
 }: FormProps) {
-  const [values, setValues] = useState<Record<string, string>>(
-    () => Object.fromEntries(fields.map((f) => [f.name, initial?.[f.name] ?? ''])),
+  // Kept by field ID, not by name: a field renamed in another window while this form is
+  // open keeps its answer here, instead of being saved as unanswered under its new name.
+  const [values, setValues] = useState<Record<number, string>>(
+    () => Object.fromEntries(fields.map((f) => [f.id, initial?.[f.name] ?? ''])),
   );
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -191,7 +193,7 @@ export function CodingFieldsForm({
     if (saving) return;
     const answers: Record<string, string> = {};
     for (const field of fields) {
-      const value = (values[field.name] ?? '').trim();
+      const value = (values[field.id] ?? '').trim();
       if (value) answers[field.name] = value;
     }
     setSaving(true);
@@ -211,8 +213,8 @@ export function CodingFieldsForm({
     setSaving(false);
   };
 
-  const setValue = (name: string, value: string) => {
-    setValues((current) => ({ ...current, [name]: value }));
+  const setValue = (fieldId: number, value: string) => {
+    setValues((current) => ({ ...current, [fieldId]: value }));
     setError(null);
     setErrorAction(null);
   };
@@ -243,16 +245,16 @@ export function CodingFieldsForm({
             {field.kind === 'yes_no' ? (
               <YesNoControl
                 name={field.name}
-                value={values[field.name] ?? ''}
-                onChange={(v) => setValue(field.name, v)}
+                value={values[field.id] ?? ''}
+                onChange={(v) => setValue(field.id, v)}
                 autoFocus={autoFocus && i === 0}
               />
             ) : field.kind === 'number' ? (
               <input
                 ref={autoFocus && i === 0 ? focusWithoutScroll : undefined}
                 inputMode="numeric"
-                value={values[field.name] ?? ''}
-                onChange={(e) => setValue(field.name, e.target.value)}
+                value={values[field.id] ?? ''}
+                onChange={(e) => setValue(field.id, e.target.value)}
                 placeholder="Whole number"
                 aria-label={field.name}
                 className={INPUT_CLASS}
@@ -260,8 +262,8 @@ export function CodingFieldsForm({
             ) : (
               <TextFieldInput
                 field={field}
-                value={values[field.name] ?? ''}
-                onChange={(v) => setValue(field.name, v)}
+                value={values[field.id] ?? ''}
+                onChange={(v) => setValue(field.id, v)}
                 autoFocus={autoFocus && i === 0}
               />
             )}

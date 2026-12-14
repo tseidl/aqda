@@ -1,8 +1,11 @@
 import { useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { Power } from 'lucide-react';
 import { system } from '../api';
+import { saveOpenEdits } from './saveBeforeClosing';
 
 export function CloseAqdaButton() {
+  const queryClient = useQueryClient();
   const [closing, setClosing] = useState(false);
   const [closed, setClosed] = useState(false);
   // Shared projects whose latest changes did not reach their folder before closing.
@@ -14,6 +17,16 @@ export function CloseAqdaButton() {
     if (!confirm('Close AQDA? All local changes are already saved. Shared projects will be synced before shutdown.')) return;
     setClosing(true);
     try {
+      // A memo or code definition still being typed is sent first, and its save awaited:
+      // the page that follows says that everything is saved.
+      const saved = await saveOpenEdits(queryClient);
+      if (!saved && !confirm(
+        'Something you were writing could not be saved just now. A memo text is kept in this browser and offered again '
+        + 'under Memos the next time; other unsaved text (such as a code definition) would be lost.\n\nClose AQDA anyway?'
+      )) {
+        setClosing(false);
+        return;
+      }
       const result = await system.shutdown();
       if (!result.closing) throw new Error(result.message);
       setNotSynced(result.not_synced ?? []);

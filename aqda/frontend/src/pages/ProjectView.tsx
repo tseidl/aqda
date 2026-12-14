@@ -70,7 +70,7 @@ export function ProjectView() {
   const [collaborationPickerError, setCollaborationPickerError] = useState<string | null>(null);
   const [sidebarWidth, setSidebarWidth] = useState(280);
   const isResizing = useRef(false);
-  const lastProjectRevision = useRef<number | undefined>(undefined);
+  const lastProjectState = useRef<string | undefined>(undefined);
 
   // Document list controls
   const [docSort, setDocSort] = useState<'name' | 'date' | 'type'>('name');
@@ -124,11 +124,17 @@ export function ProjectView() {
     refetchInterval: 3000,
   });
 
+  // What tells that the project's contents changed somewhere else. The revision alone does
+  // not: a colleague's version that replaces this one can carry the same number (every
+  // record then has a new ID), so the version and the time of change count as well.
+  const projectState = project?.revision === undefined
+    ? undefined
+    : [project.revision, project.head_snapshot_id ?? '', project.modified_at ?? ''].join('|');
   useEffect(() => {
-    if (project?.revision === undefined) return;
+    if (projectState === undefined) return;
     if (
-      lastProjectRevision.current !== undefined &&
-      lastProjectRevision.current !== project.revision
+      lastProjectState.current !== undefined &&
+      lastProjectState.current !== projectState
     ) {
       queryClient.invalidateQueries({ queryKey: ['documents', projectId] });
       queryClient.invalidateQueries({ queryKey: ['codes', projectId] });
@@ -142,8 +148,8 @@ export function ProjectView() {
       // An open merge confirmation states counts that may have changed.
       queryClient.invalidateQueries({ queryKey: ['merge-impact'] });
     }
-    lastProjectRevision.current = project.revision;
-  }, [project?.revision, projectId, queryClient]);
+    lastProjectState.current = projectState;
+  }, [projectState, projectId, queryClient]);
 
   // Sync waits while a model run is coding; the server says so in the sync status, which
   // is shown as a notice rather than a problem.
@@ -217,7 +223,7 @@ export function ProjectView() {
       setSelectedDocId(null);
       setSelectedCodeId(null);
       setSelectedMemoId(null);
-      lastProjectRevision.current = undefined;
+      lastProjectState.current = undefined;
       queryClient.invalidateQueries({ queryKey: ['projects'] });
       queryClient.invalidateQueries({ queryKey: ['projects-trash'] });
       queryClient.invalidateQueries({ queryKey: ['shared-status'] });
@@ -431,6 +437,9 @@ export function ProjectView() {
           ? `${one ? 'Its' : 'Their'} ${countOf(impact.coding_count, 'coded segment')} will be deleted permanently.`
           : `${one ? 'It has' : 'They have'} no coded segments.`
       );
+      if (impact.trashed_coding_count > 0) {
+        lines.push(`${countOf(impact.trashed_coding_count, 'removed coded segment')} that could still be restored (from the code trash or a removed model run) will be gone for good.`);
+      }
       if (impact.memo_count > 0) {
         lines.push(`${countOf(impact.memo_count, 'memo')} linked to ${one ? 'it' : 'them'} will be kept, each with a note naming the deleted document (and passage).`);
       }
@@ -550,14 +559,17 @@ export function ProjectView() {
       const letters = [...trimmed];
       const snippet = letters.length > 50 ? letters.slice(0, 50).join('') + '…' : trimmed;
       const note = (content ?? '').trim();
-      createMemoMut.mutate({
+      // Resolves to whether the memo was saved (a failure keeps its text, see above).
+      return createMemoMut.mutateAsync({
         project_id: projectId,
         document_id: documentId,
         start_pos: startPos,
         end_pos: endPos,
         title: (title && title.trim()) || snippet || 'Memo',
         content: note || `“${trimmed}”`,
-      });
+        // The words as selected: the memo is refused if the text there is another by now.
+        passage: text,
+      }).then(() => true, () => false);
     },
     [projectId, createMemoMut]
   );

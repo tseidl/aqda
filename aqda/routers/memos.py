@@ -18,11 +18,30 @@ class MemoCreate(BaseModel):
     end_pos: int | None = None
     title: str = ""
     content: str = ""
+    # The words the memo is about, as the researcher saw them. The text of a document can
+    # be replaced while it is open elsewhere (a recording transcribed again); with this,
+    # a memo is refused instead of landing on other words at the same positions.
+    passage: str | None = None
 
 
 class MemoUpdate(BaseModel):
     title: str | None = None
     content: str | None = None
+    # The title and text this edit started from. With them, a field the editor did not
+    # change is left as it is on the server, and a field changed in both places (another
+    # window, or a note AQDA added) is refused instead of written over.
+    base_title: str | None = None
+    base_content: str | None = None
+
+
+PASSAGE_CHANGED_MESSAGE = (
+    "The text of this document has changed since you selected the passage, so the memo "
+    "was not attached to it. What you wrote is kept in the Memos tab, to copy from."
+)
+MEMO_CHANGED_MESSAGE = (
+    "This memo was changed somewhere else since you opened it, so your edit was not saved "
+    "over that change."
+)
 
 
 async def _validate_memo_references(db, data: MemoCreate) -> None:
@@ -70,6 +89,8 @@ async def _validate_memo_references(db, data: MemoCreate) -> None:
         text = codeable_text(document)
         if data.start_pos < 0 or data.end_pos <= data.start_pos or data.end_pos > len(text):
             raise HTTPException(422, "Memo boundaries are outside the document text")
+        if data.passage is not None and text[data.start_pos:data.end_pos] != data.passage:
+            raise HTTPException(409, PASSAGE_CHANGED_MESSAGE)
 
 
 @router.get("")
@@ -113,6 +134,9 @@ async def list_memos(
 async def create_memo(data: MemoCreate):
     db = await get_db()
     try:
+        # Checked and saved in one write step: the document, its text and the coding the
+        # memo refers to cannot change or go in between.
+        await db.execute("BEGIN IMMEDIATE")
         await _validate_memo_references(db, data)
         cursor = await db.execute(
             "INSERT INTO memo (project_id, document_id, code_id, coding_id, start_pos, end_pos, "
@@ -125,6 +149,10 @@ async def create_memo(data: MemoCreate):
         memo_id = cursor.lastrowid
         cursor = await db.execute("SELECT * FROM memo WHERE id=?", (memo_id,))
         return dict(await cursor.fetchone())
+    except Exception:
+        if db.in_transaction:
+            await db.rollback()
+        raise
     finally:
         await db.close()
 
@@ -136,21 +164,28 @@ ALLOWED_MEMO_FIELDS = {"title", "content"}
 async def update_memo(memo_id: int, data: MemoUpdate):
     db = await get_db()
     try:
+        await db.execute("BEGIN IMMEDIATE")
         current = await (
             await db.execute("SELECT * FROM memo WHERE id=?", (memo_id,))
         ).fetchone()
         if not current:
             raise HTTPException(404, "Memo not found")
+        sent = data.model_dump(exclude_none=True)
         updates = []
         values = []
-        for field, val in data.model_dump(exclude_none=True).items():
-            if field not in ALLOWED_MEMO_FIELDS:
-                continue
+        for field in sorted(ALLOWED_MEMO_FIELDS & set(sent)):
+            val, base = sent[field], sent.get(f"base_{field}")
             if current[field] == val:
                 continue
+            if base is not None:
+                if val == base:
+                    continue  # not changed by this editor: whatever is stored stays
+                if current[field] != base:
+                    raise HTTPException(409, MEMO_CHANGED_MESSAGE)
             updates.append(f"{field}=?")
             values.append(val)
         if not updates:
+            await db.rollback()
             return dict(current)
         updates.append("modified_at=datetime('now')")
         values.append(memo_id)
@@ -164,6 +199,10 @@ async def update_memo(memo_id: int, data: MemoUpdate):
         await touch_project(db, row["project_id"])
         await db.commit()
         return dict(row)
+    except Exception:
+        if db.in_transaction:
+            await db.rollback()
+        raise
     finally:
         await db.close()
 

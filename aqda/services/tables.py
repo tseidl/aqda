@@ -17,6 +17,18 @@ MAX_XLSX_XML_BYTES = 200 * 1024 * 1024
 # Python's CSV reader refuses cells above 131,072 characters by default; a whole interview
 # or report in one cell is longer. No cell can exceed the upload limit.
 csv.field_size_limit(50 * 1024 * 1024)
+# The largest table that is read, in cells (rows times columns). A small file can describe
+# a huge, nearly empty sheet (one stray cell far to the right or far down), and a table is
+# held in memory whole.
+MAX_TABLE_CELLS = 20_000_000
+# The cells of a sheet that are looked at, empty ones included, before giving up.
+MAX_SCANNED_CELLS = 100_000_000
+TOO_LARGE_MESSAGE = (
+    "The table is too large to import: its rows times its columns come to more than "
+    f"{MAX_TABLE_CELLS // 1_000_000} million cells. If most of them are empty, a stray entry "
+    "far to the right or far below the data makes the sheet that large; remove it, or "
+    "copy the data into a new sheet."
+)
 # Rows used to suggest which column holds the text.
 SUGGESTION_SAMPLE_ROWS = 200
 
@@ -65,6 +77,9 @@ def _shape(rows: list[list[str]]) -> tuple[list[str], list[list[str]]]:
         width -= 1
     if not rows or width == 0:
         raise ValueError("The table is empty.")
+    if len(rows) * width > MAX_TABLE_CELLS:
+        # Every row is filled up to the widest one below.
+        raise ValueError(TOO_LARGE_MESSAGE)
     headers = _clean_headers((rows[0] + [""] * width)[:width])
     return headers, [(r + [""] * width)[:width] for r in rows[1:]]
 
@@ -89,14 +104,25 @@ def _read_delimited(text: str, ext: str) -> list[list[str]]:
         except csv.Error:
             delimiter = ","
     reader = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter)
-    raw = list(reader)
+    raw = _rows_within_limit(reader)
     if delimiter == "\t" and _quotation_marks_swallowed_rows(text, raw):
         # In such a file quotation marks are ordinary characters and every line is a row.
         reader = csv.reader(
             io.StringIO(text, newline=""), delimiter=delimiter, quoting=csv.QUOTE_NONE
         )
-        raw = list(reader)
+        raw = _rows_within_limit(reader)
     return [[_cell_text(cell) for cell in row] for row in raw]
+
+
+# Collect the rows of a reader, giving up on a table with more cells than are read.
+def _rows_within_limit(reader) -> list[list[str]]:
+    rows, cells = [], 0
+    for row in reader:
+        cells += len(row)
+        if cells > MAX_TABLE_CELLS:
+            raise ValueError(TOO_LARGE_MESSAGE)
+        rows.append(row)
+    return rows
 
 
 # The lines of a file that one parsed row was read from, each as its number of cells. Empty
@@ -195,13 +221,27 @@ def _read_xlsx(content: bytes, sheet: str | None) -> list[list[str]]:
         if sheet is not None and sheet not in tables:
             raise ValueError(f"The spreadsheet has no sheet named “{sheet}”.")
         ws = tables[sheet] if sheet is not None else workbook.worksheets[0]
-        rows = [[_cell_text(v) for v in row] for row in ws.iter_rows(values_only=True)]
+        rows: list[list[str]] = []
+        scanned = kept = 0
+        for values in ws.iter_rows(values_only=True):
+            scanned += len(values)
+            # Trailing empty cells are dropped at once, so that a sheet declared much
+            # wider than its data is not held in memory, and _shape can trim unused columns.
+            last = len(values)
+            while last and values[last - 1] in (None, ""):
+                last -= 1
+            row = [_cell_text(v) for v in values[:last]]
+            while row and not row[-1]:
+                row.pop()
+            kept += len(row)
+            if kept > MAX_TABLE_CELLS or scanned > MAX_SCANNED_CELLS:
+                raise ValueError(TOO_LARGE_MESSAGE)
+            rows.append(row)
     finally:
         workbook.close()
-    # Drop trailing empty cells per row so _shape can trim unused columns.
-    for row in rows:
-        while row and not row[-1]:
-            row.pop()
+    # Empty rows after the last one with data are no rows of the table.
+    while rows and not rows[-1]:
+        rows.pop()
     return rows
 
 

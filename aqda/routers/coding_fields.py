@@ -15,11 +15,16 @@ router = APIRouter()
 
 ALLOWED_CODING_FIELD_FIELDS = {"name", "kind", "sort_order"}
 
-# A field with the number of active codings that answer it.
+# A field with the number of active codings that answer it, and of codings out of use
+# that answer it and could still be restored (code in the trash, removed model run):
+# deleting the field deletes those answers too.
 _FIELD_SELECT = (
     "SELECT f.*, (SELECT COUNT(*) FROM coding_field_value v "
     "JOIN coding cg ON cg.id=v.coding_id "
-    "WHERE v.field_id=f.id AND cg.deleted_at IS NULL) AS value_count "
+    "WHERE v.field_id=f.id AND cg.deleted_at IS NULL) AS value_count, "
+    "(SELECT COUNT(*) FROM coding_field_value v "
+    "JOIN coding cg ON cg.id=v.coding_id "
+    "WHERE v.field_id=f.id AND cg.deleted_at IS NOT NULL) AS trashed_value_count "
     "FROM coding_field f "
 )
 

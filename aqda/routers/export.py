@@ -182,6 +182,10 @@ async def _load_project_data_and_variables(project_id: int):
         await db.close()
 
 
+# The REFI-QDA user of codings that record no coder.
+UNKNOWN_CODER = "Unknown coder"
+
+
 async def _get_coder_name() -> str:
     """Configured coder identity for REFI-QDA <User>, falling back to a default."""
     db = await get_db()
@@ -295,17 +299,18 @@ async def export_qdpx(project_id: int):
         if not linked:
             project_notes.append(guid)
 
-    # Per-coding attribution: one <User> per distinct coder name. Codings with no
-    # recorded coder fall back to the configured default.
+    # Per-coding attribution: one <User> per distinct coder name. A coding without a
+    # recorded coder (made before a name was set, possibly on a colleague's computer) is
+    # not given to whoever happens to export: it goes to a user of its own.
     coder_to_guid: dict[str, str] = {default_coder: _uuid()}
     for cg in codings:
-        name = (cg["coder"] or "").strip() or default_coder
+        name = (cg["coder"] or "").strip() or UNKNOWN_CODER
         if name not in coder_to_guid:
             coder_to_guid[name] = _uuid()
     default_guid = coder_to_guid[default_coder]
 
     def _coder_guid(cg) -> str:
-        return coder_to_guid.get((cg["coder"] or "").strip() or default_coder, default_guid)
+        return coder_to_guid[(cg["coder"] or "").strip() or UNKNOWN_CODER]
 
     # Build XML. ProjectType sequence per REFI-QDA XSD: Users, CodeBook, ..., Sources, Notes, ..., Description (last).
     root = Element("Project", _attrs(

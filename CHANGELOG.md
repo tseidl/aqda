@@ -143,6 +143,57 @@ These came out of a second, general review of the whole application and its foll
   a recording opened in the meantime; typing on in a speaker's name while it was being saved
   could be wiped.
 
+A third review, of the whole application with two windows or two computers in mind, found
+these:
+
+- **Two windows on the same memo could overwrite each other** — a window still showing an
+  older text saved it back together with its own change. The editor now sends only what
+  was changed in it. If the same part was changed in both, the later edit is not saved over
+  the earlier one: the memo is shown as it is, with your edit above it to restore or discard.
+- **Close AQDA could lose what you were just typing** — a memo typed in the popup on a
+  passage, or a memo or code definition whose save was still waiting for a pause, was not
+  sent before AQDA stopped, while the closing page said everything was saved. Closing now
+  saves these first and tells you if something could not be saved.
+- **Deleting a document could lose a memo saved in the same moment** from another window,
+  or write an older text over an edit to one.
+- **A memo on a passage could land on other words** when the recording had been transcribed
+  again in another window. It is now refused, and its text is kept in the Memos tab.
+- **A document excluded from AI features during a model run could still be sent** by the
+  example program, which went by the list it had read at the start. It now looks before
+  every document, and AQDA's own search stops sending a document excluded while it runs.
+- **Two windows choosing "Exclude documents" could undo each other's choice.**
+- **Shared projects**: a file in the shared folder that holds several projects is no longer
+  taken in; a reference copy you wrote in while it was being updated, or while you took its
+  version over, is no longer replaced or deleted; "Use this version for collaboration" no
+  longer takes a version newer than the one you were shown (AQDA updates the reference and
+  asks you to look again); when a colleague stops sharing and their file leaves the folder,
+  AQDA writes the current version there itself instead of leaving its own older file as the
+  newest.
+- **A window could stay on old contents** after a colleague's version with the same
+  revision number replaced the project in another window.
+- **Importing a damaged project file could turn model codings into hand codings** — a file
+  in which a coding refers to a run that is missing is now refused as damaged.
+- **Importing a copy of the database** (a backup) that holds work done after the project's
+  last saved version was reported as "already imported" or "local project is newer".
+- **Deleting a code could also delete a code you had restored** from under one of its
+  trashed child codes; deletion now follows the tree as it is shown.
+- **Merging codes could drop the note that a coding was accepted from a model run.** The
+  backup made before a merge is taken again if something was saved in between.
+- **Confirmations before deleting a document or a coding field** did not count codings in
+  the code trash or of a removed model run, which are deleted for good as well.
+- **Renaming a coding field in one window could erase its answer** in a coding being edited
+  in another.
+- **REFI-QDA export** gave codings without a recorded coder to whoever exported. They now
+  belong to a user named "Unknown coder".
+- **Positions of very old codings** (made before 0.3) after an emoji could be converted to
+  the wrong one of two equal words and marked as verified; such codings are now flagged for
+  a look.
+- **Spreadsheets** with a stray entry far to the right or far below the data could use up
+  the computer's memory; a table of more than 20 million cells is refused with a hint.
+- **Searching while another save was under way** could make AQDA stand still for seconds.
+- **A full disk** could leave a part of an imported project or of a recording behind in the
+  temporary folder.
+
 ### Security
 - **Project files from outside are checked more strictly** — a file with database views or
   triggers is refused, codes whose parents form a loop are imported at the top level, and a

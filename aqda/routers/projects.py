@@ -2,10 +2,10 @@
 
 import asyncio
 import hashlib
-import os
 import tempfile
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 
 import aiosqlite
 from fastapi import APIRouter, HTTPException, UploadFile, File, Form
@@ -15,6 +15,7 @@ from aqda.db import (
     SNAPSHOT_FORMAT,
     create_shared_update_backup,
     get_db,
+    id_chunks,
     read_snapshot_format_async,
 )
 from aqda.services.coding_fields import project_has_runs_or_fields
@@ -421,9 +422,24 @@ async def _classify_same_lineage(
     local_snapshots = {snapshot_id: rows[snapshot_id]["revision"] for snapshot_id in lineage}
 
     if incoming_head in local_snapshots:
-        if local_project["revision"] == incoming_revision:
-            return "unchanged"
-        return "local_newer"
+        # A file saved for sending records its version at the moment of saving. A copy of a
+        # whole database (a backup) can hold work done after the project's last recorded
+        # version, and then the version alone does not say which side is ahead.
+        recorded = next(
+            (s["revision"] for s in incoming_snapshots if s["snapshot_id"] == incoming_head),
+            incoming_revision,
+        )
+        if incoming_revision == recorded:
+            if local_project["revision"] == incoming_revision:
+                return "unchanged"
+            return "local_newer"
+        # The incoming project went on from that version. It is an update only if the local
+        # one still stands exactly there; otherwise both went on separately.
+        local_stands_there = (
+            _value(local_project, "head_snapshot_id") == incoming_head
+            and local_project["revision"] == local_snapshots[incoming_head]
+        )
+        return "update" if local_stands_there else "conflict"
 
     incoming_ancestors = _incoming_ancestor_ids(incoming_head, incoming_snapshots)
     for snapshot_id in incoming_ancestors:
@@ -439,6 +455,22 @@ async def _rows_if_table(src, sql: str, params) -> list:
     except aiosqlite.OperationalError as exc:
         if "no such table" in str(exc).lower():
             return []
+        raise
+
+
+INCONSISTENT_FILE_MESSAGE = (
+    "This project file is damaged: some of its records refer to others that are missing. "
+    "Nothing was imported. Ask for a fresh copy, or use a backup."
+)
+
+
+async def _rows_of_required_table(src, sql: str, params) -> list:
+    """Run a query on a table the file must have, given what else it holds."""
+    try:
+        return await (await src.execute(sql, params)).fetchall()
+    except aiosqlite.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            raise HTTPException(400, INCONSISTENT_FILE_MESSAGE) from exc
         raise
 
 
@@ -481,12 +513,15 @@ async def _copy_runs(
         run_map[run["id"]] = cursor.lastrowid
 
     if run_map:
-        placeholders = ",".join("?" * len(run_map))
-        rows = await _rows_if_table(
-            src,
-            f"SELECT * FROM coding_run_document WHERE run_id IN ({placeholders})",
-            list(run_map),
-        )
+        # A file that has runs has the table of what they read; it is not optional then.
+        rows = []
+        for chunk in id_chunks(list(run_map)):
+            placeholders = ",".join("?" * len(chunk))
+            rows += await _rows_of_required_table(
+                src,
+                f"SELECT * FROM coding_run_document WHERE run_id IN ({placeholders})",
+                chunk,
+            )
         for row in rows:
             new_doc = doc_map.get(row["document_id"])
             if new_doc is None:
@@ -532,13 +567,16 @@ async def _copy_coding_fields(
         field_map[field["id"]] = cursor.lastrowid
     if not field_map:
         return
-    placeholders = ",".join("?" * len(field_map))
-    rows = await _rows_if_table(
-        src,
-        f"SELECT coding_id, field_id, value FROM coding_field_value "
-        f"WHERE field_id IN ({placeholders})",
-        list(field_map),
-    )
+    # A file that has coding fields has the table of their answers.
+    rows = []
+    for chunk in id_chunks(list(field_map)):
+        placeholders = ",".join("?" * len(chunk))
+        rows += await _rows_of_required_table(
+            src,
+            f"SELECT coding_id, field_id, value FROM coding_field_value "
+            f"WHERE field_id IN ({placeholders})",
+            chunk,
+        )
     await dst.executemany(
         "INSERT INTO coding_field_value (coding_id, field_id, value) VALUES (?, ?, ?)",
         [
@@ -667,6 +705,11 @@ async def _copy_project_contents(
             new_code = code_map.get(coding["code_id"])
             if new_doc is None or new_code is None:
                 continue
+            # A coding made by a model, or accepted from one, must keep saying so. If its
+            # run is missing from the file, importing it would make it a coding by hand.
+            for column in ("run_id", "accepted_from_run_id"):
+                if _value(coding, column) is not None and _value(coding, column) not in run_map:
+                    raise HTTPException(400, INCONSISTENT_FILE_MESSAGE)
             cursor = await dst.execute(
                 "INSERT INTO coding (document_id, code_id, start_pos, end_pos, selected_text, "
                 "coder, created_at, deleted_at, deletion_batch_id, offset_unit, repair_status, "
@@ -835,8 +878,12 @@ async def import_package_bytes(
     copy_label: str = "conflicting copy",
     only_if_revision: int | None = None,
     only_if_head: str | None = None,
+    only_lineage_id: str | None = None,
 ):
     """Internal import entry point used by uploads and shared-folder sync.
+
+    ``only_lineage_id`` limits the import to one project of the file, whatever else the
+    file holds: the shared-folder sync names the project it looked at.
 
     ``copy_label`` names a project kept beside the local one (mode "copy"): a file the
     researcher imported stays a "conflicting copy", while shared-folder sync passes the
@@ -854,8 +901,6 @@ async def import_package_bytes(
     if not content:
         raise HTTPException(400, "The project file is empty")
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".db")
-    tmp.write(content)
-    tmp.close()
 
     imported: list[dict] = []
     conflicts: list[dict] = []
@@ -863,6 +908,10 @@ async def import_package_bytes(
     backup_path: str | None = None
     src = dst = None
     try:
+        # Written inside the block that removes the file: a full disk must not leave a
+        # part of someone's project behind.
+        with tmp:
+            tmp.write(content)
         src = await aiosqlite.connect(tmp.name)
         src.row_factory = aiosqlite.Row
         # First statement on a file from outside: nothing in its schema is trusted.
@@ -900,6 +949,8 @@ async def import_package_bytes(
                 for source_project in source_projects:
                     lineage_id = _value(source_project, "lineage_id")
                     if mode in {"copy", "replace"} and lineage_id != target_lineage_id:
+                        continue
+                    if only_lineage_id is not None and lineage_id != only_lineage_id:
                         continue
                     incoming_revision = int(_value(source_project, "revision", 0) or 0)
                     incoming_head = _value(source_project, "head_snapshot_id")
@@ -1116,7 +1167,7 @@ async def import_package_bytes(
             await src.close()
         if dst:
             await dst.close()
-        os.unlink(tmp.name)
+        Path(tmp.name).unlink(missing_ok=True)
 
     if any(item["action"] == "update" for item in imported):
         # A colleague's version without a recording the old one held leaves its room unused.
@@ -1134,22 +1185,31 @@ async def refresh_conflict_copy(
     content: bytes,
     target_project_id: int,
     source_lineage_id: str,
-) -> dict:
+    only_if_revision: int | None = None,
+    branch_id: int | None = None,
+    branch_snapshot: tuple[str, str] | None = None,
+) -> dict | None:
     """Refresh an untouched local conflict mirror from a newer remote snapshot.
 
     Conflict mirrors deliberately have their own local lineage, so the normal
     import classifier must not mistake them for the shared project itself. This
     targeted replacement preserves the mirror's ID, name, and local-only status
     while remapping all child-record IDs atomically.
+
+    ``only_if_revision`` is the state in which the caller found the copy untouched. The
+    write step looks again: a copy edited or put in the Trash since then is left alone
+    and None is returned. ``branch_id`` and ``branch_snapshot`` (version, file path) name
+    the record of the concurrent version, which takes the copy's new state in the same
+    write, so that no edit can fall between the two.
     """
     if not content:
         raise HTTPException(400, "The project snapshot is empty")
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".db")
-    tmp.write(content)
-    tmp.close()
 
     src = dst = None
     try:
+        with tmp:
+            tmp.write(content)
         src = await aiosqlite.connect(tmp.name)
         src.row_factory = aiosqlite.Row
         # First statement on a file from outside: nothing in its schema is trusted.
@@ -1179,6 +1239,11 @@ async def refresh_conflict_copy(
         ).fetchone()
         if not target:
             raise HTTPException(404, "Conflict copy no longer exists")
+        if only_if_revision is not None and (
+            target["revision"] != only_if_revision or target["deleted_at"] is not None
+        ):
+            await dst.rollback()
+            return None
         await refuse_while_run_in_progress(
             dst, [target_project_id], f"update the reference copy “{target['name']}”"
         )
@@ -1208,10 +1273,20 @@ async def refresh_conflict_copy(
         from aqda.services.offsets import repair_legacy_offsets
 
         await repair_legacy_offsets(dst, [target_project_id])
-        await dst.commit()
         refreshed = await (
             await dst.execute("SELECT * FROM project WHERE id=?", (target_project_id,))
         ).fetchone()
+        if branch_id is not None:
+            assignments = ["conflict_base_revision=?", "updated_at=datetime('now')"]
+            values: list = [refreshed["revision"]]
+            if branch_snapshot is not None:
+                assignments += ["latest_snapshot_id=?", "latest_snapshot_path=?"]
+                values += list(branch_snapshot)
+            await dst.execute(
+                f"UPDATE shared_conflict_branch SET {', '.join(assignments)} WHERE id=?",
+                [*values, branch_id],
+            )
+        await dst.commit()
         return dict(refreshed)
     except Exception:
         if dst and dst.in_transaction:
@@ -1222,4 +1297,4 @@ async def refresh_conflict_copy(
             await src.close()
         if dst:
             await dst.close()
-        os.unlink(tmp.name)
+        Path(tmp.name).unlink(missing_ok=True)

@@ -537,13 +537,17 @@ async def submit_document(
         _check_open(run)
         document = await (
             await db.execute(
-                f"SELECT {TEXT_CONTENT_SQL}, transcript, source_type FROM document "
-                "WHERE id=? AND project_id=?",
+                f"SELECT {TEXT_CONTENT_SQL}, transcript, source_type, exclude_from_ai "
+                "FROM document WHERE id=? AND project_id=?",
                 (document_id, run["project_id"]),
             )
         ).fetchone()
         if not document:
             raise HTTPException(404, "Document not found")
+        if document["exclude_from_ai"]:
+            raise HTTPException(
+                409, "This document is excluded from AI features, so a model run cannot code it."
+            )
         if text_hash(codeable_text(document)) != current_hash:
             raise HTTPException(
                 409,

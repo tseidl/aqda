@@ -71,15 +71,25 @@ async def repair_legacy_offsets(
         old_end = max(old_start, int(row["end_pos"]))
         selected = row["selected_text"] or ""
 
-        # AI-created annotations already used Python/code-point offsets. Preserve
-        # them when they verify before attempting the DOM UTF-16 conversion.
-        if old_end <= len(text) and text[old_start:old_end] == selected:
+        # Old positions were counted in one of two ways: codings made in the browser in
+        # UTF-16 units, AI-created ones already in code points. Both readings are tried.
+        # After an emoji they differ, and with a repeated word both can fit, at different
+        # places; then nothing tells which was meant. The browser's reading is taken (most
+        # codings were made there) and the coding is flagged for the researcher to look at.
+        converted_start = utf16_to_codepoint(text, old_start)
+        converted_end = utf16_to_codepoint(text, old_end)
+        fits_as_codepoints = old_end <= len(text) and text[old_start:old_end] == selected
+        fits_as_utf16 = text[converted_start:converted_end] == selected
+        if fits_as_codepoints and fits_as_utf16 and (old_start, old_end) != (
+            converted_start, converted_end
+        ):
+            start, end, status = converted_start, converted_end, "review_two_readings"
+            counts["flagged"] += 1
+        elif fits_as_codepoints:
             start, end, status = old_start, old_end, "converted_verified"
             counts["converted"] += 1
         else:
-            converted_start = utf16_to_codepoint(text, old_start)
-            converted_end = utf16_to_codepoint(text, old_end)
-            if text[converted_start:converted_end] == selected:
+            if fits_as_utf16:
                 start, end, status = converted_start, converted_end, "converted_utf16"
                 counts["converted"] += 1
             else:

@@ -247,17 +247,22 @@ async def delete_code(code_id: int):
     """Soft-delete a complete code subtree and its currently active codings."""
     db = await get_db()
     try:
+        await db.execute("BEGIN IMMEDIATE")
         cursor = await db.execute(
             "SELECT project_id, deleted_at FROM code WHERE id=?", (code_id,)
         )
         code = await cursor.fetchone()
         if not code or code["deleted_at"] is not None:
             raise HTTPException(404, "Code not found")
+        # The tree as it is shown and as the confirmation counted it: a child code in the
+        # trash ends its branch. A code restored from under it stands at the top level and
+        # is not part of this one.
         rows = await (
             await db.execute(
                 "WITH RECURSIVE subtree(id) AS ("
                 "SELECT id FROM code WHERE id=? UNION "
-                "SELECT c.id FROM code c JOIN subtree s ON c.parent_id=s.id"
+                "SELECT c.id FROM code c JOIN subtree s ON c.parent_id=s.id "
+                "WHERE c.deleted_at IS NULL"
                 ") SELECT id FROM subtree",
                 (code_id,),
             )
@@ -286,6 +291,10 @@ async def delete_code(code_id: int):
         )
         await touch_project(db, code["project_id"])
         await db.commit()
+    except Exception:
+        if db.in_transaction:
+            await db.rollback()
+        raise
     finally:
         await db.close()
 
@@ -477,7 +486,7 @@ async def _plan_merge(db, source_id: int, target_id: int) -> dict:
     source_codings = await (
         await db.execute(
             "SELECT id, document_id, start_pos, end_pos, run_id, coder, deleted_at, "
-            "deletion_batch_id FROM coding WHERE code_id=? ORDER BY id",
+            "deletion_batch_id, accepted_from_run_id FROM coding WHERE code_id=? ORDER BY id",
             (source_id,),
         )
     ).fetchall()
@@ -488,8 +497,12 @@ async def _plan_merge(db, source_id: int, target_id: int) -> dict:
     # state: both active, or both out of use with the same stamp and deletion batch, so
     # that a later restore of a run or code cannot bring back two equal codings. Other
     # codings move unchanged and come back as they were when restored.
+    # A coding accepted from a model's suggestion remembers the run it came from. That
+    # record goes to the coding that is kept; two codings accepted from different runs are
+    # not duplicates and both stay.
     dropped: dict[int, int] = {}
     dropped_out_of_use = 0
+    origins: dict[int, int] = {}
     for row in source_codings:
         kept_id = await find_duplicate_coding(
             db,
@@ -502,6 +515,17 @@ async def _plan_merge(db, source_id: int, target_id: int) -> dict:
             answers=answers.get(row["id"], {}),
             deletion_state=(row["deleted_at"], row["deletion_batch_id"]),
         )
+        if kept_id is not None and row["accepted_from_run_id"] is not None:
+            kept = await (
+                await db.execute(
+                    "SELECT accepted_from_run_id FROM coding WHERE id=?", (kept_id,)
+                )
+            ).fetchone()
+            known = origins.get(kept_id, kept["accepted_from_run_id"])
+            if known is not None and known != row["accepted_from_run_id"]:
+                kept_id = None
+            else:
+                origins[kept_id] = row["accepted_from_run_id"]
         if kept_id is not None:
             dropped[row["id"]] = kept_id
             dropped_out_of_use += row["deleted_at"] is not None
@@ -532,6 +556,7 @@ async def _plan_merge(db, source_id: int, target_id: int) -> dict:
         "source": source,
         "target": target,
         "dropped": dropped,
+        "origins": origins,
         "child_ids": [row["id"] for row in children],
         "counts": {
             "codings_moved": len(active) - (len(dropped) - dropped_out_of_use),
@@ -576,24 +601,46 @@ async def merge_code(code_id: int, data: CodeMerge):
     db = await get_db()
     try:
         # Refuse impossible merges before spending time on a backup.
-        await _plan_merge(db, code_id, target_id)
-        try:
-            backup_path = await asyncio.to_thread(db_module.create_merge_backup)
-        except Exception as exc:
-            raise HTTPException(
-                500, "AQDA could not make a backup before merging, so nothing was changed."
-            ) from exc
+        early = await _plan_merge(db, code_id, target_id)
+
+        async def backup():
+            try:
+                return await asyncio.to_thread(db_module.create_merge_backup)
+            except Exception as exc:
+                raise HTTPException(
+                    500, "AQDA could not make a backup before merging, so nothing was changed."
+                ) from exc
+
+        async def revision():
+            row = await (
+                await db.execute(
+                    "SELECT revision FROM project WHERE id=?", (early["target"]["project_id"],)
+                )
+            ).fetchone()
+            return row["revision"] if row else None
+
+        # The backup is a full copy and is taken before the write slot, so other saves do
+        # not wait for it. It is what the merge can be undone with, so it must hold the
+        # project as the merge finds it: if something was saved in between, it is taken again.
+        backed_up_revision = await revision()
+        backup_path = await backup()
 
         await db.execute("BEGIN IMMEDIATE")
         # Plan again under the write lock, so the merge matches the data as it is now.
         plan = await _plan_merge(db, code_id, target_id)
         source, target = plan["source"], plan["target"]
         project_id = target["project_id"]
+        if await revision() != backed_up_revision:
+            backup_path = await backup()
 
         # Exact duplicates go; memos written on them move to the coding that is kept.
         await db.executemany(
             "UPDATE memo SET coding_id=? WHERE coding_id=?",
             [(kept_id, dropped_id) for dropped_id, kept_id in plan["dropped"].items()],
+        )
+        await db.executemany(
+            "UPDATE coding SET accepted_from_run_id=? WHERE id=? AND accepted_from_run_id IS NULL",
+            [(run_id, kept_id) for kept_id, run_id in plan["origins"].items()],
         )
         await db.executemany(
             "DELETE FROM coding WHERE id=?", [(dropped_id,) for dropped_id in plan["dropped"]]

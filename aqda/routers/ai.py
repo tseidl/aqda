@@ -116,8 +116,14 @@ def _embed_text_for(row) -> str:
 
 
 def _sync_db() -> sqlite3.Connection:
-    """Synchronous SQLite connection for embedding operations (avoids aiosqlite memory leak)."""
-    conn = sqlite3.connect(str(_db_path()))
+    """Synchronous SQLite connection for embedding operations (avoids aiosqlite memory leak).
+
+    Reading with it on the server's own thread is fine. Writing is not: a write waits for
+    the write slot, and the request holding that slot needs this same thread to finish, so
+    everything would stand still until the wait gives up. Writes therefore run on a worker
+    thread (`asyncio.to_thread`), one at a time, which the connection is opened to allow.
+    """
+    conn = sqlite3.connect(str(_db_path()), check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
@@ -686,6 +692,19 @@ async def _embed_and_store(
 ) -> None:
     """Embed one batch of (chunk id, document id, chunk) and store it in the cache."""
     _check_cancelled(task)
+    # A document excluded from AI features since this search began is not sent any more.
+    ids = sorted({doc_id for _, doc_id, _ in batch})
+    allowed = {
+        row["id"]
+        for row in conn.execute(
+            f"SELECT id FROM document WHERE id IN ({','.join('?' * len(ids))}) "
+            "AND exclude_from_ai=0",
+            ids,
+        )
+    }
+    batch = [item for item in batch if item[1] in allowed]
+    if not batch:
+        return
     try:
         embeddings = await _ollama_embed(
             [chunk["text"] for _, _, chunk in batch], embed_model, ollama_url
@@ -707,18 +726,22 @@ async def _embed_and_store(
          chunk["text"], _pack_embedding(embedding))
         for (cid, doc_id, chunk), embedding in zip(batch, embeddings)
     ]
-    try:
-        conn.executemany(insert, rows)
-    except sqlite3.IntegrityError:
-        # A document was deleted while it was being embedded. The batch may hold passages
-        # of other documents too, so store it row by row and skip only the deleted one's.
-        conn.rollback()
-        for row in rows:
-            try:
-                conn.execute(insert, row)
-            except sqlite3.IntegrityError:
-                continue
-    conn.commit()
+    def store() -> None:
+        try:
+            conn.executemany(insert, rows)
+        except sqlite3.IntegrityError:
+            # A document was deleted while it was being embedded. The batch may hold
+            # passages of other documents too, so store it row by row and skip only the
+            # deleted one's.
+            conn.rollback()
+            for row in rows:
+                try:
+                    conn.execute(insert, row)
+                except sqlite3.IntegrityError:
+                    continue
+        conn.commit()
+
+    await asyncio.to_thread(store)
 
 
 async def _embed_documents(
@@ -748,9 +771,12 @@ async def _embed_documents(
             _update_embedding_progress(task, current=i + 1, doc_name=doc["name"])
             # Content is loaded one document at a time to save memory.
             row = conn.execute(
-                f"SELECT {TEXT_CONTENT_SQL}, transcript, source_type FROM document WHERE id=?",
+                f"SELECT {TEXT_CONTENT_SQL}, transcript, source_type, exclude_from_ai "
+                "FROM document WHERE id=?",
                 (doc["id"],),
             ).fetchone()
+            if row and row["exclude_from_ai"]:
+                continue  # excluded since the list of documents was made
             chunks = _chunk_text(
                 _embed_text_for(row) if row else "", chunk_size, chunk_overlap, chunk_mode
             )
@@ -762,14 +788,18 @@ async def _embed_documents(
             # Chunks cached for an earlier text or chunk setting. Deleted in batches:
             # paragraph mode can produce more chunks than SQLite accepts as parameters.
             stale = sorted(have - wanted.keys())
-            for batch_start in range(0, len(stale), 500):
-                batch = stale[batch_start:batch_start + 500]
-                conn.execute(
-                    f"DELETE FROM embedding_cache WHERE id IN ({','.join('?' * len(batch))})",
-                    batch,
-                )
-            if stale:
+
+            def forget(stale=stale) -> None:
+                for batch_start in range(0, len(stale), 500):
+                    batch = stale[batch_start:batch_start + 500]
+                    conn.execute(
+                        f"DELETE FROM embedding_cache WHERE id IN ({','.join('?' * len(batch))})",
+                        batch,
+                    )
                 conn.commit()
+
+            if stale:
+                await asyncio.to_thread(forget)
             pending.extend((cid, doc["id"], c) for cid, c in wanted.items() if cid not in have)
             while len(pending) >= EMBED_BATCH_SIZE:
                 await _embed_and_store(

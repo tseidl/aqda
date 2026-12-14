@@ -68,6 +68,53 @@ jobs:
           python -m build
           twine check dist/*
 
+      # A version on PyPI is permanent. The wheel must carry the built interface (the
+      # page and every file the page loads) and nothing from the JavaScript dependencies.
+      - name: Check what the wheel contains
+        run: |
+          python - <<'EOF'
+          import glob, re, sys, zipfile
+          wheels = glob.glob("dist/*.whl")
+          if len(wheels) != 1:
+              sys.exit(f"expected one wheel, found {wheels}")
+          with zipfile.ZipFile(wheels[0]) as wheel:
+              names = set(wheel.namelist())
+              stray = sorted(n for n in names if "node_modules" in n)
+              if stray:
+                  sys.exit(f"the wheel contains JavaScript dependencies, e.g. {stray[:3]}")
+              page = "aqda/frontend/dist/index.html"
+              if page not in names:
+                  sys.exit(f"the wheel lacks {page}")
+              html = wheel.read(page).decode("utf-8")
+          loaded = re.findall(r'(?:src|href)="/?(assets/[^"]+)"', html)
+          if not loaded:
+              sys.exit("index.html loads no files from assets/")
+          missing = [n for n in loaded if f"aqda/frontend/dist/{n}" not in names]
+          if missing:
+              sys.exit(f"the wheel lacks files that index.html loads: {missing}")
+          print(f"{wheels[0]}: index.html and {len(loaded)} loaded files present")
+          EOF
+
+      # The oldest Python that AQDA supports must be able to install and start it.
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Start the installed wheel on the oldest supported Python
+        run: |
+          python -m venv /tmp/wheel-check
+          /tmp/wheel-check/bin/pip install dist/*.whl
+          cd /tmp
+          AQDA_DATA_DIR=/tmp/wheel-check-data /tmp/wheel-check/bin/python -m aqda --no-browser --port 8799 &
+          for attempt in $(seq 1 30); do
+            curl --silent --fail --output /dev/null http://127.0.0.1:8799/api/projects && break
+            sleep 1
+          done
+          curl --silent --fail http://127.0.0.1:8799/ | grep --quiet '<div id="root">'
+          curl --silent --fail --output /dev/null http://127.0.0.1:8799/api/projects
+          curl --silent --fail --request POST http://127.0.0.1:8799/api/system/shutdown
+          wait
+
       - uses: pypa/gh-action-pypi-publish@release/v1
 
   # The notes of the GitHub release are the version's section of CHANGELOG.md, so the

@@ -265,3 +265,5 @@ MIT
 Built with substantial assistance from [Claude Code](https://claude.ai/code) (Claude Opus 4.6 by [Anthropic](https://anthropic.com)). Architecture, backend, frontend, and AI integration were developed collaboratively through human-AI pair programming.
 
 Inspired by [QualCoder](https://github.com/ccbogel/QualCoder) and the qualitative research community's need for modern, accessible, AI-augmented analysis tools.
+
+To work on AQDA's code, see [CONTRIBUTING.md](https://github.com/tseidl/aqda/blob/main/CONTRIBUTING.md).

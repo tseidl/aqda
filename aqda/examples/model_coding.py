@@ -451,6 +451,10 @@ def main(argv=None) -> int:
         for number, document in enumerate(documents, 1):
             prefix = f"[{number}/{len(documents)}] {document['name']}:"
             text = aqda.get(f"/documents/{document['id']}/text")
+            if text.get("exclude_from_ai"):
+                # Excluded in AQDA after this run began: its text goes to no model.
+                print(f"{prefix} excluded from AI features in the meantime, skipped")
+                continue
             if not text["text"].strip():
                 if document.get("source_type") == "audio":
                     print(f"{prefix} not transcribed yet, skipped")

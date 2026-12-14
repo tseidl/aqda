@@ -42,6 +42,12 @@ function FieldRow({ field, isFirst, isLast, busy, onRename, onMove, onDelete }: 
   };
 
   const answered = field.value_count === 1 ? '1 coding has' : `${field.value_count} codings have`;
+  // Answers of codings that are out of use but could come back (their code is in the trash,
+  // or their model run was removed) are deleted with the field as well.
+  const trashedAnswers = field.trashed_value_count ?? 0;
+  const trashedNote = trashedAnswers
+    ? ` ${trashedAnswers === 1 ? '1 answer' : `${trashedAnswers} answers`} of removed codings that could still be restored (code trash, removed model run) ${trashedAnswers === 1 ? 'is' : 'are'} deleted for good as well.`
+    : '';
   return (
     <li className="py-1.5">
       <div className="flex items-center gap-2 group">
@@ -110,7 +116,10 @@ function FieldRow({ field, isFirst, isLast, busy, onRename, onMove, onDelete }: 
             Delete the field “{field.name}”?{' '}
             {field.value_count
               ? `${answered} an answer to it; those answers are deleted too. This cannot be undone.`
-              : 'No coding has an answer to it yet.'}
+              : trashedAnswers
+                ? 'No coding in use has an answer to it.'
+                : 'No coding has an answer to it yet.'}
+            {trashedNote}
           </p>
           <div className="mt-2 flex gap-1.5">
             <button

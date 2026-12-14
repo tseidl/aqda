@@ -1,4 +1,5 @@
 import { useState, useMemo, useRef, useEffect, useCallback, type DragEvent } from 'react';
+import { useSaveBeforeClosing } from './saveBeforeClosing';
 import { useMutation, useQueryClient, useQuery } from '@tanstack/react-query';
 import { ChevronRight, ChevronDown, Plus, Trash2, Pencil, Sparkles, Copy, GripVertical, RotateCcw, ListChecks, Merge, ArrowDownAZ, Search, X } from 'lucide-react';
 import { codes as codesApi, settings as settingsApi, ai, type Code, type DeletedCode, type GenerationTiming, type Memo } from '../api';
@@ -368,6 +369,14 @@ function CodeDescriptionEditor({ code, projectId, codes, memos, onJumpToMention 
     if (pendingRef.current !== null) saveDescription(pendingRef.current);
   }, [saveDescription]);
   useEffect(() => flushSave, [flushSave]);
+  // "Close AQDA" sends a definition that still waits and learns whether it was saved.
+  const { mutateAsync: saveDescriptionNow } = updateMut;
+  useSaveBeforeClosing(() => {
+    if (saveTimer.current === undefined || pendingRef.current === null) return true;
+    clearTimeout(saveTimer.current);
+    saveTimer.current = undefined;
+    return saveDescriptionNow(pendingRef.current).then(() => true, () => false);
+  });
 
   const handleSummarize = async () => {
     setSummaryLoading(true);
