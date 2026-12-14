@@ -54,12 +54,28 @@ browser and in exports. Several coders can apply the same code to the same passa
 **Coders** in the document toolbar shows or hides each coder's codings, for example to code a
 document before looking at a colleague's version.
 
-**Coding fields (optional).** You can have AQDA ask a few questions each time you apply a
-code, for example whether the speaker agrees (yes / no) or which person or organization makes
-the statement. Answers can be yes / no, a whole number, or text with suggestions from earlier
-answers. Define the fields under **Codes → Fields**. One passage can carry the same code
-several times with different answers, for example for two speakers. The Statements export has
-one column per field.
+**Coding fields (optional): details that differ from passage to passage.** A code says what
+a passage is about. Sometimes you also want to note something about each single passage that
+the code does not say: who makes the claim, whom it blames, whether the speaker agrees or
+objects. With codes alone you would need one code for every combination ("Job insecurity /
+management blamed", "Job insecurity / politicians blamed", …), and the list of codes grows
+out of hand. A coding field keeps the code as it is and adds the detail beside it.
+
+Define fields under **Codes → Fields**: give each a name and say whether the answer is
+yes / no, a whole number, or text. From then on, the window for coding a passage shows the
+fields after you pick a code. Text fields suggest your earlier answers, so that the same
+actor is spelled the same way every time. A field can be left unanswered.
+
+![After picking a code, the window shows the project's two fields: who is held responsible, and whether the speaker talks from own experience](images/coding-fields.png)
+
+One passage can carry the same code several times with different answers, for example when
+two people in a newspaper article take opposite sides on the same claim. The Statements
+export (see below) has one row per coded passage and one column per field.
+
+An example is discourse network analysis. A statement there is an actor, a claim, and
+whether the actor agrees. Code the claim, and add a text field for the actor and a yes / no
+field for agreement. The Statements export then holds the table from which a discourse
+network is built, for example in R. AQDA does not compute the network itself.
 
 ## 3. Organize your codes
 

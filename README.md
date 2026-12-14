@@ -40,8 +40,9 @@ https://github.com/user-attachments/assets/fdbc8052-2ea4-4d6e-8c7e-6b4e7b1798e4
   coded passage to see its codes or remove one.
 - **Build a codebook** of hierarchical codes with colors and definitions. Drag and drop to
   reorder, merge two codes that mean the same, and restore deleted codes.
-- **Coding fields** (optional): answer a few questions each time you apply a code, for example
-  whether the speaker agrees.
+- **Coding fields** (optional): note details that differ from passage to passage beside the
+  code, for example who makes a claim and whether they agree, as needed for discourse
+  network analysis.
 - **Memos** for the project, a document, a code, or a single passage, with `@` references to
   codes and other memos.
 - **Document variables and tags** such as author, date, or source, which AQDA can read from
