@@ -941,3 +941,68 @@ async def test_the_own_file_is_not_written_over_while_it_holds_more(
 
 async def shared_state_row() -> dict:
     return (await query("SELECT state, view FROM shared_state"))[0]
+
+
+@pytest.mark.asyncio
+async def test_a_saved_location_that_cannot_be_reached_can_be_taken_off_the_list(
+    tmp_path, use_data_dir
+):
+    """A moved folder shows as not reachable in the chooser and can be removed there."""
+    use_data_dir(tmp_path / "data")
+    await db_module.init_db()
+    gone = tmp_path / "moved-away"
+    gone.mkdir()
+    await set_shared_root(str(gone))
+    gone.rmdir()
+
+    status = await shared_router.shared_status()
+    (root,) = status["roots"]
+    assert root["available"] is False and root["linked_project_count"] == 0
+
+    await shared_router.delete_shared_folder(shared_router.FolderUpdate(path=root["path"]))
+    assert (await shared_router.shared_status())["roots"] == []
+
+
+@pytest.mark.asyncio
+async def test_sharing_again_uses_the_projects_folder_also_when_its_path_has_changed(
+    tmp_path, use_data_dir
+):
+    """No second folder "Study (2)" when the remembered path no longer leads there."""
+    team = Team(tmp_path, use_data_dir)
+    anna = await team.start()
+    # As after the cloud folder moved on this computer, or after sharing elsewhere.
+    await run(
+        "UPDATE project SET shared_folder=NULL, shared_previous_folder=? WHERE id=?",
+        (str(tmp_path / "OldDropbox" / "Team" / "Study.aqda-project"), anna),
+    )
+    again = await share_project(anna)
+    assert Path(again["folder"]) == team.folder
+    assert [path.name for path in team.root.glob("*.aqda-project")] == [team.folder.name]
+
+
+@pytest.mark.asyncio
+async def test_a_folder_with_only_older_files_is_passed_over_once_the_project_moved_on(
+    tmp_path, use_data_dir
+):
+    import shutil
+    import sqlite3
+
+    team = Team(tmp_path, use_data_dir)
+    await team.start()
+    left_behind = team.root / "Study (old).aqda-project"
+    shutil.copytree(team.folder, left_behind)
+    for older in (left_behind / "snapshots").glob("*.aqda"):
+        connection = sqlite3.connect(older)
+        connection.execute("DROP TABLE shared_state")
+        connection.execute("UPDATE setting SET value='2' WHERE key='snapshot_format'")
+        connection.commit()
+        connection.close()
+
+    await team.at("ben")
+    found = await discover_shared_projects()
+    assert [Path(item["folder"]) for item in found] == [team.folder]
+
+    # With nothing newer anywhere, the old folder is still named, as needing an update.
+    shutil.rmtree(team.folder)
+    (only,) = await discover_shared_projects()
+    assert Path(only["folder"]) == left_behind and only["needs_update"] is True

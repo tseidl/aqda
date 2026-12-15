@@ -394,7 +394,9 @@ export function ProjectList() {
                     <p className="text-sm font-medium text-gray-800">{item.name}</p>
                     <p className="text-xs text-gray-500">
                       {item.needs_update
-                        ? 'Saved by an older AQDA: whoever shares it needs to update and click Collaborate on it once more'
+                        ? item.local_project_id
+                          ? 'Saved by an older AQDA. One of you starts sharing again: open your project, click Collaborate and pick this folder'
+                          : 'Saved by an older AQDA: whoever shares it needs to update and click Collaborate on it once more'
                         : item.local_project_id
                         ? item.local_joins
                           ? 'You already have this project; your work and the shared work are put together'
@@ -407,13 +409,27 @@ export function ProjectList() {
                         : ''}
                     </p>
                   </div>
-                  <button
-                    onClick={() => openSharedMut.mutate({ folder: item.folder })}
-                    disabled={openSharedMut.isPending}
-                    className="px-3 py-1.5 rounded-md bg-blue-600 text-white text-xs font-medium hover:bg-blue-700 disabled:opacity-50"
-                  >
-                    Open project
-                  </button>
+                  {/* A folder that holds only an older AQDA's files cannot be opened: with a
+                      copy here the way on is Collaborate on that copy, without one it is
+                      to wait for whoever shares the project. */}
+                  {item.needs_update ? (
+                    item.local_project_id && (
+                      <button
+                        onClick={() => navigate(`/project/${item.local_project_id}`)}
+                        className="shrink-0 px-3 py-1.5 rounded-md bg-blue-600 text-white text-xs font-medium hover:bg-blue-700"
+                      >
+                        Open my project
+                      </button>
+                    )
+                  ) : (
+                    <button
+                      onClick={() => openSharedMut.mutate({ folder: item.folder })}
+                      disabled={openSharedMut.isPending}
+                      className="shrink-0 px-3 py-1.5 rounded-md bg-blue-600 text-white text-xs font-medium hover:bg-blue-700 disabled:opacity-50"
+                    >
+                      Open project
+                    </button>
+                  )}
                 </div>
               ))}
             </div>

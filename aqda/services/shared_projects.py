@@ -409,14 +409,42 @@ def _new_project_folder(root: Path, name: str) -> Path:
     return candidate
 
 
-def _project_folder_for_share(root: Path, project) -> Path:
+def _project_folder_for_share(root: Path, project, existing: Path | None = None) -> Path:
     previous = project["shared_previous_folder"]
     if previous:
         candidate = Path(previous).expanduser().resolve()
         if candidate.is_relative_to(root) and candidate.name.endswith(".aqda-project"):
             (candidate / "snapshots").mkdir(parents=True, exist_ok=True)
             return candidate
+    if existing is not None:
+        (existing / "snapshots").mkdir(parents=True, exist_ok=True)
+        return existing
     return _new_project_folder(root, project["name"])
+
+
+# The folder in a location that already belongs to this project, if there is one. The
+# remembered path alone does not find it when the location has moved on this computer (a
+# cloud folder under a new path) or the project was shared somewhere else in between; a
+# second folder "name (2)" beside the first would then leave the old one behind for good.
+# A folder with a file this AQDA can combine is preferred to one with older files only.
+async def _existing_folder_of(root: Path, lineage_id: str) -> Path | None:
+    found: list[tuple[int, str, Path]] = []
+    for folder in sorted(root.glob("*.aqda-project")):
+        if folder.is_symlink() or not folder.is_dir():
+            continue
+        try:
+            marker = json.loads((folder / "project.json").read_text(encoding="utf-8"))
+            named = marker.get("lineage_id") if isinstance(marker, dict) else None
+        except (OSError, ValueError):
+            named = None
+        infos = await _snapshot_infos(folder)
+        lineages = {item.lineage_id for item in infos}
+        if lineage_id not in lineages and not (named == lineage_id and not lineages):
+            continue
+        joined = _file_to_join(infos)
+        usable = joined is not None and joined.lineage_id == lineage_id
+        found.append((0 if usable else 1, folder.name, folder))
+    return min(found)[2] if found else None
 
 
 async def _project_row(project_id: int):
@@ -618,7 +646,10 @@ async def share_project(project_id: int, root_path: str | None = None) -> dict:
                 raise HTTPException(400, "Add a collaboration location first")
             else:
                 raise HTTPException(400, "Choose which collaboration location to use")
-            folder = await asyncio.to_thread(_project_folder_for_share, root, project)
+            existing = await _existing_folder_of(root, project["lineage_id"])
+            folder = await asyncio.to_thread(
+                _project_folder_for_share, root, project, existing
+            )
             await _update_sync_state(
                 project_id,
                 shared_folder=str(folder),
@@ -942,7 +973,13 @@ async def discover_shared_projects() -> list[dict]:
                         local["id"] if local_shared_folder == folder.resolve() else None
                     ),
                 })
-    return discovered
+    # A folder with nothing but an older AQDA's files is passed over once the same project
+    # can be opened from another folder: that one is where the team went on.
+    current = {item["lineage_id"] for item in discovered if not item["needs_update"]}
+    return [
+        item for item in discovered
+        if not (item["needs_update"] and item["lineage_id"] in current)
+    ]
 
 
 # The file whose start of sharing is joined when a project is opened from its folder: the

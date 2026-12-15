@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.10.1
+
+Fixes for starting to share again after the update to 0.10.
+
+### Bug fixes
+- **Sharing again uses the project's folder** — clicking **Collaborate** on a project that
+  was shared before made a second folder ("Study (2)") beside the old one when the shared
+  location had a new path on this computer (a cloud folder that moved) or the project had
+  been shared somewhere else in between. AQDA now finds the project's folder in the chosen
+  location. If you already have such a second folder: it works; move the old folder out of
+  the shared location to tidy up.
+- **Old folders are no longer offered** — a folder that holds only files of an older AQDA
+  stayed under **Shared projects available** for good, with an **Open project** button that
+  could only fail. It is passed over once the project can be opened from another folder.
+  While it cannot, the entry says what to do: with the project on your computer, **Open my
+  project** leads to it, where one of you clicks **Collaborate**.
+- **A location that cannot be reached can be removed where you choose one** — the window
+  "Where should this project collaborate?" showed such a folder greyed out with no way to
+  get rid of it; it now has **Remove from list** (no files are deleted).
+
 ## 0.10.0
 
 The main change is in working together: AQDA now combines everyone's work in a shared

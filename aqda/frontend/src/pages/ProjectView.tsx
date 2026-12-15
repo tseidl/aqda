@@ -184,6 +184,16 @@ export function ProjectView() {
     onError: (error: Error) => setCollaborationPickerError(error.message),
   });
 
+  // Take a folder that cannot be reached off the list of saved locations.
+  const removeCollaborationFolderMut = useMutation({
+    mutationFn: shared.removeFolder,
+    onSuccess: () => {
+      setCollaborationPickerError(null);
+      queryClient.invalidateQueries({ queryKey: ['shared-status'] });
+    },
+    onError: (error: Error) => setCollaborationPickerError(error.message),
+  });
+
   const renameProjectMut = useMutation({
     mutationFn: (name: string) => projects.update(projectId, { name }),
     onSuccess: () => {
@@ -825,7 +835,33 @@ export function ProjectView() {
                 <p className="py-4 text-center text-sm text-gray-400">Loading saved locations…</p>
               ) : sharedStatus?.roots.length ? (
                 <div className="space-y-2">
-                  {sharedStatus.roots.map((root) => (
+                  {sharedStatus.roots.map((root) => !root.available ? (
+                    // A folder that cannot be reached now (moved, or its drive is not
+                    // connected) can be taken off the list here; nothing is deleted.
+                    <div
+                      key={root.path}
+                      className="flex w-full items-start gap-3 rounded-lg border border-gray-200 bg-gray-50 p-3 text-left"
+                    >
+                      <FolderOpen size={18} className="mt-0.5 shrink-0 text-gray-400" />
+                      <span className="min-w-0 flex-1">
+                        <span className="block text-sm font-medium text-gray-500">{root.name}</span>
+                        <span className="mt-0.5 block break-all text-[11px] text-gray-400">{root.path}</span>
+                        <span className="mt-1 block text-xs text-gray-500">
+                          This folder cannot be reached at the moment
+                        </span>
+                      </span>
+                      {root.linked_project_count === 0 && (
+                        <button
+                          onClick={() => removeCollaborationFolderMut.mutate(root.path)}
+                          disabled={removeCollaborationFolderMut.isPending}
+                          className="mt-1 shrink-0 text-xs font-medium text-gray-600 underline hover:text-red-700 disabled:opacity-50"
+                          title="Takes the folder off this list. No files are deleted."
+                        >
+                          Remove from list
+                        </button>
+                      )}
+                    </div>
+                  ) : (
                     <button
                       key={root.path}
                       onClick={() => {
