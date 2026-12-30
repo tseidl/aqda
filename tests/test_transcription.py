@@ -11,11 +11,11 @@ from aqda.services import transcription as t
 
 
 def words(*timed: tuple[float, str]) -> list[t.Word]:
-    """Words lasting one second each, with Whisper's leading space."""
+    """Words lasting one second each, with the space before them."""
     return [t.Word(start, start + 1, " " + text) for start, text in timed]
 
 
-# Sentences end at sentence marks; the end of a Whisper segment ends one too.
+# Sentences end at sentence marks; the end of a segment ends one too.
 def test_words_become_sentences():
     units = t.sentence_units([
         words((0, "How"), (1, "did"), (2, "you"), (3, "hear?"), (4, "From"), (5, "a")),
@@ -204,6 +204,222 @@ def test_speaker_models_are_fetched_before_whisper_runs(tmp_path, monkeypatch):
     assert started == []
 
 
+# For Cohere's models a recording is cut into pieces of half a minute at most, each time at
+# the quietest moment within reach; a short recording stays whole.
+def test_a_recording_is_cut_at_quiet_moments():
+    second = t.FRAMES_PER_SECOND
+    loudness = [1.0] * (70 * second)
+    for pause in (5, 20, 41, 55):
+        loudness[pause * second : pause * second + 20] = [0.0] * 20
+    assert [cut // second for cut in t.quiet_cuts(loudness)] == [20, 41, 55]
+    assert t.quiet_cuts(loudness[: 28 * second]) == []
+
+
+# The words of a piece keep the spaces of its text. Chinese and Japanese have none and come
+# as one long word: it is cut at its sentence ends. A piece without times counts as one word.
+def test_words_keep_the_spaces_of_the_text():
+    timed = [(0.0, 0.4, "Ja,"), (0.5, 1.0, "genau."), (1.2, 1.5, "Und?")]
+    heard = t.words_in_text("Ja, genau. Und?", timed, 60.0, 62.0)
+    assert [(word.start, word.text) for word in heard] == [(60.0, "Ja,"), (60.5, " genau."), (61.2, " Und?")]
+    assert [unit.text for unit in t.sentence_units([heard])] == ["Ja, genau.", "Und?"]
+    japanese = t.words_in_text("働いています。本当ですか？はい", [(0.0, 7.5, "働いています。本当ですか？はい")], 10.0, 18.0)
+    assert [(unit.start, unit.end, unit.text) for unit in t.sentence_units([japanese])] == [
+        (10.0, 13.5, "働いています。"), (13.5, 16.5, "本当ですか？"), (16.5, 17.5, "はい"),
+    ]
+    assert t.words_in_text(" No times here. ", [], 5.0, 9.0) == [t.Word(5.0, 9.0, " No times here.")]
+    assert t.words_in_text("", [], 5.0, 9.0) == []
+
+
+# Closing quotation marks stay with their sentence. Where a piece has no times for its words,
+# or words that are not those of its text, the text counts: nothing is lost or doubled.
+def test_the_text_of_a_piece_is_never_changed():
+    def sentences(text, timed):
+        heard = t.words_in_text(text, timed, 0.0, 10.0)
+        assert "".join(word.text for word in heard).strip() == text.strip()
+        return [unit.text for unit in t.sentence_units([heard])]
+
+    quoted = "「はい。」次に進みます。"
+    assert sentences(quoted, [(0.0, 6.0, quoted)]) == ["「はい。」", "次に進みます。"]
+    assert sentences("It costs 3.5 million. “Really?” Yes.", []) == [
+        "It costs 3.5 million.", "“Really?”", "Yes.",
+    ]
+    for words in (["We", "met", "20", "people."], ["people.", "We"], ["We met"]):
+        timed = [(float(n), n + 0.5, word) for n, word in enumerate(words)]
+        assert sentences("We met twenty people. Then we left.", timed) == [
+            "We met twenty people.", "Then we left.",
+        ]
+
+
+# The last cut leaves at least a second, so that no sliver of sound is a piece of its own.
+def test_no_cut_lies_in_the_last_second():
+    second = t.FRAMES_PER_SECOND
+    for frames in (28 * second + 1, 28 * second + 7, 60 * second):
+        cuts = t.quiet_cuts([1.0 - n / 10_000 for n in range(frames)])  # quieter and quieter
+        assert cuts and frames - cuts[-1] >= second
+
+
+# Without room for a model nothing is downloaded, and the message says how much is needed.
+def test_a_model_that_does_not_fit_on_the_disk_is_not_downloaded(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(t.shutil, "disk_usage", lambda folder: SimpleNamespace(free=600_000_000))
+    monkeypatch.setattr(t.httpx, "stream", None)
+    with pytest.raises(t.TranscriptionError, match="not enough free space.*530 MB"):
+        t.ensure_cohere_model("cohere-transcribe-2.0-nano", tmp_path, lambda *stage: None, lambda: None)
+    assert list(tmp_path.iterdir()) == []
+
+
+# Loading a library is kept off the terminal, and works without one.
+def test_the_terminal_stays_quiet_while_a_library_loads(monkeypatch, capfd):
+    import os
+
+    with t._quiet_terminal():
+        os.write(2, b"fifty technical lines")
+    os.write(2, b"after")
+    assert capfd.readouterr().err == "after"
+
+    def no_terminal(number):
+        raise OSError(9, "Bad file descriptor")
+
+    # Only for these lines: pytest itself needs `os.dup`.
+    with monkeypatch.context() as patched:
+        patched.setattr(t.os, "dup", no_terminal)
+        with t._quiet_terminal():
+            pass
+
+
+# A Cohere model is downloaded once. What has arrived when the download is stopped is kept,
+# and the next one goes on from there; a file that is not the expected one is not used.
+def test_a_cohere_model_is_downloaded_once_and_checked(tmp_path, monkeypatch):
+    import hashlib
+
+    import httpx
+
+    content, asked = bytes(range(256)) * 12_000, []
+
+    def server(request):
+        begin = int(request.headers["range"].removeprefix("bytes=").rstrip("-"))
+        asked.append(begin)
+        return httpx.Response(206 if honest else 200, content=content[begin if honest else 0 :])
+
+    honest = True
+    monkeypatch.setattr(t.httpx, "stream", httpx.Client(transport=httpx.MockTransport(server)).stream)
+    model = {"url": "https://example.org/m", "bytes": len(content), "sha256": hashlib.sha256(content).hexdigest()}
+    monkeypatch.setattr(t, "COHERE_MODELS", {"small": model, "wrong": {**model, "sha256": "0" * 64}})
+    shares = []
+
+    def report(stage, fraction=None):
+        shares.append((stage, round(fraction, 2)))
+
+    def stop_after_a_while():
+        if shares[-1][1] > 0.3:
+            raise t.TranscriptionCancelled()
+
+    with pytest.raises(t.TranscriptionCancelled):
+        t.ensure_cohere_model("small", tmp_path, report, stop_after_a_while)
+    assert not (tmp_path / "small.gguf").exists() and (tmp_path / "small.part").stat().st_size == 1 << 20
+    path = t.ensure_cohere_model("small", tmp_path, report, lambda: None)
+    assert path.read_bytes() == content and asked == [0, 1 << 20]
+    assert shares[-1] == ("downloading", 1.0) and list(tmp_path.iterdir()) == [path]
+    t.ensure_cohere_model("small", tmp_path, report, lambda: None)
+    assert len(asked) == 2
+
+    with pytest.raises(t.TranscriptionError):
+        t.ensure_cohere_model("wrong", tmp_path, report, lambda: None)
+    assert list(tmp_path.iterdir()) == [path]
+
+    # A server that sends the whole file although only the rest was asked for.
+    path.unlink()
+    (tmp_path / "small.part").write_bytes(content[:1000])
+    honest = False
+    assert t.ensure_cohere_model("small", tmp_path, report, lambda: None).read_bytes() == content
+
+
+# Stand-ins for the library that runs Cohere's models and for the sound: silence, in which
+# every piece is "heard" as the next of these texts.
+def fake_cohere(monkeypatch, texts: list[str], seconds: int):
+    import sys
+    import types
+
+    class OutputTruncated(Exception):
+        partial_result = types.SimpleNamespace(text="Stuck stuck", words=[])
+
+    class Session:
+        def run(self, piece, timestamps):
+            text = texts.pop(0)
+            if text == "loop":
+                raise OutputTruncated()
+            spoken = text.split()
+            return types.SimpleNamespace(text=text, words=[
+                types.SimpleNamespace(text=word, t0_ms=1000 * n, t1_ms=1000 * n + 900)
+                for n, word in enumerate(spoken)
+            ])
+
+    class Opened:
+        def __init__(self, *args, **options):
+            self.session = lambda n_threads: Opened()
+
+        def __enter__(self):
+            return self if self.model else Session()
+
+        def __exit__(self, *problem):
+            pass
+
+    class Model(Opened):
+        model = True
+
+    Opened.model = False
+    library = types.ModuleType("transcribe_cpp")
+    library.Model, library.OutputTruncated, library.set_log_callback = Model, OutputTruncated, lambda f: None
+    audio = types.ModuleType("faster_whisper.audio")
+    audio.decode_audio = lambda path, sampling_rate: bytes(seconds * sampling_rate)
+    monkeypatch.setitem(sys.modules, "transcribe_cpp", library)
+    monkeypatch.setitem(sys.modules, "faster_whisper", types.ModuleType("faster_whisper"))
+    monkeypatch.setitem(sys.modules, "faster_whisper.audio", audio)
+    monkeypatch.setenv("TRANSCRIBE_BACKENDS", "cpu")
+    monkeypatch.setattr(t, "_loudness", lambda sound: [0.0] * (len(sound) * t.FRAMES_PER_SECOND // t.SAMPLE_RATE))
+    monkeypatch.setattr(t, "ensure_cohere_model", lambda *args: "model.gguf")
+
+
+# Cohere's models go through the same steps as Whisper: sentences with their times,
+# speakers, progress, and a way to stop. A piece in which the model gets stuck does not end
+# the transcription.
+def test_a_recording_is_transcribed_with_a_cohere_model(tmp_path, monkeypatch):
+    nano = "cohere-transcribe-2.0-nano"
+    fake_cohere(monkeypatch, ["How are you? Fine, thanks.", "", "loop", "And you?"], 60)
+    seen = []
+    text, info = t.transcribe_recording(
+        "recording.wav", nano, 0, tmp_path, report=lambda stage, fraction=None: seen.append((stage, fraction))
+    )
+    assert text == "How are you? Fine, thanks. Stuck stuck And you?" and info["model"] == nano
+    assert seen == [("loading", None), ("transcribing", 0.0), *(("transcribing", x) for x in (0.2, 0.4, 0.6, 1.0))]
+
+    monkeypatch.setattr(t, "speaker_labels_installed", lambda: True)
+    monkeypatch.setattr(t, "ensure_speaker_models", lambda folder: {})
+    monkeypatch.setattr(t, "speaker_turns", lambda *args: [(0.0, 3.0, 1), (3.0, 40.0, 0)])
+    fake_cohere(monkeypatch, [], 0)  # a file without any sound in it
+    assert t.transcribe_recording("recording.wav", nano, 0, tmp_path)[0] == ""
+    fake_cohere(monkeypatch, ["How are you? Fine, thanks.", "Really."], 20 + 20)
+    text, info = t.transcribe_recording("recording.wav", nano, 2, tmp_path)
+    assert text == "How are you?\nFine, thanks. Really."
+    assert [(q["speaker"], q["t0"]) for q in info["paragraphs"]] == [(0, 0.0), (1, 3.0)]
+
+    fake_cohere(monkeypatch, ["One.", "Two."], 40)
+    with pytest.raises(t.TranscriptionCancelled):
+        t.transcribe_recording("recording.wav", nano, 0, tmp_path, cancelled=iter([False] * 4 + [True]).__next__)
+
+
+# With an older extension, which has no library for Cohere's models, the message says how to
+# update it, before anything is downloaded.
+def test_a_cohere_model_needs_a_newer_extension(tmp_path, monkeypatch):
+    import sys
+
+    fake_cohere(monkeypatch, [], 40)
+    monkeypatch.setitem(sys.modules, "transcribe_cpp", None)
+    with pytest.raises(t.TranscriptionError, match="pipx install --force"):
+        t.transcribe_recording("recording.wav", "cohere-transcribe-2.0", 0, tmp_path)
+
+
 # While a recording is transcribed, its project is not replaced by a collaborator's version:
 # that would re-create the recording under a new ID and the transcript would have no place.
 @pytest.mark.asyncio
@@ -305,7 +521,7 @@ async def test_waiting_transcriptions_keep_their_order():
 
     async def transcription(name: str):
         try:
-            await documents._wait_for_turn(queue, states[name])
+            await documents._wait_for_turn(queue, lambda: states[name]["cancel"])
         except t.TranscriptionCancelled:
             order.append(f"{name} stopped")
             return
@@ -330,10 +546,9 @@ async def test_waiting_transcriptions_keep_their_order():
 
     # Stopped in the moment its turn comes: the turn goes to the next in line.
     await queue.acquire()
-    first, second = {"cancel": False}, {"cancel": False}
-    one = asyncio.create_task(documents._wait_for_turn(queue, first))
+    one = asyncio.create_task(documents._wait_for_turn(queue, lambda: False))
     await asyncio.sleep(0.05)
-    two = asyncio.create_task(documents._wait_for_turn(queue, second))
+    two = asyncio.create_task(documents._wait_for_turn(queue, lambda: False))
     await asyncio.sleep(0.05)
     queue.release()
     one.cancel()
@@ -394,7 +609,7 @@ def test_transcription_reports_progress_and_can_be_stopped(tmp_path, monkeypatch
         def __init__(self, name, **kwargs):
             pass
 
-        def transcribe(self, path, word_timestamps=False):
+        def transcribe(self, path, **options):
             return (Segment(number) for number in range(4)), Info()
 
     module = types.ModuleType("faster_whisper")
@@ -442,7 +657,7 @@ def test_stopping_during_the_last_sentence_still_stops(tmp_path, monkeypatch):
         def __init__(self, name, **kwargs):
             pass
 
-        def transcribe(self, path, word_timestamps=False):
+        def transcribe(self, path, **options):
             return (Segment(number) for number in range(2)), Info()
 
     module = types.ModuleType("faster_whisper")

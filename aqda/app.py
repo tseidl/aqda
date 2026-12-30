@@ -173,6 +173,10 @@ if FRONTEND_DIR.exists():
     app.mount("/assets", StaticFiles(directory=FRONTEND_DIR / "assets"), name="static")
     _FRONTEND_ROOT = FRONTEND_DIR.resolve()
     _INDEX = _FRONTEND_ROOT / "index.html"
+    # The page names the interface's files, and those names change with every version. The
+    # browser must ask for the page each time: a kept one would go on showing the interface
+    # of the previous version after an update.
+    _PAGE_HEADERS = {"Cache-Control": "no-cache"}
 
     @app.get("/{path:path}")
     async def serve_spa(path: str):
@@ -180,6 +184,6 @@ if FRONTEND_DIR.exists():
         # Resolve the target and confine it to the frontend dir so crafted
         # paths like "../../db.py" can't escape and serve arbitrary files.
         target = (_FRONTEND_ROOT / path).resolve()
-        if target.is_relative_to(_FRONTEND_ROOT) and target.is_file():
+        if target.is_relative_to(_FRONTEND_ROOT) and target.is_file() and target != _INDEX:
             return FileResponse(target)
-        return FileResponse(_INDEX)
+        return FileResponse(_INDEX, headers=_PAGE_HEADERS)

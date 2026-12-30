@@ -34,3 +34,23 @@ async def test_ollama_address_is_tidied_and_checked(tmp_path, use_data_dir):
     finally:
         await db.close()
     assert await settings._get_ollama_url() == "http://localhost:11434"
+
+
+# The background of coded passages is one of two; anything else is refused and changes nothing.
+@pytest.mark.asyncio
+async def test_background_of_coded_passages_is_checked(tmp_path, use_data_dir):
+    use_data_dir(tmp_path / "background")
+    await db_module.init_db()
+
+    async def save(value: str) -> str:
+        stored = await settings.update_settings(
+            [settings.SettingUpdate(key="passage_background", value=value)]
+        )
+        return stored["passage_background"]
+
+    assert await save("code") == "code"
+    with pytest.raises(HTTPException) as refused:
+        await save("rainbow")
+    assert refused.value.status_code == 422
+    assert (await settings.get_settings())["passage_background"] == "code"
+    assert await save("grey") == "grey"

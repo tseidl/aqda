@@ -27,9 +27,6 @@ every computer ends with the same state. `derive` turns a state into rows by fix
 
 from __future__ import annotations
 
-import copy
-import json
-
 # Groups whose competing values are settled silently: nothing a researcher decides.
 SILENT_GROUPS = {
     "colour", "order", "touched", "exclude_from_ai", "lifecycle", "made",
@@ -88,11 +85,43 @@ def _covers(vector: dict, dot: tuple[str, int]) -> bool:
     return vector.get(dot[0], 0) >= dot[1]
 
 
-_NOTHING = object()
-
-
+# Whether two values are the same as JSON: unlike `==`, this tells 1 from true.
 def _same(a, b) -> bool:
-    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+    if isinstance(a, dict):
+        return isinstance(b, dict) and a.keys() == b.keys() and all(
+            _same(value, b[key]) for key, value in a.items()
+        )
+    if isinstance(a, (list, tuple)):
+        return isinstance(b, (list, tuple)) and len(a) == len(b) and all(map(_same, a, b))
+    return type(a) is type(b) and a == b
+
+
+# A copy of a value made of dictionaries, lists and plain values. States are nothing else;
+# `copy.deepcopy`, which allows for anything, takes several times as long on a large one.
+def _copied(value):
+    if isinstance(value, dict):
+        return {key: _copied(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_copied(item) for item in value]
+    return value
+
+
+# Take the spaces off the coder names in a history, or in rows. An older AQDA recorded a space
+# typed after the name in Settings. An entry stays the one it was: as a new entry, the
+# correction would count as work on the coding and bring back what a colleague has removed.
+# Returns how many names were corrected.
+def tidy_names(records: dict) -> int:
+    corrected = 0
+    for record in records.values():
+        if record["table"] != "coding":
+            continue
+        origin = record["groups"].get("origin")
+        for value in [entry[2] for entry in origin] if isinstance(origin, list) else [origin]:
+            if isinstance(value, dict) and isinstance(value.get("coder"), str):
+                tidy = value["coder"].strip()
+                corrected += tidy != value["coder"]
+                value["coder"] = tidy
+    return corrected
 
 
 def _keep_groups(record: dict) -> list[str]:
@@ -127,7 +156,7 @@ def seal(
 ) -> tuple[dict, bool]:
     forced = forced or set()
     merged = merged or {}
-    result = copy.deepcopy(state)
+    result = _copied(state)
     records = result["records"]
     # `counter` is given only for a copy of a whole database, whose later work is recorded
     # under the project's revision, so that a later copy of it counts as its successor.
@@ -254,7 +283,7 @@ def combine(a: dict, b: dict) -> dict:
     for uid in sorted(set(a["records"]) | set(b["records"])):
         ra, rb = a["records"].get(uid), b["records"].get(uid)
         if ra is None or rb is None:
-            records[uid] = copy.deepcopy(ra or rb)
+            records[uid] = _copied(ra or rb)
             continue
         groups = {}
         for group in sorted(set(ra["groups"]) | set(rb["groups"])):
@@ -264,7 +293,7 @@ def combine(a: dict, b: dict) -> dict:
             kept += [
                 e for e in eb if _dot(e) not in dots_a and not _covers(a["vector"], _dot(e))
             ]
-            groups[group] = copy.deepcopy(sorted(kept, key=_dot))
+            groups[group] = _copied(sorted(kept, key=_dot))
         records[uid] = {"table": ra["table"], "groups": groups}
     writers = {**b["writers"], **a["writers"]}
     for writer in set(a["writers"]) & set(b["writers"]):
@@ -360,7 +389,7 @@ def derive(state: dict) -> tuple[dict, list[dict]]:
                     )
             if value is None and _is_dynamic(group):
                 continue
-            groups[group] = copy.deepcopy(value)
+            groups[group] = _copied(value)
         return {"table": record["table"], "groups": groups}
 
     for uid, record in records.items():

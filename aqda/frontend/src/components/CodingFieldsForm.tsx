@@ -221,6 +221,7 @@ export function CodingFieldsForm({
 
   return (
     <div
+      data-answers-form
       onKeyDown={(e) => {
         // The suggestion list handles its own Enter and Escape first.
         if (e.isDefaultPrevented() || e.nativeEvent.isComposing) return;

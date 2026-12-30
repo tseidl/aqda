@@ -13,6 +13,8 @@ import io
 import re
 import sqlite3
 
+from aqda.services.transcription import INSTALL_EXTENSION
+
 # What "make smaller" produces: one channel, 24 kHz, 48 kbit/s MP3. About 22 MB per hour;
 # clear for speech, and every browser plays it.
 SPEECH_RATE = 24000
@@ -92,8 +94,8 @@ def compress_recording(data: bytes) -> bytes:
         import av
     except Exception:
         raise RecordingError(
-            "Making a recording smaller needs the transcription extension. Install it with: "
-            'pipx inject aqda "aqda[audio]"'
+            "Making a recording smaller needs the transcription extension. To add it, close "
+            f"AQDA, run {INSTALL_EXTENSION} in a terminal and start AQDA again."
         )
     result = io.BytesIO()
     try:

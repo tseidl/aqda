@@ -17,7 +17,7 @@ from xml.etree.ElementTree import Element, SubElement, tostring
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 
-from aqda.db import SCHEMA, SNAPSHOT_FORMAT, get_db
+from aqda.db import SCHEMA, SNAPSHOT_FORMAT, coder_name, get_db
 from aqda.services.coding_fields import field_answers_by_id, project_fields
 from aqda.services.document_text import document_columns_sql
 from aqda.services.transcription import passage_speaker_and_time, read_transcript_info
@@ -186,18 +186,6 @@ async def _load_project_data_and_variables(project_id: int):
 UNKNOWN_CODER = "Unknown coder"
 
 
-async def _get_coder_name() -> str:
-    """Configured coder identity for REFI-QDA <User>, falling back to a default."""
-    db = await get_db()
-    try:
-        cursor = await db.execute("SELECT value FROM setting WHERE key='coder_name'")
-        row = await cursor.fetchone()
-        name = (row["value"] if row else "") or ""
-        return name.strip() or "AQDA User"
-    finally:
-        await db.close()
-
-
 # --- REFI-QDA Export ---
 
 def _build_code_tree(codes: list[dict]) -> list[dict]:
@@ -265,7 +253,11 @@ async def export_qdpx(project_id: int):
     project, documents, codes, codings, memos, variables = (
         await _load_project_data_and_variables(project_id)
     )
-    default_coder = await _get_coder_name()
+    db = await get_db()
+    try:
+        default_coder = await coder_name(db, "AQDA User")
+    finally:
+        await db.close()
 
     guid_map = {}
 
@@ -717,7 +709,7 @@ async def build_aqda_snapshot(project_id: int) -> tuple[bytes, dict, str]:
             raise HTTPException(404, "Project not found")
         # Every file carries who changed what, so that it can be combined with another
         # version of the project later (see `services/combine.py`).
-        from aqda.services.shared_state import pack, seal_project
+        from aqda.services.shared_state import seal_project
 
         known = await seal_project(db, project_id, create=True)
         cursor = await db.execute("SELECT * FROM project WHERE id=?", (project_id,))
@@ -737,11 +729,7 @@ async def build_aqda_snapshot(project_id: int) -> tuple[bytes, dict, str]:
             # another ancestry node every time the user clicks the button.
             snapshot_id = existing_head["snapshot_id"]
         else:
-            cursor = await db.execute("SELECT value FROM setting WHERE key='coder_name'")
-            coder_row = await cursor.fetchone()
-            created_by = (
-                ((coder_row["value"] if coder_row else "") or "").strip() or "AQDA User"
-            )
+            created_by = await coder_name(db, default="AQDA User")
             snapshot_id = _uuid()
             created_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
             await db.execute(
@@ -801,7 +789,7 @@ async def build_aqda_snapshot(project_id: int) -> tuple[bytes, dict, str]:
         _write_standalone_snapshot,
         project, documents, codes, codings, memos,
         doc_vars, snapshot_history, deletion_batches, run_content,
-        pack(known["state"]), known["state"]["epoch"],
+        known["packed_state"], known["state"]["epoch"],
     )
     return data, project, snapshot_id
 

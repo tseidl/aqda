@@ -9,14 +9,18 @@ from aqda.services.shared_projects import (
     sync_all_shared_projects,
     unpublished_shared_projects,
 )
+from aqda.services.transcription import transcription_in_progress
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
 
 @router.post("/shutdown")
-async def shutdown_aqda(request: Request):
+async def shutdown_aqda(request: Request, stop_transcription: bool = False):
     """Sync shared projects, answer, then ask Uvicorn for a graceful lifespan shutdown.
+
+    A running transcription ends with AQDA, and nothing of it is stored. So the answer is no
+    until the researcher has agreed to that (``stop_transcription``).
 
     The final sync runs before the answer, so the closing page can say which shared
     projects, if any, did not reach their folder (folder unavailable, a recording still
@@ -26,6 +30,12 @@ async def shutdown_aqda(request: Request):
     server = getattr(request.app.state, "uvicorn_server", None)
     if server is None:
         return {"closing": False, "message": "Shutdown is managed by the host process"}
+    if transcription_in_progress() and not stop_transcription:
+        return {
+            "closing": False,
+            "transcribing": True,
+            "message": "A recording is still being transcribed. Stop that first, or wait for it.",
+        }
     # Closing must not depend on the shared folder, nor on the question what reached it:
     # whatever goes wrong here, AQDA still closes, and the closing page says what is known.
     not_synced: list[str] = []

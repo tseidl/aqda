@@ -8,12 +8,11 @@ from aqda.services.coding_fields import (
     CodingFieldError,
     check_field_kind,
     clean_field_name,
-    normalize_field_value,
 )
 
 router = APIRouter()
 
-ALLOWED_CODING_FIELD_FIELDS = {"name", "kind", "sort_order"}
+ALLOWED_CODING_FIELD_FIELDS = {"name", "sort_order"}
 
 # A field with the number of active codings that answer it, and of codings out of use
 # that answer it and could still be restored (code in the trash, removed model run):
@@ -38,7 +37,6 @@ class CodingFieldCreate(BaseModel):
 
 class CodingFieldUpdate(BaseModel):
     name: str | None = None
-    kind: str | None = None
     sort_order: int | None = None
 
 
@@ -120,11 +118,7 @@ async def create_coding_field(data: CodingFieldCreate):
 
 @router.patch("/{field_id}")
 async def update_coding_field(field_id: int, data: CodingFieldUpdate):
-    """Rename, reorder, or change the kind of a field.
-
-    A new kind is accepted only when every existing answer can be read in it; the answers
-    are then stored in the new kind's form (for example "yes" becomes "1").
-    """
+    """Rename or reorder a field."""
     db = await get_db()
     try:
         await db.execute("BEGIN IMMEDIATE")
@@ -141,8 +135,6 @@ async def update_coding_field(field_id: int, data: CodingFieldUpdate):
         try:
             if "name" in changes:
                 changes["name"] = clean_field_name(changes["name"])
-            if "kind" in changes:
-                changes["kind"] = check_field_kind(changes["kind"])
         except CodingFieldError as exc:
             raise HTTPException(422, str(exc)) from exc
         changes = {key: value for key, value in changes.items() if current[key] != value}
@@ -152,48 +144,10 @@ async def update_coding_field(field_id: int, data: CodingFieldUpdate):
         if "name" in changes:
             await _check_name_free(db, current["project_id"], changes["name"], field_id)
 
-        converted: list[tuple[str, int]] = []
-        # Answers of removed codings (removed one by one, or with a code that is in the
-        # trash) that do not fit the new kind. They must not block the change: nobody can
-        # see or edit them. They are dropped; if such a coding is restored, it comes back
-        # without that answer.
-        orphaned: list[tuple[int]] = []
-        if "kind" in changes:
-            rows = await (
-                await db.execute(
-                    "SELECT v.rowid AS value_rowid, v.value, cg.deleted_at IS NOT NULL AS removed "
-                    "FROM coding_field_value v JOIN coding cg ON cg.id=v.coding_id "
-                    "WHERE v.field_id=?",
-                    (field_id,),
-                )
-            ).fetchall()
-            unreadable = 0
-            for row in rows:
-                try:
-                    value = normalize_field_value(changes["kind"], current["name"], row["value"])
-                except CodingFieldError:
-                    if row["removed"]:
-                        orphaned.append((row["value_rowid"],))
-                    else:
-                        unreadable += 1
-                    continue
-                if value != row["value"]:
-                    converted.append((value, row["value_rowid"]))
-            if unreadable:
-                raise HTTPException(
-                    409,
-                    f"{unreadable} existing answer(s) of “{current['name']}” do not fit the "
-                    "new kind. Change or remove them first.",
-                )
-
         assignments = ", ".join(f"{key}=?" for key in changes)
         await db.execute(
             f"UPDATE coding_field SET {assignments} WHERE id=?", [*changes.values(), field_id]
         )
-        await db.executemany(
-            "UPDATE coding_field_value SET value=? WHERE rowid=?", converted
-        )
-        await db.executemany("DELETE FROM coding_field_value WHERE rowid=?", orphaned)
         await touch_project(db, current["project_id"])
         await db.commit()
         return await _field_response(db, field_id)

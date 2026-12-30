@@ -8,7 +8,7 @@ import { ActionError, invalidateAnswers, readableError, useCodingFieldsState } f
 import { buildMentionCandidates } from './mentions';
 import { useStoredState } from './storedState';
 import { codeDepths, filterCodes, hasCodeNamed } from './codeOrder';
-import { TranscribeModelChoice } from './WhisperModelSelect';
+import { TranscribeModelChoice } from './SpeechModelSelect';
 import { TranscriptionProgress } from './TranscriptionProgress';
 import { SpeakerNames, TranscriptMargin, type MarginMark } from './TranscriptMargin';
 import { RecordingKeptNote, RecordingRemovedNote, RecordingStorage } from './RecordingStorage';
@@ -16,6 +16,8 @@ import { keepMemoDraft as keepUnsavedMemoText } from './memoDrafts';
 import { useSaveBeforeClosing } from './saveBeforeClosing';
 import { CoderLabel } from './CoderLabel';
 import { CoderVisibilityControl } from './CoderVisibilityControl';
+import { codingLines, passageStyle } from './codingLines';
+import { showNotice } from './notices';
 import { codingLayerKey, sameAnswers, useCoderLayers, useCoderName, useHiddenLayers, useModelRuns } from './coderLayers';
 
 interface Props {
@@ -30,7 +32,7 @@ interface Props {
     codeId: number, startPos: number, endPos: number, text: string,
     explainRefusal?: (error: unknown) => boolean,
   ) => void;
-  onDeleteCoding: (id: number) => void;
+  onDeleteCoding: (coding: Coding) => void;
   onSelectCode: (id: number) => void;
   /** Resolves to whether the memo was saved (a memo that was not keeps its text under Memos). */
   onAddMemo?: (documentId: number, startPos: number, endPos: number, text: string, title?: string, content?: string) => Promise<boolean> | void;
@@ -38,6 +40,8 @@ interface Props {
   onOpenMemo?: (memoId: number) => void;
   highlightRange?: { start: number; end: number } | null;
   onHighlightClear?: () => void;
+  /** Previous and next document, shown before the name. */
+  steps?: React.ReactNode;
 }
 
 interface TextSelection {
@@ -189,7 +193,7 @@ function foldCase(text: string): {
   };
 }
 
-export function DocumentViewer({ document: doc, codings: allCodings, codes, memos, selectedCodeId, onApplyCode, onDeleteCoding, onAddMemo, onOpenMemo, highlightRange, onHighlightClear }: Props) {
+export function DocumentViewer({ document: doc, codings: allCodings, codes, memos, selectedCodeId, onApplyCode, onDeleteCoding, onAddMemo, onOpenMemo, highlightRange, onHighlightClear, steps }: Props) {
   const contentRef = useRef<HTMLDivElement>(null);
   const textContentRef = useRef<HTMLDivElement>(null);
   const queryClient = useQueryClient();
@@ -220,6 +224,7 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
     refetchInterval: (query) => (startedHere || query.state.data?.running ? 1500 : false),
   });
   const transcribing = startedHere || !!transcription?.running;
+  const [transcribeError, setTranscribeError] = useState<string | null>(null);
   // When a transcription that this window only watched comes to an end, load its result.
   const sawRunning = useRef<number | null>(null);
   useEffect(() => {
@@ -227,20 +232,23 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
       sawRunning.current = doc.id;
     } else if (sawRunning.current === doc.id) {
       sawRunning.current = null;
+      if (transcription?.failed) setTranscribeError(transcription.failed);
       queryClient.invalidateQueries({ queryKey: ['document', doc.id] });
       queryClient.invalidateQueries({ queryKey: ['documents', doc.project_id] });
       queryClient.invalidateQueries({ queryKey: ['codings'] });
+      queryClient.invalidateQueries({ queryKey: ['codes', doc.project_id] });
       queryClient.invalidateQueries({ queryKey: ['memos', doc.project_id] });
     }
-  }, [transcription?.running, doc.id, doc.project_id, queryClient]);
+  }, [transcription?.running, transcription?.failed, doc.id, doc.project_id, queryClient]);
   const stopTranscription = async () => {
     try {
       await docsApi.cancelTranscription(doc.id);
+    } catch (error) {
+      showNotice({ failed: true, text: `The transcription was not stopped. ${readableError(error)}` });
     } finally {
       queryClient.invalidateQueries({ queryKey: ['transcribe-progress', doc.id] });
     }
   };
-  const [transcribeError, setTranscribeError] = useState<string | null>(null);
   const [editingTag, setEditingTag] = useState(false);
   const [tagValue, setTagValue] = useState('');
   const [memoDraft, setMemoDraft] = useState<{ title: string; content: string } | null>(null);
@@ -284,14 +292,6 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
     },
   });
 
-  const deleteVarMut = useMutation({
-    mutationFn: (key: string) => docsApi.deleteVariable(doc.id, key),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['document', doc.id] });
-      queryClient.invalidateQueries({ queryKey: ['documents', doc.project_id] });
-    },
-  });
-
   const setLabelMut = useMutation({
     mutationFn: (label: string) => docsApi.update(doc.id, { label }),
     onSuccess: () => {
@@ -304,7 +304,7 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
   // "Transcribe again": what the new transcript would cost, shown for confirmation.
   const [redoImpact, setRedoImpact] = useState<{ coding_count: number; trashed_coding_count: number; memo_count: number } | null>(null);
   // How many people speak in the recording about to be transcribed (1: speakers unmarked),
-  // and the Whisper model picked for it (null: the one from Settings).
+  // and the speech model picked for it (null: the one from Settings).
   const [speakerCount, setSpeakerCount] = useState(1);
   const [chosenModel, setChosenModel] = useState<string | null>(null);
   // Whether the box about keeping, shrinking or removing the recording is open. It opens
@@ -328,12 +328,12 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
     setSpaceStillHeld(false);
   }, [doc.id]);
   // An installation without the library for speaker turns transcribes without them.
-  const { data: whisperStatus } = useQuery({
-    queryKey: ['whisper-models'],
-    queryFn: settingsApi.whisper,
+  const { data: transcriptionStatus } = useQuery({
+    queryKey: ['speech-models'],
+    queryFn: settingsApi.speechModels,
     enabled: doc.source_type === 'audio',
   });
-  const canMarkSpeakers = whisperStatus?.speaker_labels !== false;
+  const canMarkSpeakers = transcriptionStatus?.speaker_labels !== false;
   const askTranscribeAgain = async () => {
     const id = doc.id;
     setTranscribeError(null);
@@ -352,6 +352,7 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
   const handleTranscribe = async (replace = false) => {
     const id = doc.id;
     const projectId = doc.project_id;
+    const name = doc.name;
     setTranscribingIds((current) => new Set(current).add(id));
     setTranscribeError(null);
     // Start asking for progress once the request has reached the server.
@@ -376,11 +377,12 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
         queryClient.invalidateQueries({ queryKey: ['memos', projectId] });
       }
     } catch (err) {
-      // The researcher may have opened another document in the meantime. A transcription
-      // that was stopped on request is not a failure to report.
-      const message = err instanceof Error ? err.message.replace(/^\d{3}:\s*/, '') : 'Transcription failed. Make sure faster-whisper is installed (pip install aqda[audio]).';
-      if (shownDocId.current === id && !message.startsWith('The transcription was stopped')) {
-        setTranscribeError(message);
+      // A transcription that was stopped on request is not a failure to report. If the
+      // researcher has opened another document in the meantime, a message says it.
+      const message = readableError(err);
+      if (!message.startsWith('The transcription was stopped')) {
+        if (mounted.current && shownDocId.current === id) setTranscribeError(message);
+        else showNotice({ failed: true, text: `“${name}” was not transcribed. ${message}` });
       }
     } finally {
       queryClient.invalidateQueries({ queryKey: ['transcribe-progress', id] });
@@ -532,7 +534,10 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
     if (findMatches.length) setFindIdx((i) => (i - 1 + findMatches.length) % findMatches.length);
   }, [findMatches.length]);
 
-  // Cmd/Ctrl+F opens the in-document find bar; Escape closes it.
+  // Cmd/Ctrl+F opens the in-document find bar. Escape closes the window on a coded passage
+  // (unless answers are being typed in it) or, if there is none, the find bar.
+  const passageWindowOpen = clickedCoding !== null;
+  const passageWindow = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
@@ -547,13 +552,23 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
         e.preventDefault();
         setFindOpen(true);
         requestAnimationFrame(() => { findInputRef.current?.focus(); findInputRef.current?.select(); });
-      } else if (e.key === 'Escape' && findOpen) {
+      } else if (e.key !== 'Escape' || e.defaultPrevented) {
+        return;
+      } else if (passageWindowOpen) {
+        // A form open in it is left first.
+        if (!passageWindow.current?.querySelector('[data-answers-form]')) setClickedCoding(null);
+      } else if (findOpen) {
         setFindOpen(false);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [findOpen, hasSearchableText]);
+  }, [findOpen, hasSearchableText, passageWindowOpen]);
+
+  // Another document starts at its top. (A passage to show is scrolled to a moment later.)
+  useEffect(() => {
+    if (contentRef.current) contentRef.current.scrollTop = 0;
+  }, [doc.id]);
 
   // Reset find state when switching documents.
   useEffect(() => {
@@ -634,6 +649,10 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
 
     return segments;
   }, [codeableText, codings, passageMemos, activeHighlight, offsetIndex]);
+
+  const lineOf = useMemo(() => codingLines(codings), [codings]);
+  const { data: settings } = useQuery({ queryKey: ['settings'], queryFn: settingsApi.get });
+  const inCodeColor = settings?.passage_background !== 'grey';
 
   const firstHighlightIdx = useMemo(
     () => renderedContent.findIndex((seg) => seg.highlighted),
@@ -921,7 +940,7 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
         description: newCodeDesc.trim() || undefined,
       });
     } catch (error) {
-      setNewCodeError(error instanceof Error ? error.message.replace(/^\d{3}:\s*/, '') : String(error));
+      setNewCodeError(readableError(error));
       return;
     } finally {
       creatingCode.current = false;
@@ -1013,34 +1032,20 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
             <mark
               key={i}
               ref={isFirstHighlight ? (el) => { highlightRef.current = el; } : undefined}
-              className={`ai-search-highlight${hasMemo ? ' memo-passage' : ''}`}
+              className={`found-passage${hasMemo ? ' memo-passage' : ''}`}
               title={memoNote}
-              style={{ backgroundColor: 'rgba(120, 120, 120, 0.2)', borderBottom: '2px solid #9ca3af' }}
             >
               {seg.text}
             </mark>
           );
         }
-        // A hand coding's colour leads where there is one; a passage coded only by model
-        // runs gets a lighter fill and a dashed underline in its code's colour. All codings
-        // show on hover.
-        const hand = seg.codings.find((c) => c.run_id == null);
-        const primary = hand ?? seg.codings[0];
-        const modelOnly = !hand;
-        const color = primary.code_color ?? '#6366f1';
+        // The codes' lines show where each begins and ends; their names show on hover.
         return (
           <mark
             key={i}
             ref={isFirstHighlight ? (el) => { highlightRef.current = el; } : undefined}
-            data-color={color}
-            data-model={modelOnly ? '' : undefined}
-            className={[seg.highlighted ? 'ai-search-highlight' : '', hasMemo ? 'memo-passage' : ''].join(' ').trim() || undefined}
-            style={{
-              backgroundColor: seg.highlighted
-                ? 'rgba(120, 120, 120, 0.25)'
-                : color + (modelOnly ? '14' : '30'),
-              borderBottom: `2px ${modelOnly && !seg.highlighted ? 'dashed' : 'solid'} ${seg.highlighted ? '#9ca3af' : color}`,
-            }}
+            className={`coded-passage${seg.highlighted ? ' found-passage' : ''}${hasMemo ? ' memo-passage' : ''}`}
+            style={passageStyle(seg.codings, lineOf, inCodeColor)}
             title={seg.codings
               .map((c) => (c.run_id == null ? c.code_name : `${c.code_name} (model run “${c.run_label ?? c.coder}”)`))
               .join(', ') + (memoNote ? `\n${memoNote}` : '')}
@@ -1064,13 +1069,18 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
   // again.
   if (clickedNow && clickedNow.codings.length + clickedNow.memos.length === 0) setClickedCoding(null);
 
+  // Something begun here that opening another document would end: the arrow keys wait.
+  const unfinished = selection !== null || pendingCode !== null || editingTag || showAddVar
+    || (clickedCoding !== null && codingFields.length > 0) || redoImpact !== null || storageOpen;
+
   return (
-    <div className="h-full flex flex-col">
-      {/* Document header */}
+    <div className="h-full flex flex-col" data-unfinished={unfinished || undefined}>
+      {/* Document header; where there is no room beside the name, the buttons go below it */}
       <div className="border-b border-gray-200 bg-white shrink-0">
-        <div className="px-4 py-2 flex items-center justify-between">
-          <div className="flex items-center gap-2 min-w-0">
-            <h2 className="text-sm font-medium text-gray-700 truncate">{doc.name}</h2>
+        <div className="px-4 py-2 flex flex-wrap items-center gap-x-3 gap-y-1">
+          <div className="flex items-center gap-2 min-w-0 flex-1 basis-60">
+            {steps}
+            <h2 className="text-sm font-medium text-gray-700 truncate" title={doc.name}>{doc.name}</h2>
             {/* User-set short tag */}
             {editingTag ? (
               <input
@@ -1112,7 +1122,7 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
               {doc.source_type === 'pdf' ? 'PDF' : doc.source_type === 'image' ? 'IMG' : doc.source_type === 'audio' ? 'AUD' : 'TXT'}
             </span>
           </div>
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
             {doc.exclude_from_ai ? (
               <span
                 className="text-xs flex items-center gap-1 text-gray-400"
@@ -1128,17 +1138,12 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
               onShowAll={showAllLayers}
               hiddenInDocument={hiddenInDocument}
             />
-            {Object.keys(variables).length > 0 && !showVariables && (
-              <span className="text-xs text-gray-400">
-                {Object.keys(variables).length} variable{Object.keys(variables).length !== 1 ? 's' : ''}
-              </span>
-            )}
             <button
               onClick={() => setShowVariables(!showVariables)}
               className="text-xs text-gray-500 hover:text-gray-700 flex items-center gap-1"
             >
               {showVariables ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-              Variables
+              Variables{Object.keys(variables).length > 0 && ` (${Object.keys(variables).length})`}
             </button>
             <div className="flex items-center gap-1 border-l border-gray-200 pl-3 ml-1">
               <button
@@ -1193,7 +1198,7 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
                     }}
                   />
                   <button
-                    onClick={() => deleteVarMut.mutate(key)}
+                    onClick={() => setVarMut.mutate([{ key, value: '' }])}
                     className="hidden group-hover:block p-0.5 text-gray-400 hover:text-red-500"
                   >
                     <Trash2 size={11} />
@@ -1347,7 +1352,8 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
                 />
               )}
             </div>
-            <div className="px-4 pb-3 border-b border-gray-200 bg-white">
+            {/* flow-root: a margin inside stays inside, so no strip of grey shows under the player */}
+            <div className="flow-root px-4 pb-3 border-b border-gray-200 bg-white">
               {transcribing && (
                 <div className="mt-1">
                   <TranscriptionProgress state={transcription} onStop={stopTranscription} />
@@ -1362,15 +1368,16 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
                     className="w-full flex items-center justify-center gap-2 px-4 py-2.5 bg-indigo-600 text-white text-sm font-medium rounded-md hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
                   >
                     <Sparkles size={16} />
-                    Transcribe with Whisper
+                    Transcribe
                   </button>
                   <p className="text-xs text-gray-400 text-center mt-2">
                     Converts speech to text on this computer. The transcript appears below the player.
                   </p>
                   {hasRecording && <RecordingKeptNote bytes={doc.recording_bytes ?? 0} />}
-                  {transcribeError && (
+                  {/* Also why the last attempt failed, if that was while nobody was looking. */}
+                  {(transcribeError ?? transcription?.failed) && (
                     <div className="mt-2 p-2 bg-red-50 border border-red-100 rounded text-xs text-red-600">
-                      {transcribeError}
+                      {transcribeError ?? transcription?.failed}
                     </div>
                   )}
                 </div>
@@ -1384,7 +1391,7 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
                         onClick={askTranscribeAgain}
                         disabled={storageBusy}
                         className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-gray-700 bg-white border border-gray-300 rounded-md hover:bg-gray-50 hover:border-gray-400 disabled:opacity-50"
-                        title="Make a new transcript, for example with a larger Whisper model or with speakers"
+                        title="Make a new transcript, for example with a better speech model or with speakers"
                       >
                         <RotateCcw size={12} /> Transcribe again…
                       </button>
@@ -1409,7 +1416,7 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
                       onRemoved={setSpaceStillHeld}
                       doc={doc}
                       seconds={recordingSeconds}
-                      canCompress={whisperStatus?.compression === true}
+                      canCompress={transcriptionStatus?.compression === true}
                       opened={storageOpen}
                       onOpenedChange={setStorageOpen}
                       onChanged={() => {
@@ -1577,7 +1584,7 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
                     <span className="text-sm text-gray-700 truncate flex-1">{c.code_name}</span>
                     <CoderLabel coding={c} />
                     <button
-                      onClick={() => { onDeleteCoding(c.id); setSelection(null); }}
+                      onClick={() => { onDeleteCoding(c); setSelection(null); }}
                       className="text-gray-300 group-hover:text-red-500 p-0.5"
                       title="Remove coding"
                     >
@@ -1742,6 +1749,7 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
         {/* Click-on-coded-passage popup */}
         {clickedCoding && clickedNow && clickedNow.codings.length + clickedNow.memos.length > 0 && (
           <div
+            ref={passageWindow}
             className="absolute z-50 bg-white rounded-lg shadow-xl border border-gray-200 py-2 px-1 min-w-[180px] max-w-[420px]"
             style={{
               top: clickedCoding.rect.top + 20,
@@ -1767,10 +1775,14 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
               const runModel = fromRun ? c.run_model : c.accepted_from_run_model;
               return (
               <div key={c.id}>
-              <div className="flex items-center gap-2 px-2 py-1.5 rounded hover:bg-gray-50 group">
-                <span className="w-2.5 h-2.5 rounded-sm shrink-0" style={{ backgroundColor: c.code_color }} />
-                <span className="text-sm text-gray-700 truncate flex-1" title={c.code_name}>{c.code_name}</span>
-                {!fromRun && !acceptedFrom && <CoderLabel coding={c} />}
+              <div className="flex items-start gap-2 px-2 py-1.5 rounded hover:bg-gray-50 group">
+                <span className="w-2.5 h-2.5 mt-[5px] rounded-sm shrink-0" style={{ backgroundColor: c.code_color }} />
+                {/* The whole name, over several lines if need be: codes can be full sentences. */}
+                <span className="text-sm text-gray-700 flex-1 min-w-0 break-words">{c.code_name}</span>
+                {/* text-sm like the name of the code, so that both stand on one line */}
+                {!fromRun && !acceptedFrom && c.coder && (
+                  <span className="text-sm shrink-0"><CoderLabel coding={c} /></span>
+                )}
                 {c.run_id != null && (alsoMine ? (
                   <span
                     className="text-[11px] text-gray-400 shrink-0"
@@ -1791,8 +1803,8 @@ export function DocumentViewer({ document: doc, codings: allCodings, codes, memo
                   </button>
                 ))}
                 <button
-                  onClick={() => { onDeleteCoding(c.id); setClickedCoding(null); }}
-                  className="text-gray-300 group-hover:text-red-500 p-0.5"
+                  onClick={() => { onDeleteCoding(c); setClickedCoding(null); }}
+                  className="mt-0.5 text-gray-300 group-hover:text-red-500 p-0.5"
                   title="Remove coding"
                 >
                   <Trash2 size={12} />

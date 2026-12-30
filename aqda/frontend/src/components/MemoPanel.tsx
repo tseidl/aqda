@@ -1,13 +1,13 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Plus, Trash2, StickyNote, FileText, Pencil, AlertTriangle } from 'lucide-react';
+import { Plus, Trash2, StickyNote, FileText, Pencil, AlertTriangle, Tag } from 'lucide-react';
 import { memos as memosApi, type Memo, type Code } from '../api';
 import { MentionTextarea, MentionView } from './MentionTextarea';
 import { buildMentionCandidates, type MentionCandidate } from './mentions';
-import {
-  dropMemoDraft, keepMemoDraft, memoDraftKey, memoForDraft, queueMemoRequest, useMemoDrafts,
-} from './memoDrafts';
+import { readableError } from './codingFields';
+import { dropMemoDraft, keepMemoDraft, memoDraftKey, queueMemoRequest, useMemoDrafts } from './memoDrafts';
 import { useSaveBeforeClosing } from './saveBeforeClosing';
+import { PanelActions } from './Panel';
 
 interface Props {
   projectId: number;
@@ -35,14 +35,22 @@ function MemoDetail({ memo, codes, memos, projectId, onBack, onNavigate, onJumpT
   const [content, setContent] = useState(memo.content);
   const [editing, setEditing] = useState(() => !(memo.content ?? '').trim());
   const [saveFailed, setSaveFailed] = useState(false);
-  // Whether a kept edit for this memo came from this editor (then the editor already shows it).
+  // Whether a kept edit for this memo came from this editor (then the editor already shows
+  // it). The ref tells a save that is just finishing.
   const [ownsDraft, setOwnsDraft] = useState(false);
+  const ownsDraftNow = useRef(false);
+  const markDraft = useCallback((own: boolean) => {
+    ownsDraftNow.current = own;
+    setOwnsDraft(own);
+  }, []);
   const saveTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   // The edit waiting for its debounced save, if any.
   const pendingSave = useRef<{ title: string; content: string } | null>(null);
+  // Edits on their way that have not been sent yet, because an earlier request comes first.
+  const queuedSaves = useRef(new Set<{ title: string; content: string }>());
+  // How many saves of this editor are on their way.
+  const savesUnderWay = useRef(0);
   const mounted = useRef(true);
-  // The memo as last loaded from the server, for naming a kept edit.
-  const latestMemo = useRef(memo);
   // State is seeded from the memo on mount; MemoPanel remounts this via key on memo switch.
   // The title and text on the server that this editor's own changes start from. A field
   // (title or text) counts as changed here while it differs from this. Only changed fields
@@ -51,16 +59,26 @@ function MemoDetail({ memo, codes, memos, projectId, onBack, onNavigate, onJumpT
   // memo's document was deleted or transcribed again).
   const [base, setBase] = useState({ title: memo.title, content: memo.content });
   const baseRef = useRef(base);
-  useEffect(() => { baseRef.current = base; }, [base]);
-  // The memo as last received from the server, to notice when it arrives changed.
-  const [received, setReceived] = useState(
-    { title: memo.title, content: memo.content, modifiedAt: memo.modified_at },
-  );
+  useEffect(() => {
+    // An edit that is not sent yet holds both fields. The one it did not change follows the
+    // memo: with the title from before, it would write over a title changed elsewhere.
+    const from = baseRef.current;
+    for (const edit of [pendingSave.current, ...queuedSaves.current]) {
+      if (edit?.title === from.title) edit.title = base.title;
+      if (edit?.content === from.content) edit.content = base.content;
+    }
+    baseRef.current = base;
+  }, [base]);
+  // The memo as last received from the server, to notice when it arrives changed; null to
+  // look at it again.
+  const [received, setReceived] = useState<
+    { title: string; content: string; modifiedAt: string } | null
+  >({ title: memo.title, content: memo.content, modifiedAt: memo.modified_at });
   // When this editor last saved, as the server stamped it: a list of memos loaded before
   // that save can still arrive after it and must not bring the older text back.
   const [savedAt, setSavedAt] = useState('');
   if (
-    memo.title !== received.title || memo.content !== received.content
+    !received || memo.title !== received.title || memo.content !== received.content
     || memo.modified_at !== received.modifiedAt
   ) {
     setReceived({ title: memo.title, content: memo.content, modifiedAt: memo.modified_at });
@@ -74,25 +92,15 @@ function MemoDetail({ memo, codes, memos, projectId, onBack, onNavigate, onJumpT
     }
   }
 
-  useEffect(() => { latestMemo.current = memo; }, [memo]);
   useEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
 
-  // An edit rejected before this editor opened (e.g. before a collaborator's version replaced
-  // this memo). Edits rejected while this editor is open are still on screen.
-  const keptDraft = useMemoDrafts(projectId).find(
-    (draft) => memoForDraft(draft, memos)?.id === memo.id,
-  );
-  // Its name in the store, which differs from this memo's own after a collaborator's edit.
-  const keptDraftKey = useRef(keptDraft?.key);
-  useEffect(() => { keptDraftKey.current = keptDraft?.key; }, [keptDraft?.key]);
-  // Forget this memo's kept edit, under whichever name it is stored.
-  const dropOwnDraft = useCallback(() => {
-    dropMemoDraft(memoDraftKey(latestMemo.current));
-    if (keptDraftKey.current) dropMemoDraft(keptDraftKey.current);
-  }, []);
+  // An edit rejected before this editor opened. Edits rejected while it is open are still on
+  // screen.
+  const draftKey = memoDraftKey(memo);
+  const keptDraft = useMemoDrafts(projectId).find((draft) => draft.key === draftKey);
   const draftDiffers = Boolean(
     keptDraft && !ownsDraft && (keptDraft.title !== title || keptDraft.content !== content)
   );
@@ -102,7 +110,10 @@ function MemoDetail({ memo, codes, memos, projectId, onBack, onNavigate, onJumpT
   // Resolves to whether the edit was saved.
   const save = useCallback((edit: { title: string; content: string }, overwrite = false): Promise<boolean> => {
     const sent: { title?: string; content?: string } = {};
+    savesUnderWay.current += 1;
+    queuedSaves.current.add(edit);
     return queueMemoRequest(() => {
+      queuedSaves.current.delete(edit);
       // Read when the request's turn comes: an earlier save may have moved the base.
       const from = baseRef.current;
       const data: { title?: string; content?: string; base_title?: string; base_content?: string } = {};
@@ -118,7 +129,9 @@ function MemoDetail({ memo, codes, memos, projectId, onBack, onNavigate, onJumpT
       return memosApi.update(memo.id, data);
     }).then(
       (saved) => {
-        dropOwnDraft();
+        savesUnderWay.current -= 1;
+        // A kept edit that is offered above the memo stays until the researcher has decided.
+        dropMemoDraft(draftKey, ownsDraftNow.current ? undefined : edit);
         // What was sent is on the server now. A field that was not sent keeps its base:
         // if it was changed elsewhere, the next list of memos brings that change.
         baseRef.current = { ...baseRef.current, ...sent };
@@ -126,34 +139,35 @@ function MemoDetail({ memo, codes, memos, projectId, onBack, onNavigate, onJumpT
           setBase((current) => ({ ...current, ...sent }));
           if (saved) setSavedAt(saved.modified_at);
           setSaveFailed(false);
+          // Nothing of this editor is left to save: an edit kept from now on is another window's.
+          if (pendingSave.current === null && savesUnderWay.current === 0) markDraft(false);
         }
         if (saved) queryClient.invalidateQueries({ queryKey: ['memos', projectId] });
         return true;
       },
       (error: Error) => {
-        dropOwnDraft();
-        keepMemoDraft({ key: memoDraftKey(latestMemo.current), projectId, ...edit });
+        savesUnderWay.current -= 1;
+        keepMemoDraft({ key: draftKey, projectId, ...edit });
         // 409: the memo was changed somewhere else since this edit began.
         const changedElsewhere = /^409:/.test(error.message);
+        // What was typed since holds this edit too, and its own save is still to come: the
+        // editor stays as it is until then.
+        const typedSince = pendingSave.current !== null || savesUnderWay.current > 0;
         if (mounted.current) {
-          if (changedElsewhere) {
+          if (changedElsewhere && !typedSince) {
             // Show the memo as it is now; the edit is offered above it, to restore or drop.
-            clearTimeout(saveTimer.current);
-            pendingSave.current = null;
             setTitle(baseRef.current.title);
             setContent(baseRef.current.content);
-            setSaveFailed(false);
-            setOwnsDraft(false);
-          } else {
-            setSaveFailed(true);
-            setOwnsDraft(true);
+            setReceived(null);
           }
+          setSaveFailed(!changedElsewhere);
+          markDraft(!changedElsewhere || typedSince);
         }
         if (changedElsewhere) queryClient.invalidateQueries({ queryKey: ['memos', projectId] });
         return false;
       },
     );
-  }, [memo.id, projectId, queryClient, dropOwnDraft]);
+  }, [memo.id, projectId, queryClient, draftKey, markDraft]);
 
   // While the memo is being deleted, an edit that still waits is not sent: leaving the memo
   // in that moment would otherwise save to a memo that is gone and keep the edit as a draft.
@@ -166,13 +180,13 @@ function MemoDetail({ memo, codes, memos, projectId, onBack, onNavigate, onJumpT
     },
     onSuccess: () => {
       pendingSave.current = null;
-      dropOwnDraft();
+      dropMemoDraft(draftKey);
       queryClient.invalidateQueries({ queryKey: ['memos', projectId] });
       if (mounted.current) onBack();
     },
     onError: (error: Error) => {
       deleting.current = false;
-      alert(`The memo could not be deleted. ${error.message.replace(/^\d{3}:\s*/, '')}`);
+      alert(`The memo could not be deleted. ${readableError(error)}`);
       const pending = pendingSave.current;
       pendingSave.current = null;
       if (pending) save(pending);
@@ -195,7 +209,7 @@ function MemoDetail({ memo, codes, memos, projectId, onBack, onNavigate, onJumpT
   // Put a kept edit back into the editor and save it.
   const restoreDraft = () => {
     if (!keptDraft) return;
-    setOwnsDraft(true);
+    markDraft(true);
     setTitle(keptDraft.title);
     setContent(keptDraft.content);
     clearTimeout(saveTimer.current);
@@ -244,6 +258,12 @@ function MemoDetail({ memo, codes, memos, projectId, onBack, onNavigate, onJumpT
           <FileText size={12} className="shrink-0" />
           <span className="truncate">Go to {memo.document_name}</span>
         </button>
+      )}
+      {memo.code_name && (
+        <p className="mx-3 mt-2 flex items-center gap-1.5 text-xs text-gray-500">
+          <Tag size={12} className="shrink-0" />
+          <span className="truncate">On the code “{memo.code_name}”</span>
+        </p>
       )}
       {saveFailed && !draftDiffers && (
         <p className="mx-3 mt-2 text-xs text-red-600">
@@ -337,7 +357,7 @@ export function MemoPanel({
     },
     onError: (error: Error) => {
       creating.current = false;
-      alert(`The memo could not be created. ${error.message.replace(/^\d{3}:\s*/, '')}`);
+      alert(`The memo could not be created. ${readableError(error)}`);
     },
   });
 
@@ -348,15 +368,10 @@ export function MemoPanel({
     mutationFn: (memo: Memo) => queueMemoRequest(() => memosApi.delete(memo.id)),
     onSuccess: (_, memo) => {
       dropMemoDraft(memoDraftKey(memo));
-      // Judged with the deleted memo in the list, which may have been reloaded without it.
-      const withDeleted = [memo, ...memoList.filter((other) => other.id !== memo.id)];
-      keptDrafts
-        .filter((draft) => memoForDraft(draft, withDeleted)?.id === memo.id)
-        .forEach((draft) => dropMemoDraft(draft.key));
       queryClient.invalidateQueries({ queryKey: ['memos', projectId] });
       onSelectMemo(null);
     },
-    onError: (error: Error) => alert(`The memo could not be deleted. ${error.message.replace(/^\d{3}:\s*/, '')}`),
+    onError: (error: Error) => alert(`The memo could not be deleted. ${readableError(error)}`),
   });
 
   const selectedMemo = memoList.find((m: Memo) => m.id === selectedMemoId);
@@ -387,15 +402,15 @@ export function MemoPanel({
 
   return (
     <div className="p-2">
-      <div className="px-1 mb-2 flex items-center justify-between">
-        <span className="text-xs font-medium text-gray-500 uppercase tracking-wide">Memos</span>
+      <PanelActions>
         <button
           onClick={() => setShowNew(true)}
           className="p-1 text-gray-400 hover:text-indigo-600 rounded hover:bg-gray-100"
+          title="New memo"
         >
-          <Plus size={14} />
+          <Plus size={16} />
         </button>
-      </div>
+      </PanelActions>
 
       {showNew && (
         <div className="mb-2">
@@ -410,8 +425,9 @@ export function MemoPanel({
               if (e.key === 'Escape') { setShowNew(false); setNewTitle(''); }
             }}
           />
-          {selectedDocId && (
-            <label className="flex items-center gap-1.5 mt-1.5 px-1 text-xs text-gray-500 cursor-pointer">
+          <div className="mt-1.5 px-1 flex items-center justify-between gap-2">
+          {selectedDocId ? (
+            <label className="flex items-center gap-1.5 min-w-0 text-xs text-gray-500 cursor-pointer">
               <input
                 type="checkbox"
                 checked={attachToDoc}
@@ -420,12 +436,20 @@ export function MemoPanel({
               />
               <span className="truncate">Link to “{selectedDocName ?? 'current document'}”</span>
             </label>
-          )}
+          ) : <span />}
+            <button
+              onClick={submitNew}
+              disabled={!newTitle.trim() || createMut.isPending}
+              className="text-xs px-2 py-1 rounded bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed shrink-0"
+            >
+              Create
+            </button>
+          </div>
         </div>
       )}
 
       {keptDrafts.map((draft) => {
-        const memo = memoForDraft(draft, memoList);
+        const memo = memoList.find((m: Memo) => memoDraftKey(m) === draft.key);
         return (
           <div key={draft.key} className="mb-2 rounded-md border border-amber-200 bg-amber-50 p-2 text-xs text-amber-900">
             <p className="flex items-start gap-1.5">
@@ -471,6 +495,12 @@ export function MemoPanel({
                   <span className="ml-5 mt-0.5 flex items-center gap-1 text-[10px] text-indigo-500">
                     <FileText size={10} className="shrink-0" />
                     <span className="truncate">{memo.document_name}</span>
+                  </span>
+                )}
+                {memo.code_name && (
+                  <span className="ml-5 mt-0.5 flex items-center gap-1 text-[10px] text-indigo-500">
+                    <Tag size={10} className="shrink-0" />
+                    <span className="truncate">{memo.code_name}</span>
                   </span>
                 )}
                 {memo.content && (

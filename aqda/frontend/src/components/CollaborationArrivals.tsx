@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Inbox, ListChecks, RotateCcw, X } from 'lucide-react';
 import { shared, type ArrivalDetail, type ArrivalNote, type OpenPoint, type RemovedItem } from '../api';
+import { readableError } from './codingFields';
 
 const WORDS: Record<string, [string, string]> = {
   coding: ['coding', 'codings'],
@@ -130,7 +131,7 @@ function PointCard({ point, projectId, onDone }: { point: OpenPoint; projectId: 
   const decide = useMutation({
     mutationFn: (choice: number | 'keep' | 'place' | 'remove') => shared.decidePoint(projectId, point, choice),
     onSettled: onDone,
-    onError: (error: Error) => alert(error.message.replace(/^\d{3}:\s*/, '')),
+    onError: (error: Error) => alert(readableError(error)),
   });
   const button = 'px-2.5 py-1 rounded-md border border-gray-300 bg-white text-xs font-medium text-gray-800 hover:bg-gray-50 disabled:opacity-50';
   if (point.kind === 'kept') {
@@ -214,7 +215,7 @@ function RemovedRow({ item, projectId, onDone }: { item: RemovedItem; projectId:
   const restore = useMutation({
     mutationFn: () => shared.restoreRemoved(projectId, item.id),
     onSettled: onDone,
-    onError: (error: Error) => alert(error.message.replace(/^\d{3}:\s*/, '')),
+    onError: (error: Error) => alert(readableError(error)),
   });
   const discard = useMutation({ mutationFn: () => shared.discardRemoved(projectId, item.id), onSettled: onDone });
   return (

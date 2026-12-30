@@ -1,7 +1,6 @@
 """Project management routes."""
 
 import asyncio
-import hashlib
 import tempfile
 import uuid
 from datetime import datetime, timezone
@@ -351,12 +350,21 @@ async def _incoming_state(src, source_project) -> dict | None:
     )
     if not rows:
         return None
+    # In a thread: the history of a large project takes a moment to read and check.
+    return await asyncio.to_thread(
+        _checked_state, rows[0], _value(source_project, "revision")
+    )
+
+
+# The history of changes in a file's row, once it is known to have the expected shape; None
+# if the project (now at `revision`) holds work that the history does not account for.
+def _checked_state(row, revision: int | None) -> dict | None:
     try:
-        state = shared_state.unpack(rows[0]["state"])
+        state = shared_state.unpack(row["state"])
         if not (
             isinstance(state, dict) and isinstance(state["records"], dict)
             and isinstance(state["vector"], dict) and isinstance(state["writers"], dict)
-            and state["epoch"] == rows[0]["epoch"]
+            and state["epoch"] == row["epoch"]
         ):
             raise ValueError("shape")
         for record in state["records"].values():
@@ -377,12 +385,13 @@ async def _incoming_state(src, source_project) -> dict | None:
             isinstance(name, str) for name in state["writers"].values()
         ):
             raise ValueError("shape")
-        if rows[0]["sealed_revision"] != _value(source_project, "revision"):
+        if row["sealed_revision"] != revision:
             # A copy of a whole database (a backup) that holds work done after its
             # history was last brought up to date. That work has no place in the history,
             # and two such copies could not be told apart, so the file is not combined:
             # it is offered as a separate project or in place of the local one.
             return None
+        combine.tidy_names(state["records"])
     except Exception:
         raise HTTPException(400, INCONSISTENT_FILE_MESSAGE)
     return state
@@ -696,7 +705,7 @@ async def _copy_project_contents(
                     coding["start_pos"],
                     coding["end_pos"],
                     coding["selected_text"],
-                    _value(coding, "coder", "") or "",
+                    (_value(coding, "coder", "") or "").strip(),
                     _value(coding, "created_at"),
                     _value(coding, "deleted_at"),
                     batch_map.get(_value(coding, "deletion_batch_id")),
@@ -756,84 +765,6 @@ async def _copy_project_contents(
         )
 
 
-# The text AQDA embeds for a document: the transcript for audio, else the content.
-_EMBEDDED_TEXT_SQL = "CASE WHEN source_type='audio' THEN transcript ELSE content END"
-
-
-def _text_key(text: str | None) -> str:
-    """Identify a document text, to recognize it again under a new document ID."""
-    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
-
-
-async def _set_embeddings_aside(dst, project_id: int) -> dict[str, int]:
-    """Keep a project's cached embeddings while a newer version replaces its documents.
-
-    Replacing a project re-creates every document under a new ID, and the cache is deleted
-    with the old documents. The rows are copied to a temporary table and the old document
-    IDs returned by text, so ``_restore_embeddings`` can hand them to the new documents
-    whose text is unchanged. Embeddings stay on this computer; snapshots never carry them.
-    """
-    await dst.execute("DROP TABLE IF EXISTS temp.aqda_kept_embedding")
-    rows = await (
-        await dst.execute(
-            f"SELECT id, {_EMBEDDED_TEXT_SQL} AS text FROM document WHERE project_id=? "
-            "AND id IN (SELECT DISTINCT document_id FROM embedding_cache WHERE project_id=?)",
-            (project_id, project_id),
-        )
-    ).fetchall()
-    if not rows:
-        return {}
-    await dst.execute(
-        "CREATE TEMP TABLE aqda_kept_embedding AS "
-        "SELECT * FROM embedding_cache WHERE project_id=?",
-        (project_id,),
-    )
-    return {_text_key(row["text"]): row["id"] for row in rows}
-
-
-async def _restore_embeddings(dst, project_id: int, kept: dict[str, int]) -> None:
-    """Give the embeddings set aside to the new documents that have the same text."""
-    if not kept:
-        return
-    from aqda.routers.ai import _chunk_id
-
-    documents = await (
-        await dst.execute(
-            f"SELECT id, {_EMBEDDED_TEXT_SQL} AS text FROM document WHERE project_id=?",
-            (project_id,),
-        )
-    ).fetchall()
-    for document in documents:
-        old_id = kept.get(_text_key(document["text"]))
-        if old_id is None:
-            continue
-        chunks = await (
-            await dst.execute(
-                "SELECT model, start_pos, end_pos, chunk_text, embedding "
-                "FROM temp.aqda_kept_embedding WHERE document_id=?",
-                (old_id,),
-            )
-        ).fetchall()
-        await dst.executemany(
-            "INSERT OR IGNORE INTO embedding_cache "
-            "(id, document_id, project_id, model, start_pos, end_pos, chunk_text, embedding) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            [
-                (
-                    # The chunk ID includes the document ID, so it is derived again.
-                    _chunk_id(
-                        document["id"], chunk["start_pos"], chunk["end_pos"],
-                        chunk["model"], chunk["chunk_text"],
-                    ),
-                    document["id"], project_id, chunk["model"], chunk["start_pos"],
-                    chunk["end_pos"], chunk["chunk_text"], chunk["embedding"],
-                )
-                for chunk in chunks
-            ],
-        )
-    await dst.execute("DROP TABLE IF EXISTS temp.aqda_kept_embedding")
-
-
 @router.post("/import-db", status_code=201)
 async def import_from_db(
     file: UploadFile = File(...),
@@ -855,22 +786,12 @@ async def import_package_bytes(
     content: bytes,
     mode: str = "auto",
     target_lineage_id: str | None = None,
-    copy_label: str = "separate copy",
-    only_if_revision: int | None = None,
-    only_if_head: str | None = None,
     only_lineage_id: str | None = None,
 ):
     """Internal import entry point used by uploads and shared-folder sync.
 
     ``only_lineage_id`` limits the import to one project of the file, whatever else the
     file holds: the shared-folder sync names the project it looked at.
-
-    ``copy_label`` names a project kept beside the local one (mode "copy").
-
-    ``only_if_revision`` and ``only_if_head`` (mode "replace") refuse the replacement when
-    the local project has changed since the caller looked at it, for example since it was
-    set aside as an archive copy. The revision tells an edit, the version (head snapshot)
-    that the project was replaced by another one of the same revision.
     """
     if mode not in {"auto", "copy", "replace"}:
         raise HTTPException(400, "Import mode must be 'auto', 'copy', or 'replace'")
@@ -949,18 +870,6 @@ async def import_package_bytes(
 
                     if local_project:
                         if mode == "replace":
-                            if (
-                                only_if_revision is not None
-                                and local_project["revision"] != only_if_revision
-                            ) or (
-                                only_if_head is not None
-                                and local_project["head_snapshot_id"] != only_if_head
-                            ):
-                                raise HTTPException(
-                                    409,
-                                    f"“{local_project['name']}” was changed while AQDA prepared "
-                                    "this step, so nothing was replaced. Try again.",
-                                )
                             plans.append(("update", source_project, local_project, snapshots))
                             continue
                         # Two versions of one project can be combined when both carry
@@ -1073,7 +982,6 @@ async def import_package_bytes(
                         continue
                 elif action == "update":
                     project_id = local_project["id"]
-                    kept_embeddings = await _set_embeddings_aside(dst, project_id)
                     await _delete_project_contents(dst, project_id)
                     await dst.execute(
                         "UPDATE project SET name=?, description=?, created_at=?, modified_at=?, "
@@ -1091,7 +999,6 @@ async def import_package_bytes(
                     await _copy_project_contents(
                         src, dst, source_project, project_id, snapshots
                     )
-                    await _restore_embeddings(dst, project_id, kept_embeddings)
                     await shared_state.adopt_state(dst, project_id, states[source_project["id"]])
                     name = source_project["name"]
                 else:
@@ -1107,7 +1014,7 @@ async def import_package_bytes(
                         )
                         creator = head.get("created_by", "")
                         source = f" from {creator}" if creator else ""
-                        suffix = f" ({copy_label}{source}, {stamp})"
+                        suffix = f" (separate copy{source}, {stamp})"
                     else:
                         lineage_id = incoming_lineage or str(uuid.uuid4())
                         revision = incoming_revision

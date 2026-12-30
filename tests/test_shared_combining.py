@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 import aqda.db as db_module
-from aqda.routers import projects
+from aqda.routers import codes, codings, projects
 from aqda.routers import shared as shared_router
 from aqda.routers.export import build_aqda_snapshot
 from aqda.services import shared_state
@@ -1006,3 +1006,154 @@ async def test_a_folder_with_only_older_files_is_passed_over_once_the_project_mo
     shutil.rmtree(team.folder)
     (only,) = await discover_shared_projects()
     assert Path(only["folder"]) == left_behind and only["needs_update"] is True
+
+
+# "Undo" after removing a coding counts for the colleague as well, also when the removal had
+# reached them already.
+@pytest.mark.asyncio
+async def test_a_removal_taken_back_reaches_the_colleague(tmp_path, use_data_dir):
+    team = Team(tmp_path, use_data_dir)
+    anna = await team.start()
+    kept = await coding(anna, "Trust", 0, 5, "Anna")
+    await team.sync("anna")
+    await team.join("ben")
+    await team.settle(["anna", "ben"])
+
+    await team.at("anna")
+    await codings.delete_coding(kept)
+    await team.settle(["anna", "ben"])
+    await team.at("ben")
+    assert await query("SELECT id FROM coding WHERE deleted_at IS NULL") == []
+
+    await team.at("anna")
+    assert (await codings.restore_coding(kept))["deleted_at"] is None
+    await team.settle(["anna", "ben"])
+    ben = await team.at("ben")
+    assert len(await query("SELECT id FROM coding WHERE deleted_at IS NULL")) == 1
+    assert (await arrivals(ben))["points"] == []
+
+
+# An older AQDA recorded a space typed after the name in Settings. Each computer corrects the
+# names when it is updated, and when it reads a version from one that is not. The correction
+# is not work on the codings: what a colleague removed stays removed, nobody gets a note.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("updated", [["anna", "ben"], ["anna"], ["ben"]])
+async def test_coder_names_lose_their_spaces_and_nothing_else_happens(
+    tmp_path, use_data_dir, updated
+):
+    team = Team(tmp_path, use_data_dir)
+    anna = await team.start()
+    removed = await coding(anna, "Trust", 0, 5, "Anna ")
+    await coding(anna, "Trust", 6, 12, "Anna\u3000")
+    await coding(anna, "Doubt", 0, 5, "Anna")
+    await coding(anna, "Doubt", 6, 12, " Anna\u00a0")
+    await team.sync("anna")
+    await team.join("ben")
+    await team.settle(["anna", "ben"])
+    # Ben's AQDA was an older one as well: it has the names as Anna's computer recorded them.
+    await team.at("anna")
+    (history,) = await query("SELECT state, view FROM shared_state")
+    names = await query("SELECT coder, uid FROM coding")
+    await team.at("ben")
+    await run("UPDATE shared_state SET state=?, view=?", (history["state"], history["view"]))
+    for row in names:
+        await run("UPDATE coding SET coder=? WHERE uid=?", (row["coder"], row["uid"]))
+
+    await codings.delete_coding((await query("SELECT id FROM coding WHERE coder='Anna '"))[0]["id"])
+    await codes.delete_code((await query("SELECT id FROM code WHERE name='Doubt'"))[0]["id"])
+
+    async def update(name: str) -> None:
+        project = await team.at(name)
+        revision = await query("SELECT revision FROM project WHERE id=?", (project,))
+        await run("UPDATE setting SET value='15' WHERE key='schema_version'")
+        await run("UPDATE setting SET value='Anna\u00a0 ' WHERE key='coder_name'")
+        await db_module.init_db()
+        assert await query("SELECT revision FROM project WHERE id=?", (project,)) == revision
+        assert (await query("SELECT value FROM setting WHERE key='coder_name'"))[0]["value"] == "Anna"
+
+    for name in updated:
+        await update(name)
+    await team.settle(["anna", "ben"])
+    for name in ("anna", "ben"):
+        project = await team.at(name)
+        active = await query(
+            "SELECT c.name, cg.coder FROM coding cg JOIN code c ON c.id=cg.code_id "
+            "WHERE cg.deleted_at IS NULL AND c.deleted_at IS NULL"
+        )
+        assert [row["name"] for row in active] == ["Trust"]
+        if name in updated:
+            assert {row["coder"] for row in await query("SELECT coder FROM coding")} == {"Anna"}
+        seen = await arrivals(project)
+        assert seen["points"] == [] and all(note["changed"] == 0 for note in seen["notes"])
+
+    # The other one follows, and work goes on.
+    for name in {"anna", "ben"} - set(updated):
+        await update(name)
+    anna = await team.at("anna")
+    await codings.restore_coding(removed)
+    await coding(anna, "Trust", 13, 18, "Anna")
+    await team.settle(["anna", "ben"])
+    for name in ("anna", "ben"):
+        project = await team.at(name)
+        assert len(await query("SELECT id FROM coding WHERE deleted_at IS NULL")) == 3
+        assert {row["coder"] for row in await query("SELECT coder FROM coding")} == {"Anna"}
+        assert (await arrivals(project))["points"] == []
+
+
+# A colleague's work is written into the project in place. What Topic Search has prepared for
+# the documents, which is not shared and slow to make, stays.
+@pytest.mark.asyncio
+async def test_a_colleagues_work_keeps_the_embeddings(tmp_path, use_data_dir):
+    team = Team(tmp_path, use_data_dir)
+    anna = await team.start()
+    (doc,) = await query("SELECT id FROM document")
+    await run(
+        "INSERT INTO embedding_cache (id, document_id, project_id, model, start_pos, end_pos, "
+        "chunk_text, embedding) VALUES ('one', ?, ?, 'm', 0, 5, 'Alice', x'00')", (doc["id"], anna),
+    )
+    ben = await team.join("ben")
+    await coding(ben, "Doubt", 27, 36, "Ben")
+    await team.settle(["anna", "ben"])
+    await team.at("anna")
+    assert len(await query("SELECT id FROM coding WHERE coder='Ben'")) == 1
+    kept = await query("SELECT id, document_id FROM embedding_cache")
+    assert kept == [{"id": "one", "document_id": doc["id"]}]
+
+
+# The history can hold such a name when no coding has it any more (its document was deleted).
+# It is corrected as well: a colleague's work on the coding could bring it back.
+@pytest.mark.asyncio
+async def test_coder_names_are_corrected_in_a_history_without_the_coding(tmp_path, use_data_dir):
+    team = Team(tmp_path, use_data_dir)
+    anna = await team.start()
+    await coding(anna, "Trust", 0, 5, "Anna ")
+    await team.sync("anna")
+    await run("DELETE FROM coding")
+    await run("UPDATE setting SET value='15' WHERE key='schema_version'")
+
+    async def history() -> str:
+        (row,) = await query("SELECT state, view FROM shared_state")
+        return json.dumps([shared_state.unpack(row["state"]), shared_state.unpack(row["view"])])
+
+    assert '"Anna "' in await history()
+    await db_module.init_db()
+    assert '"Anna "' not in await history() and '"Anna"' in await history()
+
+
+# Something removed by a colleague is kept as it was, with a name from before the correction.
+@pytest.mark.asyncio
+async def test_what_comes_back_from_the_list_of_removed_things_has_the_corrected_name(
+    tmp_path, use_data_dir
+):
+    team = Team(tmp_path, use_data_dir)
+    anna = await team.start()
+    await coding(anna, "Trust", 0, 5, "Anna ")
+    await team.sync("anna")
+    ben = await team.join("ben")
+    await run("DELETE FROM document WHERE project_id=?", (ben,), ben)
+    await team.settle(["anna", "ben"])
+    anna = await team.at("anna")
+    assert await query("SELECT id FROM coding") == []
+    (item,) = (await arrivals(anna))["removed"]
+    await shared_router.restore_removed(anna, item["id"])
+    assert [row["coder"] for row in await query("SELECT coder FROM coding")] == ["Anna"]

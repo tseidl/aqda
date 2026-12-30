@@ -1,6 +1,7 @@
 """Settings routes and Ollama model discovery / lifecycle."""
 
 import asyncio
+import importlib.util
 import re
 import shutil
 import subprocess
@@ -9,16 +10,24 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 import httpx
 
-from aqda.db import get_db, DATA_DIR
+import aqda.db as db_module
+from aqda import __version__
+from aqda.db import get_db
 from aqda.services.recordings import compression_available
-from aqda.services.transcription import WHISPER_MODELS, speaker_labels_installed
+from aqda.services.transcription import (
+    COHERE_MODELS,
+    SPEECH_MODELS,
+    WHISPER_MODELS,
+    cohere_model_file,
+    speaker_labels_installed,
+)
 
 router = APIRouter()
 
 ALLOWED_SETTINGS = {
     "ollama_url", "llm_model", "embedding_model", "chunk_size", "chunk_overlap",
     "filename_pattern", "filename_variables", "whisper_model", "color_scheme",
-    "coder_name", "think_mode", "shared_update_backups", "chunk_mode",
+    "coder_name", "think_mode", "shared_update_backups", "chunk_mode", "passage_background",
 }
 
 
@@ -66,8 +75,10 @@ def _validate_setting(key: str, value: str) -> str | None:
             return "Chunk overlap must be a number"
     if key == "chunk_mode" and value not in {"fixed", "paragraph"}:
         return "Chunking must be 'fixed' or 'paragraph'"
-    if key == "whisper_model" and value not in WHISPER_MODELS:
-        return "Transcription model must be one of: " + ", ".join(WHISPER_MODELS)
+    if key == "passage_background" and value not in {"grey", "code"}:
+        return "The background of coded passages must be 'grey' or 'code'"
+    if key == "whisper_model" and value not in SPEECH_MODELS:
+        return "Transcription model must be one of: " + ", ".join(SPEECH_MODELS)
     if key == "shared_update_backups":
         try:
             v = int(value)
@@ -88,27 +99,31 @@ async def _get_ollama_url() -> str:
         await db.close()
 
 
-# The offered Whisper models that the installed faster-whisper knows (an older version
-# lacks the newest ones), or None when the audio extension is not installed or cannot be
-# loaded (a broken or mismatched build).
-def _usable_whisper_models() -> list[str] | None:
+# The offered speech models that the installed transcription extension can run (an older one
+# lacks the newest), or None when the extension is not installed or cannot be loaded (a
+# broken or mismatched build). The library for Cohere's models is only looked for, because
+# loading it takes a moment and starts the graphics chip.
+def _usable_speech_models() -> list[str] | None:
     try:
         from faster_whisper.utils import available_models
     except Exception:
         return None
     known = set(available_models())
-    return [name for name in WHISPER_MODELS if name in known]
+    if importlib.util.find_spec("transcribe_cpp"):
+        known.update(COHERE_MODELS)
+    return [name for name in SPEECH_MODELS if name in known]
 
 
-# The offered Whisper models that are already on this computer (downloaded before), so the
+# The offered speech models that are already on this computer (downloaded before), so the
 # interface can say which ones work without an internet connection.
-def _downloaded_whisper_models() -> list[str]:
+def _downloaded_speech_models() -> list[str]:
+    folder = db_module.DATA_DIR / "models"
+    found = [name for name in COHERE_MODELS if cohere_model_file(name, folder).exists()]
     try:
         from faster_whisper.utils import _MODELS
         from huggingface_hub import try_to_load_from_cache
     except Exception:
-        return []
-    found = []
+        return found
     for name in WHISPER_MODELS:
         repository = _MODELS.get(name)
         try:
@@ -120,14 +135,14 @@ def _downloaded_whisper_models() -> list[str]:
 
 
 # Tells the Settings page whether transcription is installed and which models can be chosen.
-@router.get("/whisper")
-async def whisper_models():
+@router.get("/speech-models")
+async def speech_models():
     # Importing faster-whisper takes a moment the first time; keep it off the event loop.
-    usable = await asyncio.to_thread(_usable_whisper_models)
+    usable = await asyncio.to_thread(_usable_speech_models)
     return {
         "installed": usable is not None,
         "models": usable or [],
-        "downloaded": await asyncio.to_thread(_downloaded_whisper_models) if usable else [],
+        "downloaded": await asyncio.to_thread(_downloaded_speech_models) if usable else [],
         # Speaker turns need one more library; older installations of the extension lack it.
         "speaker_labels": usable is not None
         and await asyncio.to_thread(speaker_labels_installed),
@@ -163,7 +178,12 @@ async def update_settings(items: list[SettingUpdate]):
     db = await get_db()
     try:
         for item in items:
-            value = clean_ollama_url(item.value) if item.key == "ollama_url" else item.value
+            value = item.value
+            if item.key == "ollama_url":
+                value = clean_ollama_url(value)
+            elif item.key == "coder_name":
+                # A space typed after the name would make another coder of the same person.
+                value = value.strip()
             await db.execute(
                 "INSERT OR REPLACE INTO setting (key, value) VALUES (?, ?)",
                 (item.key, value),
@@ -178,8 +198,9 @@ async def update_settings(items: list[SettingUpdate]):
 
 @router.get("/data-dir")
 async def get_data_dir():
-    """Return the current data directory path."""
-    return {"path": str(DATA_DIR), "db_file": str(DATA_DIR / "aqda.db")}
+    """Return the data folder and version of this AQDA (a second start asks for them too)."""
+    folder = db_module.DATA_DIR.resolve()  # in full, also when it was given relative to some folder
+    return {"path": str(folder), "db_file": str(folder / "aqda.db"), "version": __version__}
 
 
 @router.get("/ollama/models")

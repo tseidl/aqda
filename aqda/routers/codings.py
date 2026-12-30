@@ -5,7 +5,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from aqda.db import get_db, touch_project
+from aqda.db import coder_name, get_db, touch_project
 from aqda.services.coding_fields import (
     CodingFieldError,
     field_answers_by_id,
@@ -16,6 +16,7 @@ from aqda.services.coding_fields import (
     validate_field_values,
 )
 from aqda.services.document_text import TEXT_CONTENT_SQL, codeable_text
+from aqda.services.project_rows import fingerprint
 
 router = APIRouter()
 
@@ -129,9 +130,7 @@ async def create_coding(data: CodingCreate):
             raise HTTPException(422, str(exc)) from exc
 
         # Stamp the coding with the current coder identity (per-coding attribution).
-        cursor = await db.execute("SELECT value FROM setting WHERE key='coder_name'")
-        row = await cursor.fetchone()
-        coder = (row["value"] if row else "") or ""
+        coder = await coder_name(db)
 
         # Several codings on one passage are normal (other codes, other coders, other
         # field answers); only an exact repetition is an accidental double application.
@@ -251,9 +250,7 @@ async def accept_coding(coding_id: int):
         if coding["run_id"] is None:
             raise HTTPException(409, "Only a model coding can be accepted.")
 
-        cursor = await db.execute("SELECT value FROM setting WHERE key='coder_name'")
-        row = await cursor.fetchone()
-        coder = (row["value"] if row else "") or ""
+        coder = await coder_name(db)
 
         # The researcher may have coded the same passage independently; two identical
         # hand codings by one coder would be an accidental double application.
@@ -292,7 +289,8 @@ async def accept_coding(coding_id: int):
 
 @router.delete("/{coding_id}", status_code=204)
 async def delete_coding(coding_id: int):
-    # Soft-delete for consistency with code deletion and to keep it recoverable.
+    # Soft-delete for consistency with code deletion and to keep it recoverable: the
+    # interface offers "Undo" for a moment (`restore_coding`).
     # List queries filter `deleted_at IS NULL`, so it disappears from the UI.
     # A coding removed on its own leaves any code deletion batch, and its stamp (whole
     # seconds) never equals a model run's removal stamp (microseconds), so neither
@@ -312,5 +310,79 @@ async def delete_coding(coding_id: int):
         if project:
             await touch_project(db, project["project_id"])
         await db.commit()
+    finally:
+        await db.close()
+
+
+@router.post("/{coding_id}/restore")
+async def restore_coding(coding_id: int):
+    """Take back the removal of a single coding ("Undo", offered right after removing it).
+
+    A coding that went with its code or with its model run comes back with that one.
+    """
+    db = await get_db()
+    try:
+        await db.execute("BEGIN IMMEDIATE")
+        coding = await (
+            await db.execute(
+                "SELECT cg.*, d.project_id, d.source_type, d.transcript, "
+                f"{TEXT_CONTENT_SQL}, c.name AS code_name, r.label AS run_label, "
+                "c.deleted_at IS NOT NULL AS code_removed, "
+                "r.deleted_at IS NOT NULL AS run_removed "
+                "FROM coding cg JOIN document d ON d.id=cg.document_id "
+                "JOIN code c ON c.id=cg.code_id LEFT JOIN coding_run r ON r.id=cg.run_id "
+                "WHERE cg.id=?",
+                (coding_id,),
+            )
+        ).fetchone()
+        if not coding:
+            raise HTTPException(
+                404, "This coding cannot be brought back: its document or its code is gone."
+            )
+        if coding["code_removed"]:
+            raise HTTPException(
+                409,
+                f"The code “{coding['code_name']}” was deleted in the meantime. Restore it "
+                "under “Deleted codes” first.",
+            )
+        if coding["run_removed"]:
+            raise HTTPException(
+                409, f"The model run “{coding['run_label']}” was removed in the meantime."
+            )
+        if coding["text_version"] and coding["text_version"] != fingerprint(codeable_text(coding)):
+            # A colleague transcribed the recording again: the place now holds other words.
+            raise HTTPException(
+                409, "This coding cannot be brought back: the text of its document was replaced."
+            )
+        if coding["deleted_at"] is not None:
+            # The passage may have been coded again since, also from another window.
+            answers = (await field_answers_by_id(db, [coding_id])).get(coding_id, {})
+            duplicate = await find_duplicate_coding(
+                db,
+                document_id=coding["document_id"],
+                code_id=coding["code_id"],
+                start_pos=coding["start_pos"],
+                end_pos=coding["end_pos"],
+                run_id=coding["run_id"],
+                coder=coding["coder"],
+                answers=answers,
+                exclude_coding_id=coding_id,
+            )
+            if duplicate:
+                raise HTTPException(
+                    409,
+                    f"“{coding['code_name']}” is applied to this passage again already.",
+                )
+            await db.execute(
+                "UPDATE coding SET deleted_at=NULL, deletion_batch_id=NULL WHERE id=?",
+                (coding_id,),
+            )
+            await touch_project(db, coding["project_id"])
+        await db.commit()
+        return await _coding_response(db, coding_id)
+    except Exception:
+        if db.in_transaction:
+            await db.rollback()
+        raise
     finally:
         await db.close()

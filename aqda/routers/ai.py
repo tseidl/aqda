@@ -144,6 +144,43 @@ async def _get_settings() -> dict:
         await db.close()
 
 
+# What the makers of an embedding model ask to be written before a query and before a passage.
+# With it the first ten hits hold more right passages (in a trial with labelled texts 3 points
+# of 100 more on average, and 12 more for feelings as a topic). Other models get the bare text.
+_EMBEDDING_WORDING = {
+    "embeddinggemma": ("task: search result | query: ", "title: none | text: "),
+    "qwen3-embedding": (
+        "Instruct: Given a topic or a code from a codebook, retrieve passages that express it"
+        "\nQuery:",
+        "",
+    ),
+}
+
+
+def _embedding_wording(model: str) -> tuple[str, str]:
+    """What goes before a query and before a passage for this model."""
+    name = model.rsplit("/", 1)[-1].lower()
+    for family, wording in _EMBEDDING_WORDING.items():
+        if name.startswith(family):
+            return wording
+    return "", ""
+
+
+# Room for the longest passage AQDA sends (10,000 characters are about 2,700 tokens in German).
+# Without it Ollama reserves memory for the longest text a model could take: 11 instead of
+# 6 GB for qwen3-embedding:8b. A model with a smaller window keeps its own.
+EMBED_CONTEXT_TOKENS = 8192
+
+
+def _ollama_reason(status: int, body: str) -> str:
+    """Why Ollama refused a request: it says so in the body (unknown model, no embeddings)."""
+    try:
+        reason = json.loads(body).get("error") or body
+    except (ValueError, AttributeError):
+        reason = body
+    return str(reason).strip() or f"HTTP status {status}"
+
+
 async def _ollama_embed(
     text: str | list[str], model: str, ollama_url: str
 ) -> list[float] | list[list[float]]:
@@ -151,9 +188,13 @@ async def _ollama_embed(
     client = _get_http_client()
     resp = await client.post(
         f"{ollama_url}/api/embed",
-        json={"model": model, "input": text, "keep_alive": OLLAMA_KEEP_ALIVE},
+        json={
+            "model": model, "input": text, "keep_alive": OLLAMA_KEEP_ALIVE,
+            "options": {"num_ctx": EMBED_CONTEXT_TOKENS},
+        },
     )
-    resp.raise_for_status()
+    if resp.status_code >= 400:
+        raise RuntimeError(_ollama_reason(resp.status_code, resp.text))
     data = resp.json()
     expected = 1 if isinstance(text, str) else len(text)
     if len(data["embeddings"]) != expected:
@@ -278,13 +319,8 @@ async def _ollama_generate(
             "POST", f"{ollama_url}/api/generate", json=payload, timeout=timeout
         ) as resp:
             if resp.status_code >= 400:
-                # Ollama explains failures (unknown model, no thinking support) in the body.
                 body = (await resp.aread()).decode("utf-8", errors="replace")
-                try:
-                    reason = json.loads(body).get("error") or body
-                except (ValueError, AttributeError):
-                    reason = body
-                raise RuntimeError(str(reason).strip() or f"HTTP status {resp.status_code}")
+                raise RuntimeError(_ollama_reason(resp.status_code, body))
             async for line in resp.aiter_lines():
                 if task is not None:
                     _check_cancelled(task)
@@ -581,7 +617,8 @@ def _chunk_paragraphs(text: str, chunk_size: int, overlap: int) -> list[dict]:
 
 
 def _chunk_id(doc_id: int, start: int, end: int, model: str, text: str) -> str:
-    """Deterministic ID for a chunk embedding."""
+    """Deterministic ID for a chunk embedding. ``text`` is what the model gets to read, so that
+    a passage is embedded anew when the wording before it changes."""
     content_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
     raw = f"{doc_id}:{start}:{end}:{model}:{content_hash}"
     return hashlib.md5(raw.encode()).hexdigest()
@@ -705,9 +742,10 @@ async def _embed_and_store(
     batch = [item for item in batch if item[1] in allowed]
     if not batch:
         return
+    before_passage = _embedding_wording(embed_model)[1]
     try:
         embeddings = await _ollama_embed(
-            [chunk["text"] for _, _, chunk in batch], embed_model, ollama_url
+            [before_passage + chunk["text"] for _, _, chunk in batch], embed_model, ollama_url
         )
     except httpx.ConnectError:
         raise HTTPException(503, "Cannot connect to Ollama. Make sure it is running.")
@@ -765,6 +803,7 @@ async def _embed_documents(
         ):
             cached.setdefault(row["document_id"], set()).add(row["id"])
 
+        before_passage = _embedding_wording(embed_model)[1]
         pending: list[tuple[str, int, dict]] = []
         for i, doc in enumerate(docs):
             _check_cancelled(task)
@@ -781,7 +820,9 @@ async def _embed_documents(
                 _embed_text_for(row) if row else "", chunk_size, chunk_overlap, chunk_mode
             )
             wanted = {
-                _chunk_id(doc["id"], c["start"], c["end"], embed_model, c["text"]): c
+                _chunk_id(
+                    doc["id"], c["start"], c["end"], embed_model, before_passage + c["text"]
+                ): c
                 for c in chunks
             }
             have = cached.get(doc["id"], set())
@@ -911,7 +952,7 @@ async def find_similar(req: SimilarSearchRequest):
     task = _begin_cancellable_task()  # registered before the first await
     settings = await _get_settings()
     ollama_url = clean_ollama_url(settings.get("ollama_url"))
-    embed_model = req.embedding_model or settings.get("embedding_model", "nomic-embed-text")
+    embed_model = req.embedding_model or settings.get("embedding_model", "")
     chunk_size = int(settings.get("chunk_size", "500"))
     chunk_overlap = int(settings.get("chunk_overlap", "50"))
     chunk_mode = settings.get("chunk_mode", "fixed")
@@ -980,7 +1021,9 @@ async def find_similar(req: SimilarSearchRequest):
     # Embed query and search
     _check_cancelled(task)
     try:
-        query_embedding = await _ollama_embed(query_text, embed_model, ollama_url)
+        query_embedding = await _ollama_embed(
+            _embedding_wording(embed_model)[0] + query_text, embed_model, ollama_url
+        )
     except httpx.ConnectError:
         raise HTTPException(503, "Cannot connect to Ollama. Make sure it is running.")
     except Exception as exc:
@@ -1027,6 +1070,14 @@ class AutoCodeRequest(BaseModel):
     embedding_model: str | None = None
 
 
+# How many coded passages describe a code to the search, and how much of each. They are spread
+# over all of its passages: the first ones alone may show only one side of a code. In trials
+# with labelled texts this found a little more than the first five did. Averaging the
+# embeddings of all passages helped with one embedding model and did harm with another.
+SUGGEST_EXAMPLES = 15
+SUGGEST_EXAMPLE_CHARS = 200
+
+
 @router.post("/autocode")
 async def suggest_codings(req: AutoCodeRequest):
     """Find uncoded passages that might belong to a specific code."""
@@ -1046,10 +1097,16 @@ async def suggest_codings(req: AutoCodeRequest):
         cursor = await db.execute(
             "SELECT c.selected_text FROM coding c JOIN document d ON d.id=c.document_id "
             "WHERE c.code_id=? AND c.deleted_at IS NULL AND c.run_id IS NULL "
-            f"AND {_INCLUDED_DOCUMENT_SQL} ORDER BY c.id LIMIT 5",
+            f"AND {_INCLUDED_DOCUMENT_SQL} ORDER BY c.document_id, c.start_pos, c.id",
             (req.code_id,),
         )
-        examples = await cursor.fetchall()
+        # Each passage once, also when several people coded it.
+        passages = list(dict.fromkeys(
+            row["selected_text"][:SUGGEST_EXAMPLE_CHARS] for row in await cursor.fetchall()
+        ))
+        # In this order, a model that reads only the first few hundred words of a text still
+        # gets examples from all over the documents.
+        examples = [passages[i] for i in _spread_order(len(passages))[:SUGGEST_EXAMPLES]]
 
         # Get all existing codings for this code (to filter out already-coded passages);
         # model codings count here too, since their passages are already coded.
@@ -1068,8 +1125,8 @@ async def suggest_codings(req: AutoCodeRequest):
         query += f"\nDescription: {code['description']}"
     if examples:
         query += "\nExamples of coded passages:\n"
-        for ex in examples:
-            query += f"- {ex['selected_text'][:200]}\n"
+        for example in examples:
+            query += f"- {example}\n"
 
     # Fetch extra results so we still have enough after filtering. The query
     # already carries the code's name and definition, so no code_id here.
@@ -1220,20 +1277,40 @@ async def _summarize_code(req: SummarizeCodeRequest, task: int):
 MIN_OUTLIER_SEGMENTS = 4  # below this, a code's similarity spread is not meaningful
 
 
+def _similarity_to_the_others(embeddings: list[list[float]]) -> list[float]:
+    """How similar each segment is to the other segments of its code, on average.
+
+    Not its similarity to the centre of all segments: that would partly compare it with
+    itself, which hides a misfit in a code with few segments, and the figure would depend on
+    how many segments a code has.
+    """
+    units = []
+    for embedding in embeddings:
+        length = math.sqrt(sum(x * x for x in embedding)) or 1.0
+        units.append([x / length for x in embedding])
+    total = [sum(values) for values in zip(*units)]
+    others = len(units) - 1
+    return [
+        (sum(x * t for x, t in zip(unit, total)) - sum(x * x for x in unit)) / others
+        for unit in units
+    ]
+
+
 def _outlier_cutoff(similarities: list[float]) -> float | None:
     """Adaptive cutoff below which a segment counts as an outlier for its code.
 
-    Cosine similarities to a code centroid depend on the embedding model (with
+    How similar a segment is to the others of its code depends on the embedding model (with
     nomic-embed-text even unrelated text scores around 0.6), so a fixed absolute
     threshold never fires. Instead flag segments more than 1.5 standard deviations
-    below the code's own mean, requiring a gap of at least 0.05 so that a tightly
-    consistent code does not produce false alarms.
+    below the code's own mean, requiring a gap of at least 0.04 so that a tightly
+    consistent code does not produce false alarms. (Trial with labelled texts, 2026-12-30:
+    of passages put under a wrong code, 58 to 73 in 100 were flagged, and 1 in 100 others.)
     """
     if len(similarities) < MIN_OUTLIER_SEGMENTS:
         return None
     mean = statistics.fmean(similarities)
     spread = statistics.pstdev(similarities)
-    return mean - max(1.5 * spread, 0.05)
+    return mean - max(1.5 * spread, 0.04)
 
 
 class ConsistencyCheckRequest(BaseModel):
@@ -1250,7 +1327,7 @@ async def consistency_check(req: ConsistencyCheckRequest):
     task = _begin_cancellable_task()
     settings = await _get_settings()
     ollama_url = clean_ollama_url(settings.get("ollama_url"))
-    embed_model = req.embedding_model or settings.get("embedding_model", "nomic-embed-text")
+    embed_model = req.embedding_model or settings.get("embedding_model", "")
 
     if not embed_model:
         raise HTTPException(
@@ -1275,6 +1352,7 @@ async def consistency_check(req: ConsistencyCheckRequest):
         if not codes:
             return {"results": []}
 
+        before_passage = _embedding_wording(embed_model)[1]
         results = []
         for code in codes:
             cursor = await db.execute(
@@ -1298,7 +1376,8 @@ async def consistency_check(req: ConsistencyCheckRequest):
                 batch = segments[batch_start:batch_start + EMBED_BATCH_SIZE]
                 try:
                     batch_embs = await _ollama_embed(
-                        [s["selected_text"] for s in batch], embed_model, ollama_url
+                        [before_passage + s["selected_text"] for s in batch],
+                        embed_model, ollama_url,
                     )
                     embeddings.extend(batch_embs)
                 except httpx.ConnectError:
@@ -1311,16 +1390,7 @@ async def consistency_check(req: ConsistencyCheckRequest):
 
             _check_cancelled(task)
 
-            # Compute centroid
-            dim = len(embeddings[0])
-            centroid = [0.0] * dim
-            for emb in embeddings:
-                for j in range(dim):
-                    centroid[j] += emb[j]
-            for j in range(dim):
-                centroid[j] /= len(embeddings)
-
-            similarities = [_cosine_similarity(emb, centroid) for emb in embeddings]
+            similarities = _similarity_to_the_others(embeddings)
             avg_similarity = sum(similarities) / len(similarities)
             cutoff = (
                 req.similarity_threshold
@@ -1487,7 +1557,8 @@ async def suggest_hierarchy(req: HierarchySuggestRequest):
     budget = _prompt_budget(think, system, instructions, "Codes:\n\n\n", response_format)
     wrapper = "- \n"  # no numbering: a model would hand the numbers back in place of names
     lines = [code_line(code, with_examples=True) for code in codes]
-    examples_included = sum(_estimate_tokens(line + wrapper) for line in lines) <= budget
+    needed = sum(_estimate_tokens(line) + _estimate_tokens(wrapper) for line in lines)
+    examples_included = needed <= budget or not any(code_examples.values())
     if not examples_included:
         lines = [code_line(code, with_examples=False) for code in codes]
     chosen = _fit_passages(lines, budget, wrapper)

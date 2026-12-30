@@ -44,44 +44,22 @@ if (typeof window !== 'undefined') {
   });
 }
 
-type MemoIdentity = { project_id: number; created_at: string; modified_at: string; title: string };
-
-/** Identity of a memo that survives a collaborator's version replacing its ID. */
-export const memoDraftKey = (memo: MemoIdentity) =>
-  [memo.project_id, memo.created_at, memo.modified_at, memo.title].join('\u0000');
-
-/** The memo a kept edit belongs to, or undefined when that cannot be said for certain.
- *
- *  The memo as it was when the edit was made is the first choice. A collaborator's edit
- *  changes its title or its time of change, so the fallback is the memo of this project
- *  created at the same moment. Either way the memo must be the only candidate: an edit
- *  offered on the wrong memo would replace that memo's text. */
-export function memoForDraft<T extends MemoIdentity>(draft: MemoDraft, memos: T[]): T | undefined {
-  const exact = memos.filter((memo) => memoDraftKey(memo) === draft.key);
-  if (exact.length > 0) return exact.length === 1 ? exact[0] : undefined;
-  // After a collaborator changed the memo's text it still has its time of creation and its
-  // title (or, when only its ID was replaced, its time of change). A memo that shares only
-  // the second of its creation is another memo; so is, to be safe, one that was retitled:
-  // its kept edit stays in the list below for copying.
-  const [project, createdAt, modifiedAt, title] = draft.key.split('\u0000');
-  if (!createdAt) return undefined;
-  const sameStart = memos.filter(
-    (memo) => String(memo.project_id) === project && memo.created_at === createdAt
-      && (memo.title === title || memo.modified_at === modifiedAt),
-  );
-  return sameStart.length === 1 ? sameStart[0] : undefined;
-}
+/** The name under which a memo's unsaved edit is kept. The time of creation belongs to it,
+ *  because a project replaced by a file can have another memo under the same number. */
+export const memoDraftKey = (memo: { project_id: number; id: number; created_at: string }) =>
+  [memo.project_id, memo.id, memo.created_at].join('\u0000');
 
 // Keep (or replace) the unsaved edit for one memo.
 export function keepMemoDraft(draft: MemoDraft) {
   publish([...snapshot.filter((kept) => kept.key !== draft.key), draft]);
 }
 
-// Forget the kept edit for one memo, once it is saved or discarded.
-export function dropMemoDraft(key: string) {
-  if (snapshot.some((kept) => kept.key === key)) {
-    publish(snapshot.filter((kept) => kept.key !== key));
-  }
+// Forget the kept edit for one memo, once it is saved or discarded. With `saved`, only if it
+// says the same as what was saved.
+export function dropMemoDraft(key: string, saved?: { title: string; content: string }) {
+  const done = (kept: MemoDraft) => kept.key === key
+    && (!saved || (kept.title === saved.title && kept.content === saved.content));
+  if (snapshot.some(done)) publish(snapshot.filter((kept) => !done(kept)));
 }
 
 // Forget every kept edit of a project that is deleted for good, so that memo text does not

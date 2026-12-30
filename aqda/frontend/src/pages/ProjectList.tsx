@@ -5,10 +5,9 @@ import { Plus, FolderOpen, Trash2, Settings, FileText, Tags, Upload, RotateCcw, 
 import { projects, shared, sharedVersionSaved, type Project, type ProjectImportConflict } from '../api';
 import { CloseAqdaButton } from '../components/CloseAqdaButton';
 import { RUN_PAUSE_PREFIX } from '../components/coderLayers';
+import { readableError } from '../components/codingFields';
 import { dropMemoDraftsOfProject } from '../components/memoDrafts';
-
-// What a failed request says, without the leading status number.
-const reasonOf = (error: Error) => error.message.replace(/^\d{3}:\s*/, '');
+import { showNotice } from '../components/notices';
 
 /** SQLite stores UTC timestamps as "YYYY-MM-DD HH:MM:SS"; Safari rejects that form
  *  and Chrome reads it as local time, so make the UTC marker explicit. Imported rows
@@ -67,7 +66,7 @@ export function ProjectList() {
       }
       navigate(`/project/${result.project_id}`);
     },
-    onError: (err: Error) => setImportMsg({ ok: false, text: `Could not open shared project: ${err.message}` }),
+    onError: (error) => setImportMsg({ ok: false, text: `Could not open shared project: ${readableError(error)}` }),
   });
 
   const syncMut = useMutation({
@@ -76,6 +75,9 @@ export function ProjectList() {
       queryClient.invalidateQueries({ queryKey: ['projects'] });
       queryClient.invalidateQueries({ queryKey: ['shared-status'] });
     },
+    onError: (error) => showNotice({
+      failed: true, text: `Could not look for shared changes. ${readableError(error)}`,
+    }),
   });
 
   // A second Enter right after the first must not create the project twice. The mark is
@@ -90,7 +92,7 @@ export function ProjectList() {
     },
     onError: (error: Error) => {
       creating.current = false;
-      alert(`The project could not be created. ${reasonOf(error)}`);
+      alert(`The project could not be created. ${readableError(error)}`);
     },
   });
 
@@ -107,7 +109,7 @@ export function ProjectList() {
       queryClient.invalidateQueries({ queryKey: ['projects'] });
       queryClient.invalidateQueries({ queryKey: ['projects-trash'] });
     },
-    onError: (error: Error) => alert(`The project could not be moved to the trash. ${reasonOf(error)}`),
+    onError: (error: Error) => alert(`The project could not be moved to the trash. ${readableError(error)}`),
   });
 
   const restoreMut = useMutation({
@@ -116,7 +118,7 @@ export function ProjectList() {
       queryClient.invalidateQueries({ queryKey: ['projects'] });
       queryClient.invalidateQueries({ queryKey: ['projects-trash'] });
     },
-    onError: (error: Error) => alert(`The project could not be restored. ${reasonOf(error)}`),
+    onError: (error: Error) => alert(`The project could not be restored. ${readableError(error)}`),
   });
 
   const deletePermanentMut = useMutation({
@@ -126,7 +128,7 @@ export function ProjectList() {
       queryClient.invalidateQueries({ queryKey: ['projects-trash'] });
     },
     onError: (error: Error, { id, force }) => {
-      const reason = reasonOf(error);
+      const reason = readableError(error);
       // A shared project whose collaboration folder cannot be reached.
       if (!force && /^409:/.test(error.message)) {
         if (confirm(`${reason}\n\nDelete the project anyway? If the folder comes back, the last version this computer saved there stays visible to your collaborators.`)) {

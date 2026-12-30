@@ -257,6 +257,7 @@ async def project_arrivals(project_id: int):
             pass  # the next sync pass reports what is wrong
     db = await get_db()
     try:
+        await db.execute("BEGIN")  # all three lists describe the same moment
         return {
             "notes": await shared_state.unseen_notes(db, project_id),
             "points": await shared_state.list_points(db, project_id),

@@ -1,12 +1,12 @@
 """Turning a recording into a transcript with times and, optionally, speaker turns.
 
-Whisper (faster-whisper) writes the words. If the researcher says how many people speak, a
-second step finds out who speaks when (sherpa-onnx, also on this computer) and the transcript
-gets one paragraph per speaker turn. The text itself stays plain speech: times and speakers
-are kept beside it (`document.transcript_info`), so a speaker can be renamed without moving
-any coded passage.
+A speech model writes the words: Cohere Transcribe (run by transcribe-cpp) or Whisper (run by
+faster-whisper). If the researcher says how many people speak, a second step finds out who
+speaks when (sherpa-onnx, also on this computer) and the transcript gets one paragraph per
+speaker turn. The text itself stays plain speech: times and speakers are kept beside it
+(`document.transcript_info`), so a speaker can be renamed without moving any coded passage.
 
-Everything up to `transcribe_recording` is plain Python and is tested without either library.
+What does not call one of these libraries is plain Python and is tested without them.
 """
 
 from __future__ import annotations
@@ -15,7 +15,11 @@ import hashlib
 import io
 import json
 import math
+import os
+import platform
 import re
+import shutil
+import sys
 import tarfile
 import tempfile
 import threading
@@ -26,9 +30,36 @@ from pathlib import Path
 import httpx
 from fastapi import HTTPException
 
-# Whisper models offered for transcription, smallest first. faster-whisper downloads a model
-# the first time it is used. The interface lists the same names (whisperModels.ts).
+# The speech models offered, smaller ones first; the interface lists the same names
+# (speechModels.ts), and a new installation starts with the first (db.py). The setting that
+# holds the choice is still called "whisper_model".
+# Cohere Transcribe 2.0 (Apache 2.0) knows 14 languages. AQDA downloads its files once into the
+# data folder; the addresses name one exact version of each file, and the fingerprint is
+# checked as well.
+_COHERE_FILES = "https://huggingface.co/handy-computer"
+COHERE_MODELS = {
+    "cohere-transcribe-2.0-nano": {
+        "url": f"{_COHERE_FILES}/cohere-transcribe-2.0-nano-gguf/resolve/"
+        "e964315c3683c5c767418452ccce0819f455ac11/cohere-transcribe-2.0-nano-Q8_0.gguf",
+        "bytes": 527_797_280,
+        "sha256": "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89",
+    },
+    "cohere-transcribe-2.0": {
+        "url": f"{_COHERE_FILES}/cohere-transcribe-2.0-gguf/resolve/"
+        "c5ee570b152bafdede71a08da15a10526d889209/cohere-transcribe-2.0-Q8_0.gguf",
+        "bytes": 2_352_361_856,
+        "sha256": "5541edf296d1c2eac72aa299d653ad750dc1161c8986e1a3df560c3f1507d9ca",
+    },
+}
+# Whisper knows about 100 languages; faster-whisper downloads a model the first time it is used.
 WHISPER_MODELS = ["tiny", "base", "small", "medium", "large-v3-turbo", "large-v3"]
+SPEECH_MODELS = [*COHERE_MODELS, *WHISPER_MODELS]
+
+# Adds the transcription extension, completes an older one and replaces what does not fit. The
+# same command everywhere (also in the interface, speechModels.ts). With it pipx knows of the
+# extension, so that `pipx upgrade aqda` updates both. Not `pipx inject`: some versions of pipx
+# (1.7.1 and 1.8.0, for example) refuse it, as the extension has the name of AQDA itself.
+INSTALL_EXTENSION = 'pipx install --force "aqda[audio]"'
 
 # A paragraph that has run this long ends at the next sentence end, so that a long answer
 # gets more than one time in the margin. The continuation keeps its speaker.
@@ -40,7 +71,12 @@ MAX_SPEAKERS = 8
 # Bumped when the layout of `transcript_info` changes.
 TRANSCRIPT_INFO_VERSION = 1
 
-_SENTENCE_END = re.compile(r"[.!?…][\"'”’»)\]]*$")
+_SENTENCE_END = re.compile(r"[.!?…。！？][\"'”’»)\]」』）】》]*$")
+# A sentence within a long stretch of text, with its closing quotation marks. A full stop ends
+# one only before a space (not in "3.5"); the Chinese and Japanese marks always do.
+_SENTENCE = re.compile(
+    r".+?(?:[。！？]+[”’」』）】》]*|[.!?…]+[\"'”’»)\]]*(?=\s)|$)", re.DOTALL
+)
 
 # The two models for speaker turns, published by the sherpa-onnx project as plain downloads
 # (no account). They are fetched once, checked against these fingerprints, and kept in the
@@ -89,9 +125,10 @@ def transcription_running(project_id: int):
             _BUSY_PROJECTS.pop(project_id, None)
 
 
-# Whether a recording of this project is being transcribed right now.
-def transcription_in_progress(project_id: int) -> bool:
-    return _BUSY_PROJECTS.get(project_id, 0) > 0
+# Whether a recording of this project (or, without one, of any project) is being transcribed
+# right now or waits for its turn.
+def transcription_in_progress(project_id: int | None = None) -> bool:
+    return bool(_BUSY_PROJECTS) if project_id is None else project_id in _BUSY_PROJECTS
 
 
 class TranscriptionInProgressError(HTTPException):
@@ -116,7 +153,7 @@ def refuse_while_transcribing(project_ids, action: str) -> None:
 
 @dataclass
 class Word:
-    """One word as Whisper heard it; `text` keeps Whisper's leading space."""
+    """One word as the speech model heard it; `text` includes the space before the word."""
 
     start: float
     end: float
@@ -125,7 +162,7 @@ class Word:
 
 @dataclass
 class Unit:
-    """A sentence (or a Whisper segment without sentence marks) with its time span."""
+    """A sentence (or a stretch without sentence marks) with its time span."""
 
     start: float
     end: float
@@ -133,8 +170,8 @@ class Unit:
     speaker: int | None = None
 
 
-# Split the words of each Whisper segment into sentences. A segment end also ends a unit,
-# which covers languages and models that write little punctuation.
+# Split the words of each segment into sentences. A segment end also ends a unit, which
+# covers languages and models that write little punctuation.
 def sentence_units(segments: list[list[Word]]) -> list[Unit]:
     units: list[Unit] = []
     for words in segments:
@@ -358,6 +395,71 @@ def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+# The size of a model as the interface gives it: "530 MB", "2.4 GB".
+def _size(number: int) -> str:
+    return f"{round(number / 1e7) * 10} MB" if number < 1e9 else f"{number / 1e9:.1f} GB"
+
+
+# Where a Cohere model lies once it is downloaded.
+def cohere_model_file(name: str, folder: Path) -> Path:
+    return folder / f"{name}.gguf"
+
+
+# Make sure a Cohere model is in `folder`, downloading it if it is not. What has arrived
+# stays in a ".part" file, so that a download that was stopped or cut off goes on from there;
+# only a file that is exactly the expected one is put in place.
+def ensure_cohere_model(name: str, folder: Path, report, stop_if_cancelled) -> Path:
+    source, path = COHERE_MODELS[name], cohere_model_file(name, folder)
+    if path.exists():
+        return path
+    report("downloading", 0.0)
+    folder.mkdir(parents=True, exist_ok=True)
+    partial = path.with_suffix(".part")
+    digest, have = hashlib.sha256(), 0
+    if partial.exists():
+        with partial.open("rb") as file:
+            while block := file.read(1 << 20):
+                digest.update(block)
+                have += len(block)
+    # Not down to the last byte: saving a coding needs room, too.
+    if shutil.disk_usage(folder).free < source["bytes"] - have + 200_000_000:
+        raise TranscriptionError(
+            f"There is not enough free space on this computer for the speech model "
+            f"({_size(source['bytes'])}). Free some space or choose a smaller model."
+        )
+    if have < source["bytes"]:
+        try:
+            with (
+                httpx.stream("GET", source["url"], headers={"Range": f"bytes={have}-"},
+                             follow_redirects=True, timeout=60) as response,
+                partial.open("ab") as file,
+            ):
+                response.raise_for_status()
+                if response.status_code != 206:  # the whole file, not the rest of it
+                    file.truncate(0)
+                    digest, have = hashlib.sha256(), 0
+                for block in response.iter_bytes(1 << 20):
+                    stop_if_cancelled()
+                    file.write(block)
+                    digest.update(block)
+                    have += len(block)
+                    report("downloading", min(1.0, have / source["bytes"]))
+        except httpx.HTTPError as exc:
+            raise TranscriptionError(
+                f"The speech model could not be downloaded ({_size(source['bytes'])}, "
+                "needed once; this needs an internet connection). What has arrived is kept: "
+                f"the next attempt goes on from there. ({exc})"
+            )
+    if digest.hexdigest() != source["sha256"]:
+        partial.unlink(missing_ok=True)
+        raise TranscriptionError(
+            "The downloaded speech model is not the file AQDA expects, so it was not used. "
+            "Try again, or choose a Whisper model."
+        )
+    partial.replace(path)
+    return path
+
+
 # Who speaks when: [(start, end, speaker)] in seconds, for a known number of speakers.
 # Without that number the result is useless (dozens of "speakers"), so it is required.
 # ``on_progress(done, total)`` is called as the work advances. The library cannot be stopped
@@ -396,17 +498,183 @@ def speaker_turns(
     return [(turn.start, turn.end, turn.speaker) for turn in result.sort_by_start_time()]
 
 
+# Cohere Transcribe takes about half a minute of sound at a time.
+SAMPLE_RATE = 16000
+FRAMES_PER_SECOND = 50
+LONGEST_PIECE, SHORTEST_PIECE = 28 * FRAMES_PER_SECOND, 12 * FRAMES_PER_SECOND
+
+
+# Where to cut a recording into pieces that are short enough, each time at the quietest 0.3
+# seconds within reach, so that no word is cut in two. Nothing is left out. `loudness` has
+# one number per frame (a fiftieth of a second); the cuts are frame numbers too.
+def quiet_cuts(loudness: list[float]) -> list[int]:
+    cuts, start = [], 0
+    while len(loudness) - start > LONGEST_PIECE:
+        # Not within the last second: a sliver at the end would be left as a piece of its own.
+        latest = min(start + LONGEST_PIECE, len(loudness) - FRAMES_PER_SECOND)
+        start = min(
+            range(start + SHORTEST_PIECE, latest),
+            key=lambda frame: sum(loudness[frame - 7 : frame + 8]),
+        )
+        cuts.append(start)
+    return cuts
+
+
+# How loud each frame of a recording is (the sound is a numpy array).
+def _loudness(audio) -> list[float]:
+    import numpy
+
+    frame = SAMPLE_RATE // FRAMES_PER_SECOND
+    whole = len(audio) // frame
+    frames = audio[: whole * frame].reshape(whole, frame)
+    # The sum of the squares of each row, without a second copy of a long recording.
+    return numpy.einsum("ij,ij->i", frames, frames).tolist()
+
+
+# Loading the library for Cohere Transcribe prints some fifty technical lines, which have no
+# place in the terminal of AQDA.
+@contextmanager
+def _quiet_terminal():
+    try:
+        terminal = os.dup(2)
+    except OSError:
+        yield  # started without a terminal
+        return
+    try:
+        with open(os.devnull, "wb") as nowhere:
+            os.dup2(nowhere.fileno(), 2)
+        yield
+    finally:
+        os.dup2(terminal, 2)
+        os.close(terminal)
+
+
+# Load the library that runs Cohere Transcribe. On a Mac with an Apple chip it works on the
+# graphics chip, three times as fast as on the processor; on other computers graphics
+# drivers are not touched at all, because they are too different to rely on.
+def _load_transcribe_cpp():
+    if sys.modules.get("transcribe_cpp"):
+        return sys.modules["transcribe_cpp"]
+    if not (sys.platform == "darwin" and platform.machine() == "arm64"):
+        os.environ.setdefault("TRANSCRIBE_BACKENDS", "cpu")
+    try:
+        with _quiet_terminal():
+            import transcribe_cpp
+    except (ImportError, OSError):
+        raise TranscriptionError(
+            "This speech model needs a newer version of the transcription extension. To "
+            f"update it, close AQDA, run {INSTALL_EXTENSION} in a terminal and start AQDA "
+            "again. On Windows with an ARM processor, choose a Whisper model instead."
+        )
+    transcribe_cpp.set_log_callback(None)
+    return transcribe_cpp
+
+
+# What Cohere Transcribe hears in a recording, as sentences. It is not told the language: it
+# recognizes its 14 languages by itself, also when they change, and stays silent where
+# nobody speaks. (Told the language, it made up a sentence for a silent stretch.)
+def _cohere_units(audio_path, model_name, models_folder, report, stop_if_cancelled) -> list[Unit]:
+    library = _load_transcribe_cpp()
+    from faster_whisper.audio import decode_audio
+
+    model_file = ensure_cohere_model(model_name, models_folder, report, stop_if_cancelled)
+    report("loading")
+    audio = decode_audio(audio_path, sampling_rate=SAMPLE_RATE)
+    stop_if_cancelled()
+    if not len(audio):
+        return []
+    frame = SAMPLE_RATE // FRAMES_PER_SECOND
+    cuts = [0, *(cut * frame for cut in quiet_cuts(_loudness(audio))), len(audio)]
+    segments = []
+    with library.Model(model_file) as model, model.session(n_threads=4) as session:
+        report("transcribing", 0.0)
+        for begin, end in zip(cuts, cuts[1:]):
+            stop_if_cancelled()
+            try:
+                heard = session.run(audio[begin:end], timestamps="word")
+            except library.OutputTruncated as exc:
+                heard = exc.partial_result  # stuck in a repetition: what was heard so far
+            words = [(word.t0_ms / 1000, word.t1_ms / 1000, word.text) for word in heard.words]
+            segments.append(
+                words_in_text(heard.text, words, begin / SAMPLE_RATE, end / SAMPLE_RATE)
+            )
+            report("transcribing", end / len(audio))
+    return sentence_units(segments)
+
+
+# The words of one piece of a recording (from `begin` to `end`, in seconds), each with the
+# space the text has before it. `timed` holds (start, end, word), counted from `begin`.
+# A piece whose words have no times, or not those of the text, is one long word. A long word is
+# cut at its sentence ends, with times in proportion (also where Chinese and Japanese, which
+# have no spaces, come as one). The text itself is never changed.
+def words_in_text(
+    text: str, timed: list[tuple[float, float, str]], begin: float, end: float
+) -> list[Word]:
+    if not timed and text.strip():
+        timed = [(0.0, end - begin, text.strip())]
+    words, position = [], 0
+    for start, stop, word in timed:
+        place = text.find(word, position)
+        space = " " if place < 0 else text[position:place]
+        position = max(position, place + len(word)) if place >= 0 else position
+        done, pace = 0, (stop - start) / max(1, len(word))
+        for sentence in _SENTENCE.findall(word):
+            words.append(Word(
+                begin + start + pace * done, begin + start + pace * (done + len(sentence)),
+                (space if not done else "") + sentence,
+            ))
+            done += len(sentence)
+    if timed and "".join(word.text for word in words).strip() != text.strip():
+        return words_in_text(text, [], begin, end)
+    return words
+
+
+# What Whisper hears in a recording, as sentences or, if no speakers are asked for, as
+# Whisper's own segments: only sentences need the times of single words, which take longer.
+def _whisper_units(audio_path, model_name, by_sentence, report, stop_if_cancelled) -> list[Unit]:
+    from faster_whisper import WhisperModel
+
+    report("loading")
+    model = WhisperModel(model_name, device="cpu", compute_type="int8")
+    stop_if_cancelled()
+    # Whisper takes the language from the first half minute. Where it is not sure, because a
+    # recording begins with music or silence, up to five half minutes decide: a German
+    # interview after a silent start came out in English.
+    lazy_segments, info = model.transcribe(
+        audio_path, word_timestamps=by_sentence,
+        language_detection_segments=5, language_detection_threshold=0.8,
+    )
+    # Whisper works while the segments are read; each one says how far into the recording
+    # it is.
+    duration = getattr(info, "duration", 0) or 0
+    report("transcribing", 0.0 if duration else None)
+    segments = []
+    for segment in lazy_segments:
+        stop_if_cancelled()
+        segments.append(segment)
+        if duration:
+            report("transcribing", min(1.0, segment.end / duration))
+    if by_sentence:
+        return sentence_units([
+            [Word(word.start, word.end, word.word) for word in segment.words or []]
+            for segment in segments
+        ])
+    return [
+        Unit(segment.start, segment.end, segment.text.strip())
+        for segment in segments
+        if segment.text.strip()
+    ]
+
+
 # Transcribe one audio file. Returns the transcript text and its `transcript_info`.
-# `speakers` of 2 or more asks for speaker turns; `models_folder` is where their models live.
-# `report(stage, fraction)` is told how far the work is ("models", "loading", "transcribing",
-# "speakers"; fraction 0 to 1 or None); when `cancelled()` turns true the work stops with
-# TranscriptionCancelled at the next sentence.
+# `speakers` of 2 or more asks for speaker turns; `models_folder` is where the models live
+# that AQDA downloads itself. `report(stage, fraction)` is told how far the work is ("models",
+# "downloading", "loading", "transcribing", "speakers"; fraction 0 to 1 or None); when
+# `cancelled()` turns true the work stops with TranscriptionCancelled at the next step.
 def transcribe_recording(
     audio_path: str, model_name: str, speakers: int, models_folder: Path,
     report=None, cancelled=None,
 ) -> tuple[str, dict]:
-    from faster_whisper import WhisperModel
-
     report = report or (lambda stage, fraction=None: None)
     cancelled = cancelled or (lambda: False)
 
@@ -419,7 +687,7 @@ def transcribe_recording(
     if with_speakers and not speaker_labels_installed():
         raise TranscriptionError(
             "Speaker turns need an addition to the transcription extension. To install it, "
-            "run pipx runpip aqda install sherpa-onnx in a terminal and start AQDA again."
+            f"close AQDA, run {INSTALL_EXTENSION} in a terminal and start AQDA again."
         )
     # Fetch the speaker models first: without them (no internet on first use) the whole
     # transcription would be thrown away at the end.
@@ -427,35 +695,12 @@ def transcribe_recording(
         report("models")
     speaker_models = ensure_speaker_models(models_folder) if with_speakers else {}
     stop_if_cancelled()
-    report("loading")
-    model = WhisperModel(model_name, device="cpu", compute_type="int8")
-    stop_if_cancelled()
-    # Word times are only needed to cut sentences for the speaker step; they cost time.
-    lazy_segments, info = model.transcribe(audio_path, word_timestamps=with_speakers)
-    # Whisper works while the segments are read; each one says how far into the recording
-    # it is.
-    duration = getattr(info, "duration", 0) or 0
-    report("transcribing", 0.0 if duration else None)
-    segments = []
-    for segment in lazy_segments:
-        stop_if_cancelled()
-        segments.append(segment)
-        if duration:
-            report("transcribing", min(1.0, segment.end / duration))
-    # Also after the last sentence: Whisper can work on trailing silence for a while.
-    stop_if_cancelled()
-    if with_speakers:
-        units = sentence_units([
-            [Word(word.start, word.end, word.word) for word in segment.words or []]
-            for segment in segments
-        ])
+    if model_name in COHERE_MODELS:
+        units = _cohere_units(audio_path, model_name, models_folder, report, stop_if_cancelled)
     else:
-        units = [
-            Unit(segment.start, segment.end, segment.text.strip())
-            for segment in segments
-            if segment.text.strip()
-        ]
-    del model
+        units = _whisper_units(audio_path, model_name, with_speakers, report, stop_if_cancelled)
+    # Also after the last sentence: a model can work on trailing silence for a while.
+    stop_if_cancelled()
 
     speaker_count = 0
     if with_speakers and units:

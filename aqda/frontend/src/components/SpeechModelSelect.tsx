@@ -1,13 +1,13 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
-import { settings as settingsApi } from '../api';
-import { MAX_SPEAKERS, WHISPER_MODELS, someModelsNeedUpdate, type WhisperStatus } from './whisperModels';
+import { settings as settingsApi, type TranscriptionStatus } from '../api';
+import { INSTALL_EXTENSION, MAX_SPEAKERS, SPEECH_MODELS, someModelsNeedUpdate, speechModelHint } from './speechModels';
 
-/** The dropdown of Whisper models. Models the installed extension does not know are greyed out. */
-export function WhisperModelSelect({ value, onChange, status, disabled, className }: {
+/** The dropdown of speech models. Models the installed extension cannot run are greyed out. */
+export function SpeechModelSelect({ value, onChange, status, disabled, className }: {
   value: string;
   onChange: (model: string) => void;
-  status: WhisperStatus | undefined;
+  status: TranscriptionStatus | undefined;
   disabled?: boolean;
   className?: string;
 }) {
@@ -16,28 +16,32 @@ export function WhisperModelSelect({ value, onChange, status, disabled, classNam
       value={value}
       onChange={(e) => onChange(e.target.value)}
       disabled={disabled}
-      aria-label="Whisper model"
+      aria-label="Speech model"
       className={className}
     >
-      {WHISPER_MODELS.map((model) => {
-        const missing = !!status?.installed && !status.models.includes(model.name);
-        const here = !!status?.downloaded?.includes(model.name);
-        return (
-          <option key={model.name} value={model.name} disabled={missing}>
-            {model.name} ({model.note}){missing ? ' — needs an update' : here ? ' — on this computer' : ''}
-          </option>
-        );
-      })}
+      {SPEECH_MODELS.map(({ family, models }) => (
+        <optgroup key={family} label={family}>
+          {models.map((model) => {
+            const missing = !!status?.installed && !status.models.includes(model.name);
+            const here = !!status?.downloaded?.includes(model.name);
+            return (
+              <option key={model.name} value={model.name} disabled={missing}>
+                {model.label} ({model.note}){missing ? ' — needs an update' : here ? ' — on this computer' : ''}
+              </option>
+            );
+          })}
+        </optgroup>
+      ))}
     </select>
   );
 }
 
 /** How to install the transcription extension, shown where it is missing. */
-export function WhisperInstallNote({ className }: { className?: string }) {
+export function TranscriptionInstallNote({ className }: { className?: string }) {
   return (
     <p className={className}>
-      Transcription is an optional extension and is not installed. To add it, run{' '}
-      <code className="text-xs bg-amber-50 px-1 py-0.5 rounded">pipx inject aqda "aqda[audio]"</code>{' '}
+      Transcription is an optional extension and is not installed. To add it, close AQDA, run{' '}
+      <code className="text-xs bg-amber-50 px-1 py-0.5 rounded">{INSTALL_EXTENSION}</code>{' '}
       in a terminal and start AQDA again.
     </p>
   );
@@ -57,21 +61,24 @@ export function TranscribeModelChoice({ disabled, model, onModelChange, speakers
 }) {
   const queryClient = useQueryClient();
   const { data: current } = useQuery({ queryKey: ['settings'], queryFn: settingsApi.get, staleTime: 60000 });
-  const { data: status } = useQuery({ queryKey: ['whisper-models'], queryFn: settingsApi.whisper });
+  const { data: status } = useQuery({ queryKey: ['speech-models'], queryFn: settingsApi.speechModels });
   const chooseMut = useMutation({
+    meta: { showsOwnError: true },
     mutationFn: (model: string) => settingsApi.update([{ key: 'whisper_model', value: model }]),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['settings'] }),
   });
 
+  const chosen = model ?? current?.whisper_model ?? '';
+
   if (status && !status.installed) {
-    return <WhisperInstallNote className="text-xs text-amber-700 mb-2" />;
+    return <TranscriptionInstallNote className="text-xs text-amber-700 mb-2" />;
   }
   return (
     <div className="mb-2 text-xs text-gray-500">
       <label className="flex items-center gap-2">
         <span className="shrink-0 font-medium text-gray-600">Model</span>
-        <WhisperModelSelect
-          value={model ?? current?.whisper_model ?? 'base'}
+        <SpeechModelSelect
+          value={chosen}
           onChange={(picked) => { onModelChange(picked); chooseMut.mutate(picked); }}
           status={status}
           disabled={disabled}
@@ -79,7 +86,7 @@ export function TranscribeModelChoice({ disabled, model, onModelChange, speakers
         />
       </label>
       <p className="mt-1.5 text-gray-400">
-        Larger models make fewer mistakes, especially in languages other than English, but take longer. A model is downloaded once, the first time it is used; those marked “on this computer” are already there. You can transcribe again later with another model, but passages coded on the transcript are then lost.
+        {speechModelHint(chosen)} A model is downloaded once, the first time it is used; those marked “on this computer” are already there. You can transcribe again later with another model, but passages coded on the transcript are then lost.
         {someModelsNeedUpdate(status) && <> Some models need a newer transcription extension; see <Link to="/settings" className="text-indigo-600 hover:text-indigo-700">Settings</Link>.</>}
       </p>
       {chooseMut.isError && <p className="mt-1 text-amber-700">This model is used for this recording, but could not be saved as the choice for the next ones.</p>}
@@ -100,11 +107,11 @@ export function TranscribeModelChoice({ disabled, model, onModelChange, speakers
       </label>
       <p className="mt-1.5 text-gray-400">
         {status?.speaker_labels === false ? (
-          <>Marking who speaks needs an addition to the transcription extension: run{' '}
-            <code className="bg-gray-100 px-1 py-0.5 rounded">pipx runpip aqda install sherpa-onnx</code>{' '}
+          <>Marking who speaks needs an addition to the transcription extension: close AQDA, run{' '}
+            <code className="bg-gray-100 px-1 py-0.5 rounded">{INSTALL_EXTENSION}</code>{' '}
             in a terminal and start AQDA again.</>
         ) : (
-          <>With two or more, the transcript gets one paragraph per speaker turn, and you can name the speakers afterwards. Give the exact number: AQDA cannot find it out reliably by itself. This takes a little longer and downloads two small models (about 50 MB) the first time.</>
+          <>With two or more, the transcript gets one paragraph per speaker turn, and you can name the speakers afterwards. Give the exact number: AQDA cannot find it out reliably by itself. This takes longer and downloads two small models (about 50 MB) the first time.</>
         )}
       </p>
     </div>

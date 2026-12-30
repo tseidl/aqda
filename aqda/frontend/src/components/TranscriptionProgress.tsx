@@ -1,24 +1,21 @@
 import { Loader2, Square } from 'lucide-react';
+import type { TranscriptionState } from '../api';
 
-/** What the server says about a recording's transcription (GET …/transcribe-progress). */
-export interface TranscriptionState {
-  running: boolean;
-  stage?: string;
-  percent?: number | null;
-  seconds?: number;
-  stopping?: boolean;
-}
+// Steps that cannot be interrupted (a download or a computation of a library): Stop waits.
+const RUN_TO_THEIR_END = ['models', 'loading', 'speakers'];
 
 // What is happening, in a researcher's words.
 function describe(state: TranscriptionState | undefined): string {
   if (!state?.running) return 'Starting…';
-  // The speaker step cannot be interrupted; stopping waits for it.
-  if (state.stopping) return state.stage === 'speakers' ? 'Stopping when this step is done…' : 'Stopping…';
-  const share = state.percent === null || state.percent === undefined ? '' : `: ${state.percent} %`;
+  if (state.stopping) {
+    return RUN_TO_THEIR_END.includes(state.stage ?? '') ? 'Stopping when this step is done…' : 'Stopping…';
+  }
+  const share = state.percent === null || state.percent === undefined ? '' : `: ${state.percent}%`;
   switch (state.stage) {
     case 'waiting': return 'Waiting for another transcription to finish';
     case 'models': return 'Getting the models for speaker turns (downloaded once)';
-    case 'loading': return 'Loading the Whisper model (downloaded the first time it is used)';
+    case 'downloading': return `Getting the speech model (downloaded once)${share}`;
+    case 'loading': return 'Loading the speech model (downloaded the first time it is used)';
     case 'transcribing': return `Transcribing${share}`;
     case 'speakers': return `Working out who speaks${share}`;
     case 'saving': return 'Saving the transcript';

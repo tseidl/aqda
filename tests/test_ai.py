@@ -675,6 +675,137 @@ async def test_search_refuses_a_code_in_the_trash_or_of_another_project(
     assert "Trust: Kept definition\ntheme" in seen
 
 
+# Some models want certain words before a query and before a passage. They are sent to the
+# model but not shown to the researcher, and passages embedded without them are embedded anew.
+@pytest.mark.asyncio
+async def test_the_wording_a_model_asks_for_is_sent_but_not_shown(
+    tmp_path, use_data_dir, monkeypatch,
+):
+    project, _ = await _project_with_documents(tmp_path, use_data_dir, ["Some interview text."])
+    seen = []
+    monkeypatch.setattr(ai, "_ollama_embed", _recording_embed(seen))
+
+    async def search(model):
+        seen.clear()
+        return await ai.find_similar(ai.SimilarSearchRequest(
+            project_id=project["id"], query="theme", embedding_model=model,
+        ))
+
+    def stored():
+        conn = ai._sync_db()
+        rows = conn.execute("SELECT model, chunk_text FROM embedding_cache ORDER BY model").fetchall()
+        conn.close()
+        return [tuple(row) for row in rows]
+
+    bare = ["Some interview text.", "theme"]
+    with monkeypatch.context() as earlier:
+        earlier.setattr(ai, "_EMBEDDING_WORDING", {})
+        await search("embeddinggemma-2:270m")
+        assert seen == bare
+    found = await search("embeddinggemma-2:270m")
+    assert seen == [
+        "title: none | text: Some interview text.", "task: search result | query: theme",
+    ]
+    assert [hit["text"] for hit in found] == ["Some interview text."]
+    assert stored() == [("embeddinggemma-2:270m", "Some interview text.")]
+    await search("embeddinggemma-2:270m")
+    assert seen == ["task: search result | query: theme"]
+    await search("qwen3-embedding:4b")
+    assert seen[0] == "Some interview text." and seen[1].endswith("\nQuery:theme")
+    await search("nomic-embed-text")
+    assert seen == bare
+
+
+# The name of a model may be written in capitals (models from Hugging Face are).
+def test_the_wording_does_not_depend_on_capitals():
+    bare = ai._embedding_wording("nomic-embed-text")
+    qwen = ai._embedding_wording("qwen3-embedding:8b")
+    assert ai._embedding_wording("hf.co/Qwen/Qwen3-Embedding-8B-GGUF:Q8_0") == qwen != bare
+
+
+# What Ollama says about a refused request reaches the researcher, not an address.
+@pytest.mark.asyncio
+async def test_ollamas_own_words_are_passed_on(monkeypatch):
+    def refuse(request):
+        return httpx.Response(400, json={"error": "this model does not support embeddings"})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(refuse))
+    monkeypatch.setattr(ai, "_get_http_client", lambda: client)
+    with pytest.raises(RuntimeError, match="^this model does not support embeddings$"):
+        await ai._ollama_embed("text", "qwen3.5:9b", "http://localhost:11434")
+    assert ai._ollama_reason(500, "") == "HTTP status 500"
+    assert ai._ollama_reason(502, "Bad gateway") == "Bad gateway"
+
+
+# A long codebook goes without example passages before any code is left out. The answer says
+# so only if there were examples.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("coded", [True, False])
+async def test_examples_make_way_before_codes(tmp_path, use_data_dir, monkeypatch, coded):
+    passage = "What was said about the plant. " * 4
+    project, (doc,) = await _project_with_documents(tmp_path, use_data_dir, [passage])
+    for number in range(30):
+        code = await codes.create_code(codes.CodeCreate(
+            project_id=project["id"], name=f"Code {number}", description="What it means.",
+        ))
+        if coded:
+            await codings.create_coding(codings.CodingCreate(
+                document_id=doc["id"], code_id=code["id"], start_pos=0, end_pos=100,
+                selected_text=passage[:100],
+            ))
+
+    async def generate(prompt, *more, **options):
+        return '{"groups": [], "standalone": []}'
+
+    monkeypatch.setattr(ai, "_ollama_generate", generate)
+    results = []
+    for budget in range(100, 3000, 7):  # from no room at all to more than enough
+        monkeypatch.setattr(ai, "_prompt_budget", lambda *parts: budget)
+        try:
+            result = await ai.suggest_hierarchy(
+                ai.HierarchySuggestRequest(project_id=project["id"], llm_model="m")
+            )
+        except HTTPException:
+            continue
+        results.append((result["codes_included"], result["examples_included"]))
+    if coded:
+        assert (30, False) in results and results[-1] == (30, True)
+        assert all(number == 30 for number, examples in results if examples)
+    else:
+        assert (30, True) in results and all(examples for _, examples in results)
+
+
+# The Consistency Check says how similar a segment is to the OTHER segments of its code, on
+# average. The figure for a code does not depend on how many segments it has.
+@pytest.mark.asyncio
+async def test_a_segment_is_compared_with_the_others_of_its_code(
+    tmp_path, use_data_dir, monkeypatch,
+):
+    passages = ["fits a", "fits b", "fits c", "fits d", "odd one"]
+    project, (doc,) = await _project_with_documents(tmp_path, use_data_dir, [". ".join(passages)])
+    code = await codes.create_code(codes.CodeCreate(project_id=project["id"], name="Theme"))
+    text = ". ".join(passages)
+    for passage in passages:
+        start = text.index(passage)
+        await codings.create_coding(codings.CodingCreate(
+            document_id=doc["id"], code_id=code["id"], start_pos=start,
+            end_pos=start + len(passage), selected_text=passage,
+        ))
+    seen = []
+
+    async def embed(texts, model, ollama_url):
+        seen.extend(texts)
+        return [[0.0, 1.0] if text.endswith("odd one") else [1.0, 0.0] for text in texts]
+
+    monkeypatch.setattr(ai, "_ollama_embed", embed)
+    result = (await ai.consistency_check(ai.ConsistencyCheckRequest(
+        project_id=project["id"], embedding_model="embeddinggemma-2:270m",
+    )))["results"][0]
+    assert [(o["selected_text"], o["similarity"]) for o in result["outliers"]] == [("odd one", 0.0)]
+    assert result["avg_similarity"] == pytest.approx(0.6)  # 6 of the 10 pairs are alike
+    assert seen[0] == "title: none | text: fits a"  # the wording of this model, see above
+
+
 # A document excluded or deleted while a Code Suggest run is under way must not come back
 # as a suggestion: Apply would code a document the researcher took out.
 @pytest.mark.asyncio
@@ -716,6 +847,57 @@ async def test_suggestions_skip_a_document_taken_out_during_the_run(
         project_id=project["id"], code_id=code["id"], embedding_model="m",
     ))
     assert [s["document_name"] for s in suggestions] == ["doc-0.txt"]
+
+
+# The passages that describe a code to Code Suggest come from all of its hand codings, not
+# just the first ones, each once, and never from a document excluded from AI.
+@pytest.mark.asyncio
+async def test_suggestions_draw_on_all_coded_passages(tmp_path, use_data_dir, monkeypatch):
+    texts = [" ".join(f"Passage {doc}-{n:02}." for n in range(40)) for doc in "ab"]
+    project, docs = await _project_with_documents(tmp_path, use_data_dir, texts)
+    code = await codes.create_code(codes.CodeCreate(project_id=project["id"], name="Theme"))
+    for doc, text in zip(docs, texts):
+        for start in range(0, len(text), 14):
+            await codings.create_coding(codings.CodingCreate(
+                document_id=doc["id"], code_id=code["id"], start_pos=start, end_pos=start + 13,
+                selected_text=text[start:start + 13],
+            ))
+    # A second person coded the first passage too.
+    conn = ai._sync_db()
+    conn.execute(
+        "INSERT INTO coding (document_id, code_id, start_pos, end_pos, selected_text, coder) "
+        "VALUES (?, ?, 0, 13, ?, 'Ben')", (docs[0]["id"], code["id"], texts[0][:13]),
+    )
+    conn.commit()
+    conn.close()
+    asked = []
+
+    async def embed(text, model, ollama_url):
+        if isinstance(text, str):
+            asked.append(text)
+            return [1.0, 0.0]
+        return [[1.0, 0.0] for _ in text]
+
+    monkeypatch.setattr(ai, "_ollama_embed", embed)
+    request = ai.AutoCodeRequest(
+        project_id=project["id"], code_id=code["id"], embedding_model="m",
+    )
+    await ai.suggest_codings(request)
+    examples = [line[2:] for line in asked[0].splitlines() if line.startswith("- ")]
+    assert len(examples) == len(set(examples)) == ai.SUGGEST_EXAMPLES
+    # From the beginning to the end of both documents.
+    assert {e[8] for e in examples} == {"a", "b"}
+    numbers = sorted(int(e[10:12]) for e in examples)
+    assert numbers[0] < 10 and numbers[-1] >= 30
+    # A model may read only the beginning of the text: not only the first document's then.
+    assert {e[8] for e in examples[:4]} == {"a", "b"}
+
+    await documents.set_ai_exclusions(documents.AiExclusionUpdate(
+        project_id=project["id"], excluded_ids=[docs[1]["id"]],
+        listed_ids=[doc["id"] for doc in docs],
+    ))
+    await ai.suggest_codings(request)
+    assert "Passage a-" in asked[1] and "Passage b-" not in asked[1]
 
 
 # One embedding request covers several short documents. When one of them is deleted while

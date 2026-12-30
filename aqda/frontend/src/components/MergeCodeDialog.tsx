@@ -136,20 +136,21 @@ export function MergeCodeDialog({ projectId, source, codes, selectedCodeId, onSe
   const [target, setTarget] = useState<Code | null>(null);
   const [result, setResult] = useState<CodeMergeResult | null>(null);
 
-  // Every active code except this one and the codes below it, with its parents' names.
+  // Every active code except this one and the codes below it, with its parents' names, in
+  // the order of the Codes tab.
   const candidates = useMemo(() => {
     const byId = new Map(codes.map((code) => [code.id, code]));
     const excluded = subtreeIds(codes, source.id);
     return codes
       .filter((code) => !excluded.has(code.id))
-      .map((code) => ({ code, parents: parentPath(byId, code) }))
-      .sort((a, b) => [...a.parents, a.code.name].join('\u0000').localeCompare([...b.parents, b.code.name].join('\u0000')));
+      .map((code) => ({ code, parents: parentPath(byId, code) }));
   }, [codes, source.id]);
   const needle = filter.trim().toLowerCase();
   const shown = candidates.filter(({ code, parents }) =>
     !needle || [...parents, code.name].join(' ').toLowerCase().includes(needle));
 
   const mergeMut = useMutation({
+    meta: { showsOwnError: true },
     mutationFn: () => codesApi.merge(source.id, target!.id),
     onSuccess: (merged) => {
       setResult(merged);

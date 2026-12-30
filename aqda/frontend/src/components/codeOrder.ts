@@ -7,11 +7,14 @@ export type CodeSort = 'manual' | 'name';
 // and numbers in names count as numbers ("Code 2" before "Code 10").
 const nameCollator = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
 
+/** Compare two names (of codes, documents, variables and their values) for sorting. */
+export const compareNames = (a: string, b: string): number => nameCollator.compare(a, b);
+
 /** Compare two codes that share a parent, in the order they are displayed. */
 export function compareSiblings(a: Code, b: Code, sort: CodeSort): number {
   return (
     (sort === 'manual' ? a.sort_order - b.sort_order : 0)
-    || nameCollator.compare(a.name, b.name)
+    || compareNames(a.name, b.name)
     || a.id - b.id
   );
 }

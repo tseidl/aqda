@@ -6,14 +6,13 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
-/* Code highlight marks — inline colored backgrounds for codings */
-mark[data-color] {
-  border-radius: 2px;
-  padding: 1px 0;
+/* A coded passage; its lines and background are drawn by codingLines.ts. */
+mark.coded-passage {
+  color: inherit;
   cursor: pointer;
   transition: filter 0.15s;
 }
-mark[data-color]:hover {
+mark.coded-passage:hover {
   filter: brightness(0.9);
 }
 
@@ -26,21 +25,21 @@ mark[data-color]:hover {
   cursor: pointer;
 }
 
-/* AI search highlight — pulse then settle */
 /* The passage whose coding popup is open (DocumentViewer). */
 ::highlight(aqda-pending-passage) {
   background-color: rgba(99, 102, 241, 0.28);
 }
-.ai-search-highlight {
-  animation: ai-highlight-pulse 2s ease-in-out;
-  border-radius: 2px;
-  padding: 1px 0;
+/* A passage the researcher was taken to, or a match of the search in the text. Yellow, as
+   grey marks coded passages. It pulses, then settles; `!important` puts it before the
+   background of a coded passage. */
+mark.found-passage {
+  color: inherit;
+  background-color: rgba(250, 204, 21, 0.45) !important;
+  animation: found-passage-pulse 2s ease-in-out;
 }
-@keyframes ai-highlight-pulse {
-  0% { background-color: rgba(120, 120, 120, 0.4); }
-  30% { background-color: rgba(120, 120, 120, 0.15); }
-  60% { background-color: rgba(120, 120, 120, 0.35); }
-  100% { background-color: rgba(120, 120, 120, 0.2); }
+@keyframes found-passage-pulse {
+  0%, 60% { opacity: 1; }
+  30% { opacity: 0.55; }
 }
 
 /* Scrollbar styling */
@@ -66,4 +65,9 @@ mark[data-color]:hover {
 @keyframes aqda-working {
   0% { transform: translateX(-100%); }
   100% { transform: translateX(300%); }
+}
+
+/* The messages at the bottom of the window make room for the bar that saves the settings. */
+body:has([data-save-bar]) .aqda-notices {
+  bottom: 5.5rem;
 }

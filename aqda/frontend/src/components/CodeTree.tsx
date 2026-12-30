@@ -8,7 +8,10 @@ import { buildMentionCandidates, type MentionCandidate } from './mentions';
 import { AnswerTiming, GenerationProgress } from './GenerationProgress';
 import { CodingFieldsDialog } from './CodingFieldsDialog';
 import { MergeCodeDialog } from './MergeCodeDialog';
+import { PanelActions } from './Panel';
 import { compareSiblings, filterCodes, type CodeSort } from './codeOrder';
+import { readableError } from './codingFields';
+import { showNotice } from './notices';
 
 interface Props {
   projectId: number;
@@ -20,6 +23,8 @@ interface Props {
   selectedCodeId: number | null;
   onSelectCode: (id: number | null) => void;
   onJumpToMention: (c: MentionCandidate) => void;
+  /** Opens the Segments panel with the passages of one code. */
+  onShowSegments: (codeId: number) => void;
 }
 
 const COLOR_SCHEMES: Record<string, string[]> = {
@@ -47,6 +52,43 @@ function buildTree(codes: Code[]): Code[] {
     }
   }
   return roots;
+}
+
+// Scroll a list while something is dragged near (or past) its upper or lower edge, faster the
+// closer the pointer is to the edge. Not every browser does this by itself: Safari does not.
+const SCROLL_ZONE = 56; // pixels from the edge, in a short list a third of its height
+const SCROLL_STEP = 16; // most pixels per step (60 steps a second)
+
+function useScrollWhileDragging(dragging: boolean) {
+  const listRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!dragging) return;
+    let pointer: { x: number; y: number; at: number } | null = null;
+    // Browsers repeat "dragover" while the pointer rests, so an old position means that the
+    // pointer has left the window.
+    const follow = (e: globalThis.DragEvent) => {
+      pointer = { x: e.clientX, y: e.clientY, at: Date.now() };
+    };
+    const step = () => {
+      const list = listRef.current;
+      if (!list || !pointer || Date.now() - pointer.at > 700) return;
+      const box = list.getBoundingClientRect();
+      if (pointer.x < box.left || pointer.x > box.right) return;
+      const zone = Math.min(SCROLL_ZONE, box.height / 3);
+      const nearTop = box.top + zone - pointer.y;
+      const nearBottom = pointer.y - (box.bottom - zone);
+      const depth = Math.min(1, Math.max(nearTop, nearBottom) / zone);
+      if (depth <= 0) return;
+      list.scrollTop += (nearTop > nearBottom ? -1 : 1) * Math.ceil(depth * SCROLL_STEP);
+    };
+    window.addEventListener('dragover', follow, true);
+    const timer = window.setInterval(step, 1000 / 60);
+    return () => {
+      window.removeEventListener('dragover', follow, true);
+      window.clearInterval(timer);
+    };
+  }, [dragging]);
+  return listRef;
 }
 
 type DropPos = 'before' | 'after' | 'inside';
@@ -140,7 +182,7 @@ function CodeNode({
         deleteMut.mutate();
       }
     } catch (error) {
-      alert(error instanceof Error ? error.message : 'Could not inspect this code.');
+      alert(readableError(error));
     }
   };
 
@@ -156,6 +198,7 @@ function CodeNode({
         draggable={!editing}
         onDragStart={(e) => {
           e.dataTransfer.effectAllowed = 'move';
+          e.dataTransfer.setData('application/x-aqda-code', String(code.id));  // Firefox wants some
           dnd.onDragStart(code.id);
         }}
         onDragOver={(e) => {
@@ -253,7 +296,7 @@ function CodeNode({
             }}
           />
         ) : (
-          <span className={`flex-1 text-sm truncate ${matches && !matches.has(code.id) ? 'text-gray-400' : 'text-gray-700'}`}>{code.name}</span>
+          <span className={`flex-1 text-sm truncate ${matches && !matches.has(code.id) ? 'text-gray-400' : 'text-gray-700'}`} title={code.name}>{code.name}</span>
         )}
 
         <span className="text-xs text-gray-400">{code.coding_count || ''}</span>
@@ -307,9 +350,10 @@ function CodeNode({
 }
 
 /** Inline editor for a code's description/definition. */
-function CodeDescriptionEditor({ code, projectId, codes, memos, onJumpToMention }: {
+function CodeDescriptionEditor({ code, projectId, codes, memos, onJumpToMention, onShowSegments }: {
   code: Code; projectId: number; codes: Code[]; memos: Memo[];
   onJumpToMention: (c: MentionCandidate) => void;
+  onShowSegments: () => void;
 }) {
   const queryClient = useQueryClient();
   const [desc, setDesc] = useState(code.description);
@@ -326,6 +370,22 @@ function CodeDescriptionEditor({ code, projectId, codes, memos, onJumpToMention 
   const confirmedRef = useRef(code.description);
   const pendingRef = useRef<string | null>(null);
 
+  // A text that was refused or could not be saved. It is on screen as long as this editor is;
+  // when the researcher goes on to something else, a message takes it over.
+  const unsavedRef = useRef<{ text: string; reason: string } | null>(null);
+  const mounted = useRef(true);
+  const codeName = useRef(code.name);
+  useEffect(() => { codeName.current = code.name; }, [code.name]);
+  const tellUnsaved = useCallback(() => {
+    if (!unsavedRef.current) return;
+    const { text, reason } = unsavedRef.current;
+    unsavedRef.current = null;
+    showNotice({
+      failed: true,
+      text: `The definition of “${codeName.current}” was not saved. ${reason}\n\nYour text: ${text || '(empty)'}`,
+    });
+  }, []);
+
   // Set when a save was refused because the definition was changed somewhere else in the
   // meantime (another window, a collaborator's version). The researcher's text stays in
   // the box, the other text is shown beside it, and they choose.
@@ -338,6 +398,7 @@ function CodeDescriptionEditor({ code, projectId, codes, memos, onJumpToMention 
         description,
         base_description: overwrite ? code.description : confirmedRef.current,
       }),
+    onMutate: () => { unsavedRef.current = null; },
     onSuccess: (_, { description: value }) => {
       confirmedRef.current = value;
       if (pendingRef.current === value) pendingRef.current = null;
@@ -345,7 +406,9 @@ function CodeDescriptionEditor({ code, projectId, codes, memos, onJumpToMention 
       setChangedElsewhere(false);
       queryClient.invalidateQueries({ queryKey: ['codes', projectId] });
     },
-    onError: (error) => {
+    onError: (error, { description }) => {
+      unsavedRef.current = { text: description, reason: readableError(error) };
+      if (!mounted.current) tellUnsaved();
       if (error instanceof Error && error.message.startsWith('409')) {
         setChangedElsewhere(true);
         queryClient.invalidateQueries({ queryKey: ['codes', projectId] });
@@ -357,6 +420,7 @@ function CodeDescriptionEditor({ code, projectId, codes, memos, onJumpToMention 
   const takeTheirs = () => {
     confirmedRef.current = code.description;
     pendingRef.current = null;
+    unsavedRef.current = null;
     setDesc(code.description);
     setChangedElsewhere(false);
   };
@@ -392,7 +456,14 @@ function CodeDescriptionEditor({ code, projectId, codes, memos, onJumpToMention 
     saveTimer.current = undefined;
     if (pendingRef.current !== null) saveDescription({ description: pendingRef.current });
   }, [saveDescription]);
-  useEffect(() => flushSave, [flushSave]);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      if (saveTimer.current === undefined) tellUnsaved();
+      else flushSave();
+    };
+  }, [flushSave, tellUnsaved]);
   // "Close AQDA" sends a definition that still waits and learns whether it was saved.
   const { mutateAsync: saveDescriptionNow } = updateMut;
   useSaveBeforeClosing(() => {
@@ -412,7 +483,7 @@ function CodeDescriptionEditor({ code, projectId, codes, memos, onJumpToMention 
       setSummarySegments({ used: result.segment_count, total: result.total_segments });
       setSummaryTiming(result.timing);
     } catch (error) {
-      const detail = error instanceof Error ? error.message.replace(/^\d{3}:\s*/, '') : '';
+      const detail = readableError(error);
       setSummaryText(`Could not generate summary. ${detail || 'Make sure Ollama is running and an LLM model is selected in Settings.'}`);
       setSummarySegments({ used: 0, total: 0 });
       setSummaryTiming(undefined);
@@ -431,13 +502,20 @@ function CodeDescriptionEditor({ code, projectId, codes, memos, onJumpToMention 
 
   return (
     <div className={`border-t border-gray-200 bg-gray-50 p-3 shrink-0 overflow-auto ${summaryText && !summaryLoading ? 'max-h-[75%]' : 'max-h-[50%]'}`}>
-      <div className="flex items-center gap-2 mb-1.5">
+      <div className="flex items-start gap-2 mb-1.5">
         <span
-          className="w-3 h-3 rounded-sm shrink-0"
+          className="w-3 h-3 mt-1 rounded-sm shrink-0"
           style={{ backgroundColor: code.color }}
         />
-        <span className="text-sm font-medium text-gray-700 truncate">{code.name}</span>
-        <span className="text-xs text-gray-400 ml-auto">{code.coding_count ?? 0} segments</span>
+        <span className="text-sm font-medium text-gray-700 min-w-0 break-words">{code.name}</span>
+        <button
+          onClick={onShowSegments}
+          disabled={!code.coding_count}
+          className="ml-auto mt-0.5 shrink-0 text-xs text-indigo-600 hover:underline disabled:text-gray-400 disabled:no-underline"
+          title="Show these segments"
+        >
+          {code.coding_count ?? 0} segment{code.coding_count === 1 ? '' : 's'}
+        </button>
       </div>
       <label className="block text-xs font-medium text-gray-500 mb-1">Definition / Description</label>
       {editing ? (
@@ -491,18 +569,18 @@ function CodeDescriptionEditor({ code, projectId, codes, memos, onJumpToMention 
           </div>
         </div>
       )}
-      <div className="flex items-center justify-between mt-1">
+      <div className="flex items-start justify-between gap-2 mt-1">
         <p className="text-xs text-gray-400">
           {updateMut.isPending
             ? 'Saving...'
             : saveFailed
               ? 'Could not save; it will be retried with your next edit'
-              : 'Auto-saves as you type'}
+              : 'Saved as you type'}
         </p>
         <button
           onClick={handleSummarize}
           disabled={summaryLoading || (code.coding_count ?? 0) === 0}
-          className="text-xs text-purple-600 hover:text-purple-700 flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed"
+          className="text-xs text-purple-600 hover:text-purple-700 flex items-center gap-1 shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
           title={((code.coding_count ?? 0) === 0) ? 'Code some passages first' : 'Generate AI summary of all coded passages'}
         >
           <Sparkles size={11} />
@@ -562,7 +640,7 @@ function CodeTrash({ projectId }: { projectId: number }) {
       queryClient.invalidateQueries({ queryKey: ['codes-trash', projectId] });
       queryClient.invalidateQueries({ queryKey: ['codings'] });
     },
-    onError: (error: Error) => alert(error.message),
+    onError: (error) => alert(readableError(error)),
   });
 
   // "2 child codes · 14 coded segments · was under Emotions"
@@ -612,7 +690,7 @@ function CodeTrash({ projectId }: { projectId: number }) {
   );
 }
 
-export function CodeTree({ projectId, codes, codeSort, onCodeSortChange, memos, selectedCodeId, onSelectCode, onJumpToMention }: Props) {
+export function CodeTree({ projectId, codes, codeSort, onCodeSortChange, memos, selectedCodeId, onSelectCode, onJumpToMention, onShowSegments }: Props) {
   const [showNew, setShowNew] = useState(false);
   const [newName, setNewName] = useState('');
   const [newDesc, setNewDesc] = useState('');
@@ -653,7 +731,7 @@ export function CodeTree({ projectId, codes, codeSort, onCodeSortChange, memos, 
     },
     onError: (error: Error) => {
       creatingCode.current = false;
-      alert(`The code could not be created. ${error.message.replace(/^\d{3}:\s*/, '')}`);
+      alert(`The code could not be created. ${readableError(error)}`);
     },
   });
 
@@ -670,6 +748,7 @@ export function CodeTree({ projectId, codes, codeSort, onCodeSortChange, memos, 
   // --- Drag-and-drop reorganization ---
   const [draggingId, setDraggingId] = useState<number | null>(null);
   const [dropTarget, setDropTarget] = useState<{ id: number; pos: DropPos } | null>(null);
+  const listRef = useScrollWhileDragging(draggingId != null);
 
   const handleMove = async (draggedId: number, targetId: number | null, pos: DropPos) => {
     const dragged = codes.find((c) => c.id === draggedId);
@@ -723,7 +802,7 @@ export function CodeTree({ projectId, codes, codeSort, onCodeSortChange, memos, 
       try {
         await Promise.all(updates);
       } catch (error) {
-        alert(error instanceof Error ? error.message.replace(/^\d{3}:\s*/, '') : 'Could not move the code.');
+        alert(readableError(error));
       } finally {
         queryClient.invalidateQueries({ queryKey: ['codes', projectId] });
       }
@@ -749,6 +828,7 @@ export function CodeTree({ projectId, codes, codeSort, onCodeSortChange, memos, 
   return (
     <div className="flex flex-col h-full">
       <div
+        ref={listRef}
         className="flex-1 overflow-auto py-2"
         onDragOver={(e) => {
           if (draggingId != null) e.preventDefault();
@@ -762,9 +842,7 @@ export function CodeTree({ projectId, codes, codeSort, onCodeSortChange, memos, 
           setDropTarget(null);
         }}
       >
-        <div className="px-3 mb-2 flex items-center justify-between">
-          <span className="text-xs font-medium text-gray-500 uppercase tracking-wide">Codes</span>
-          <div className="flex items-center gap-0.5">
+        <PanelActions>
             <button
               onClick={() => setShowFields(true)}
               className="flex items-center gap-1 px-1.5 py-1 text-xs text-gray-400 hover:text-indigo-600 rounded hover:bg-gray-100"
@@ -787,10 +865,9 @@ export function CodeTree({ projectId, codes, codeSort, onCodeSortChange, memos, 
               className="p-1 text-gray-400 hover:text-indigo-600 rounded hover:bg-gray-100"
               title="New code"
             >
-              <Plus size={14} />
+              <Plus size={16} />
             </button>
-          </div>
-        </div>
+        </PanelActions>
         {(codes.length > 0 || filtering) && (
           <div className="relative mx-2 mb-2">
             <Search size={12} className="absolute left-2 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none" />
@@ -900,6 +977,7 @@ export function CodeTree({ projectId, codes, codeSort, onCodeSortChange, memos, 
           codes={codes}
           memos={memos}
           onJumpToMention={onJumpToMention}
+          onShowSegments={() => onShowSegments(selectedCode.id)}
         />
       )}
     </div>

@@ -1,15 +1,37 @@
 import { useState, useEffect, useRef } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Link } from 'react-router-dom';
+import { Link, useLocation } from 'react-router-dom';
 import { ArrowLeft, RefreshCw, Check, FolderOpen, Power, AlertTriangle, Trash2 } from 'lucide-react';
 import { settings as settingsApi, shared } from '../api';
 import { CloseAqdaButton } from '../components/CloseAqdaButton';
-import { WhisperInstallNote, WhisperModelSelect } from '../components/WhisperModelSelect';
-import { someModelsNeedUpdate } from '../components/whisperModels';
+import { useSaveBeforeClosing } from '../components/saveBeforeClosing';
+import { SpeechModelSelect, TranscriptionInstallNote } from '../components/SpeechModelSelect';
+import { INSTALL_EXTENSION, someModelsNeedUpdate, speechModelHint } from '../components/speechModels';
+import { PassageBackgroundChoice } from '../components/PassageBackgroundChoice';
+import { readableError } from '../components/codingFields';
+import { showNotice } from '../components/notices';
+
+// What applies as long as nobody has chosen; AQDA stores these three only once they are.
+const UNTIL_CHOSEN = { think_mode: 'off', color_scheme: 'Default', passage_background: 'code' };
+
+// The models Ollama has, and the chosen one also when Ollama does not have it any more.
+function ModelOptions({ models, chosen }: { models: string[]; chosen: string | undefined }) {
+  const missing = chosen && !models.includes(chosen) && !models.includes(`${chosen}:latest`);
+  return (
+    <>
+      <option value="">Select a model...</option>
+      {chosen && !models.includes(chosen) && (
+        <option value={chosen}>{chosen}{missing ? ' — no longer in Ollama' : ''}</option>
+      )}
+      {models.map((m) => <option key={m} value={m}>{m}</option>)}
+    </>
+  );
+}
 
 export function SettingsPage() {
   const queryClient = useQueryClient();
-  const [form, setForm] = useState<Record<string, string>>({});
+  // The arrow leads back to the project the settings were opened from.
+  const cameFrom: string = useLocation().state?.from ?? '/';
   const [saved, setSaved] = useState(false);
   const [saveError, setSaveError] = useState<Record<string, string> | null>(null);
   const [starting, setStarting] = useState(false);
@@ -19,16 +41,22 @@ export function SettingsPage() {
     queryKey: ['settings'],
     queryFn: settingsApi.get,
   });
+  // What was changed on this page and is not saved yet. Everything else shows what is stored
+  // and is not sent on saving, so that a change made in another window stays.
+  const [edits, setEdits] = useState<Record<string, string>>({});
+  const stored: Record<string, string> = { ...UNTIL_CHOSEN, ...currentSettings };
+  const form: Record<string, string> = { ...stored, ...edits };
+  const unsaved = Object.entries(edits).some(([key, value]) => value !== (stored[key] ?? ''));
 
   const { data: dataDirInfo } = useQuery({
     queryKey: ['data-dir'],
     queryFn: settingsApi.dataDir,
   });
 
-  // Whether audio transcription is installed and which Whisper models it can use.
-  const { data: whisper } = useQuery({
-    queryKey: ['whisper-models'],
-    queryFn: settingsApi.whisper,
+  // Whether audio transcription is installed and which speech models it can use.
+  const { data: transcription } = useQuery({
+    queryKey: ['speech-models'],
+    queryFn: settingsApi.speechModels,
   });
 
   const { data: sharedStatus, refetch: refetchShared } = useQuery({
@@ -47,6 +75,7 @@ export function SettingsPage() {
   }, [sharedStatus?.root]);
 
   const chooseSharedMut = useMutation({
+    meta: { showsOwnError: true },
     mutationFn: shared.chooseFolder,
     onSuccess: (result) => {
       setSharedPath(result.path);
@@ -55,6 +84,7 @@ export function SettingsPage() {
   });
 
   const setSharedMut = useMutation({
+    meta: { showsOwnError: true },
     mutationFn: () => shared.setFolder(sharedPath),
     onSuccess: (result) => {
       setSharedPath(result.path);
@@ -63,6 +93,7 @@ export function SettingsPage() {
   });
 
   const removeSharedMut = useMutation({
+    meta: { showsOwnError: true },
     mutationFn: shared.removeFolder,
     onSuccess: (_, path) => {
       if (sharedPath === path) setSharedPath('');
@@ -70,24 +101,27 @@ export function SettingsPage() {
     },
   });
 
+  // The three report a failure in the same place: only what was tried last.
+  const sharedError = [chooseSharedMut, setSharedMut, removeSharedMut]
+    .map(({ submittedAt, error }) => ({ submittedAt, error }))
+    .reduce((last, next) => (next.submittedAt > last.submittedAt ? next : last)).error;
+
   const { data: ollamaStatus, refetch: refreshModels } = useQuery({
     queryKey: ['ollama-models'],
     queryFn: settingsApi.ollamaModels,
     retry: false,
   });
 
-  useEffect(() => {
-    if (currentSettings) setForm(currentSettings);
-  }, [currentSettings]);
-
   const saveMut = useMutation({
-    mutationFn: () =>
-      settingsApi.update(
-        Object.entries(form).map(([key, value]) => ({ key, value }))
-      ),
-    onSuccess: () => {
+    mutationFn: (changed: Record<string, string>) =>
+      settingsApi.update(Object.entries(changed).map(([key, value]) => ({ key, value }))),
+    onSuccess: (stored, changed) => {
       // The coder name and model choices are read elsewhere from this query.
-      queryClient.invalidateQueries({ queryKey: ['settings'] });
+      queryClient.setQueryData(['settings'], stored);
+      // What was typed while the request was under way is still to be saved.
+      setEdits((now) => Object.fromEntries(
+        Object.entries(now).filter(([key, value]) => value !== changed[key]),
+      ));
       setSaved(true);
       setSaveError(null);
       setTimeout(() => setSaved(false), 2000);
@@ -103,21 +137,34 @@ export function SettingsPage() {
       } catch {
         // not a per-field validation response
       }
-      setSaveError({ error: msg });
+      setSaveError({ error: readableError(err) });
     },
   });
+
+  // "Close AQDA" saves what was changed here, as it saves a memo that is still being written.
+  useSaveBeforeClosing(() => !unsaved || saveMut.mutateAsync(edits).then(() => true, () => false));
 
   const handleStartOllama = async () => {
     setStarting(true);
     try {
       await settingsApi.ollamaStart();
       setTimeout(() => refreshModels(), 2000);
-    } catch { /* ignore */ }
-    finally { setStarting(false); }
+    } catch (error) {
+      showNotice({ failed: true, text: `Ollama was not started. ${readableError(error)}` });
+    } finally {
+      setStarting(false);
+    }
   };
 
   const update = (key: string, value: string) => {
-    setForm((f) => ({ ...f, [key]: value }));
+    setEdits((now) => {
+      const next = { ...now, [key]: value };
+      // Changed back is not changed: it must not replace what another window saved since.
+      if (value === stored[key]) delete next[key];
+      return next;
+    });
+    // What was wrong with the values as they were sent last says nothing about these.
+    setSaveError(null);
   };
 
   const selectedSharedRoot = sharedStatus?.roots.find(
@@ -137,7 +184,14 @@ export function SettingsPage() {
     <div className="min-h-screen bg-gray-50">
       <header className="bg-white border-b border-gray-200">
         <div className="max-w-3xl mx-auto px-6 py-4 flex items-center gap-3">
-          <Link to="/" className="p-1.5 text-gray-500 hover:text-gray-700 rounded hover:bg-gray-100">
+          <Link
+            to={cameFrom}
+            onClick={(e) => {
+              if (unsaved && !confirm('Leave without saving the settings you changed?')) e.preventDefault();
+            }}
+            className="p-1.5 text-gray-500 hover:text-gray-700 rounded hover:bg-gray-100"
+            title={cameFrom === '/' ? 'Back to the projects' : 'Back to the project'}
+          >
             <ArrowLeft size={18} />
           </Link>
           <h1 className="text-xl font-semibold text-gray-900 flex-1">Settings</h1>
@@ -145,7 +199,7 @@ export function SettingsPage() {
         </div>
       </header>
 
-      <main className="max-w-3xl mx-auto px-6 py-8 space-y-8">
+      <main className="max-w-3xl mx-auto px-6 pt-8 pb-24 space-y-8">
         {/* Coder Identity */}
         <section>
           <h2 className="text-lg font-medium text-gray-800 mb-4">Coder Identity</h2>
@@ -158,8 +212,9 @@ export function SettingsPage() {
               placeholder="e.g., Cate B."
             />
             <p className="text-xs text-gray-400 mt-1">
-              Recorded as the coder in REFI-QDA (.qdpx) exports, so tools like NVivo and MAXQDA
-              attribute the coding to you. Leave blank to use “AQDA User”.
+              Recorded with every passage you code from now on. Colleagues see it in a shared project, and
+              exports carry it, so that tools like NVivo and MAXQDA know who coded. Without a name, exports
+              say “AQDA User”.
             </p>
           </div>
         </section>
@@ -231,12 +286,8 @@ export function SettingsPage() {
                   {selectedSharedRoot ? 'Saved' : 'Add folder'}
                 </button>
               </div>
-              {(chooseSharedMut.error || setSharedMut.error || removeSharedMut.error) && (
-                <p className="text-xs text-red-600 mt-1">
-                  {(chooseSharedMut.error as Error | null)?.message
-                    ?? (setSharedMut.error as Error | null)?.message
-                    ?? (removeSharedMut.error as Error | null)?.message}
-                </p>
+              {sharedError && (
+                <p className="text-xs text-red-600 mt-1">{readableError(sharedError)}</p>
               )}
             </div>
             {selectedSharedRoot && (
@@ -323,11 +374,11 @@ export function SettingsPage() {
                 className="w-32 px-3 py-2 border border-gray-300 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
               />
               <p className="text-xs text-gray-400 mt-1">
-                Each time a collaborator's version replaces your local data, AQDA first saves a full copy of the database. Only the newest copies are kept; each is as large as the whole database. Saved with the settings below.
+                Before a collaborator’s work is added to a project, AQDA saves a full copy of its database. Only the newest copies are kept; each is as large as the whole database.
               </p>
             </div>
             <p className="text-xs text-gray-500">
-              You do not need a Save button. Closing AQDA with the Close AQDA button or pressing Ctrl+C once performs a final sync. If the computer stops unexpectedly, the hidden local copy is recovered and synced next time.
+              Shared projects are synced by themselves, and once more when you close AQDA. If the computer stops unexpectedly, your work is still on this computer and is synced the next time AQDA runs.
             </p>
           </div>
         </section>
@@ -346,7 +397,7 @@ export function SettingsPage() {
               <ol className="list-decimal ml-5 space-y-1 text-xs text-gray-500">
                 <li>Install Ollama from <a href="https://ollama.com/download" target="_blank" rel="noopener noreferrer" className="text-indigo-600 underline">ollama.com/download</a></li>
                 <li>Ollama runs as a background service automatically after installation</li>
-                <li>Pull models you need, e.g.: <code className="bg-white px-1 rounded">ollama pull qwen3.5:9b</code> (LLM) and <code className="bg-white px-1 rounded">ollama pull nomic-embed-text</code> (embeddings)</li>
+                <li>Pull models you need, e.g.: <code className="bg-white px-1 rounded">ollama pull qwen3.5:9b</code> (LLM) and <code className="bg-white px-1 rounded">ollama pull embeddinggemma-2:270m</code> (embeddings)</li>
                 <li>Select your models below and save</li>
               </ol>
               <p className="text-xs text-gray-400">
@@ -414,10 +465,7 @@ export function SettingsPage() {
                   onChange={(e) => update('llm_model', e.target.value)}
                   className="w-full px-3 py-2 border border-gray-300 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 >
-                  <option value="">Select a model...</option>
-                  {ollamaStatus.models.map((m) => (
-                    <option key={m} value={m}>{m}</option>
-                  ))}
+                  <ModelOptions models={ollamaStatus.models} chosen={form.llm_model} />
                 </select>
               ) : (
                 <input
@@ -438,25 +486,25 @@ export function SettingsPage() {
                   onChange={(e) => update('embedding_model', e.target.value)}
                   className="w-full px-3 py-2 border border-gray-300 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 >
-                  <option value="">Select a model...</option>
-                  {ollamaStatus.models.map((m) => (
-                    <option key={m} value={m}>{m}</option>
-                  ))}
+                  <ModelOptions models={ollamaStatus.models} chosen={form.embedding_model} />
                 </select>
               ) : (
                 <input
                   value={form.embedding_model ?? ''}
                   onChange={(e) => update('embedding_model', e.target.value)}
                   className="w-full px-3 py-2 border border-gray-300 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                  placeholder="e.g., nomic-embed-text"
+                  placeholder="e.g., embeddinggemma-2:270m"
                 />
               )}
+              <p className="text-xs text-gray-400 mt-1">
+                embeddinggemma-2:270m is fast and runs on any laptop. qwen3-embedding:8b finds more in texts that are not in English, but takes much longer and needs a computer with 32 GB of memory or more.
+              </p>
             </div>
             <div>
               <label className="flex items-center gap-3 cursor-pointer">
                 <input
                   type="checkbox"
-                  checked={(form.think_mode ?? 'off') === 'on'}
+                  checked={form.think_mode === 'on'}
                   onChange={(e) => update('think_mode', e.target.checked ? 'on' : 'off')}
                   className="w-4 h-4 rounded border-gray-300 text-indigo-600 focus:ring-indigo-500"
                 />
@@ -519,26 +567,40 @@ export function SettingsPage() {
         <section>
           <h2 className="text-lg font-medium text-gray-800 mb-4">Audio Transcription</h2>
           <div className="bg-white rounded-lg border border-gray-200 p-4 space-y-3">
-            {whisper && !whisper.installed && <WhisperInstallNote className="text-sm text-amber-700" />}
+            {transcription && !transcription.installed && <TranscriptionInstallNote className="text-sm text-amber-700" />}
             <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">Whisper model</label>
-              <WhisperModelSelect
-                value={form.whisper_model ?? 'base'}
+              <label className="block text-sm font-medium text-gray-700 mb-1">Speech model</label>
+              <SpeechModelSelect
+                value={form.whisper_model ?? ''}
                 onChange={(model) => update('whisper_model', model)}
-                status={whisper}
+                status={transcription}
                 className="w-full px-3 py-2 border border-gray-300 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
               />
             </div>
             <p className="text-xs text-gray-400">
-              Audio is transcribed on this computer. Larger models make fewer mistakes, especially in languages other than English, but take longer and need more memory. A model is downloaded once, the first time it is used; after that, transcription works without an internet connection. Models marked “on this computer” are already downloaded. The choice applies to recordings you transcribe from now on; existing transcripts stay as they are. The same choice is offered next to the Transcribe button of a recording.
+              Audio is transcribed on this computer. {speechModelHint(form.whisper_model ?? '')} A model is downloaded once, the first time it is used; after that, transcription works without an internet connection. Models marked “on this computer” are already downloaded. The choice applies to recordings you transcribe from now on; existing transcripts stay as they are. The same choice is offered next to the Transcribe button of a recording.
             </p>
-            {someModelsNeedUpdate(whisper) && (
+            {someModelsNeedUpdate(transcription) && (
               <p className="text-xs text-amber-700">
-                The installed transcription extension is too old for some models. To update it, run{' '}
-                <code className="bg-amber-50 px-1 py-0.5 rounded">pipx runpip aqda install --upgrade faster-whisper "av&lt;19"</code>{' '}
-                in a terminal and start AQDA again.
+                The installed transcription extension is too old for some models. To update it, close AQDA, run{' '}
+                <code className="bg-amber-50 px-1 py-0.5 rounded">{INSTALL_EXTENSION}</code>{' '}
+                in a terminal and start AQDA again. On Windows with an ARM processor, only the Whisper models work.
               </p>
             )}
+          </div>
+        </section>
+
+        {/* Coded passages */}
+        <section>
+          <h2 className="text-lg font-medium text-gray-800 mb-4">Coded Passages</h2>
+          <div className="bg-white rounded-lg border border-gray-200 p-4 space-y-3">
+            <p className="text-xs text-gray-400">
+              In the text, every code has a line of its own under the words it is applied to. Where more than three codes meet, the others share a grey line. Point at a passage to see their names.
+            </p>
+            <PassageBackgroundChoice
+              value={form.passage_background}
+              onChange={(value) => update('passage_background', value)}
+            />
           </div>
         </section>
 
@@ -560,7 +622,7 @@ export function SettingsPage() {
                 <div
                   key={scheme.name}
                   className={`flex items-center gap-3 p-2 rounded-lg cursor-pointer hover:bg-gray-50 ${
-                    (form.color_scheme ?? 'Default') === scheme.name ? 'ring-2 ring-indigo-500 bg-indigo-50' : ''
+                    form.color_scheme === scheme.name ? 'ring-2 ring-indigo-500 bg-indigo-50' : ''
                   }`}
                   onClick={() => update('color_scheme', scheme.name)}
                 >
@@ -619,24 +681,45 @@ export function SettingsPage() {
           </div>
         </section>
 
-        {/* Save */}
-        {saveError && (
-          <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
-            <p className="font-medium">Settings were not saved</p>
-            <ul className="mt-1 ml-4 list-disc text-xs">
-              {Object.entries(saveError).map(([key, message]) => (
-                <li key={key}>{key === 'error' ? message : `${key.replace(/_/g, ' ')}: ${message}`}</li>
-              ))}
-            </ul>
-          </div>
-        )}
-        <button
-          onClick={() => saveMut.mutate()}
-          className="flex items-center gap-2 px-6 py-2.5 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 text-sm font-medium"
-        >
-          {saved ? <><Check size={16} /> Saved</> : 'Save Settings'}
-        </button>
       </main>
+
+      {/* Stays in view at the bottom of the window as long as something is not saved */}
+      {(unsaved || saved) && (
+        <div className="fixed bottom-0 inset-x-0 bg-white border-t border-gray-200 shadow-[0_-2px_8px_rgba(0,0,0,0.06)]" data-save-bar>
+          <div className="max-w-3xl mx-auto px-6 py-3 flex items-center gap-3">
+            {unsaved ? (<>
+              <div className="flex-1 text-sm text-gray-600">
+                {saveError ? (
+                  <div className="text-red-700">
+                    <p className="font-medium">Settings were not saved</p>
+                    <ul className="ml-4 list-disc text-xs">
+                      {Object.entries(saveError).map(([key, message]) => (
+                        <li key={key}>{key === 'error' ? message : `${key.replace(/_/g, ' ')}: ${message}`}</li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : 'You changed settings that are not saved yet.'}
+              </div>
+              <button
+                onClick={() => { setEdits({}); setSaveError(null); }}
+                disabled={saveMut.isPending}
+                className="px-3 py-2 text-sm text-gray-600 hover:text-gray-800 disabled:opacity-50"
+              >
+                Discard
+              </button>
+              <button
+                onClick={() => saveMut.mutate(edits)}
+                disabled={saveMut.isPending}
+                className="px-5 py-2 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 text-sm font-medium disabled:opacity-50"
+              >
+                Save Settings
+              </button>
+            </>) : (
+              <p className="py-2 text-sm text-green-700 flex items-center gap-1.5"><Check size={16} /> Saved</p>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

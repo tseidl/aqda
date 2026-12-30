@@ -185,15 +185,18 @@ function RunCard({ run, projectId, onOpenDocument }: {
   // Still marked running, but nothing arrived for 30 minutes: the program probably stopped.
   const stale = run.status === 'running' && !runInProgress(run, now);
   const stopMut = useMutation({
+    meta: { showsOwnError: true },
     mutationFn: () => runsApi.finish(run.uuid, projectId, 'stopped'),
     onSettled: () => refreshAfterRunChange(queryClient, projectId),
   });
   const removeMut = useMutation({
+    meta: { showsOwnError: true },
     mutationFn: () => runsApi.remove(run.uuid, projectId),
     onSuccess: () => setConfirmingRemove(false),
     onSettled: () => refreshAfterRunChange(queryClient, projectId),
   });
-  const error = stopMut.error ?? removeMut.error;
+  // Of the two, what was tried last.
+  const { error } = stopMut.submittedAt > removeMut.submittedAt ? stopMut : removeMut;
 
   return (
     <div className="rounded-md border border-gray-100 p-2" data-run={run.label}>
@@ -287,6 +290,7 @@ function RemovedRuns({ runs, projectId }: { runs: ModelRun[]; projectId: number 
   const queryClient = useQueryClient();
   const [open, setOpen] = useState(false);
   const restoreMut = useMutation({
+    meta: { showsOwnError: true },
     mutationFn: (uuid: string) => runsApi.restore(uuid, projectId),
     onSettled: () => refreshAfterRunChange(queryClient, projectId),
   });
@@ -362,7 +366,7 @@ export function ModelRunsPanel({ projectId, onOpenDocument, onClose }: {
             <p>
               An example program and instructions are in{' '}
               <a
-                href="https://github.com/tseidl/aqda#letting-a-language-model-code"
+                href="https://github.com/tseidl/aqda/blob/main/docs/model-runs.md"
                 target="_blank"
                 rel="noreferrer"
                 className="text-indigo-600 hover:text-indigo-800 underline"

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { codings as codingsApi, runs as runsApi, settings as settingsApi, type Coding, type ModelRun } from '../api';
+import { compareNames } from './codeOrder';
 import { useStoredState } from './storedState';
 
 /** How often the runs list (and with it the open document's codings) refreshes while a
@@ -102,7 +103,7 @@ export function useCoderLayers(projectId: number, runList: ModelRun[]): CoderLay
       handCounts.set(name, (handCounts.get(name) ?? 0) + 1);
     }
     const hand: CoderLayer[] = [...handCounts.entries()]
-      .sort(([a], [b]) => (a === '' ? 1 : b === '' ? -1 : a.localeCompare(b)))
+      .sort(([a], [b]) => (a === '' ? 1 : b === '' ? -1 : compareNames(a, b)))
       .map(([name, count]) => ({
         key: handLayerKey(name), kind: 'hand', label: name || NO_CODER_NAME, count,
       }));

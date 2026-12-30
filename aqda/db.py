@@ -121,7 +121,7 @@ INSERT OR IGNORE INTO setting (key, value) VALUES
     ('chunk_overlap', '50'),
     ('filename_pattern', ''),
     ('filename_variables', ''),
-    ('whisper_model', 'base'),
+    ('whisper_model', 'cohere-transcribe-2.0-nano'),
     ('coder_name', ''),
     ('shared_folder', ''),
     ('shared_folders', '[]'),
@@ -146,31 +146,6 @@ CREATE TABLE IF NOT EXISTS code_deletion_batch (
     root_code_id INTEGER NOT NULL,
     deleted_at TEXT NOT NULL,
     uid TEXT DEFAULT NULL
-);
-
--- The next two tables are no longer used (until 0.9 they held the versions a researcher
--- had decided against and the collaborator reference copies). They stay so that a
--- database from those versions opens unchanged.
-CREATE TABLE IF NOT EXISTS shared_ignored_head (
-    project_id INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
-    snapshot_id TEXT NOT NULL,
-    created_at TEXT DEFAULT (datetime('now')),
-    PRIMARY KEY (project_id, snapshot_id)
-);
-
-CREATE TABLE IF NOT EXISTS shared_conflict_branch (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    project_id INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
-    source_lineage_id TEXT NOT NULL,
-    anchor_snapshot_id TEXT NOT NULL,
-    latest_snapshot_id TEXT NOT NULL,
-    latest_snapshot_path TEXT NOT NULL,
-    conflict_project_id INTEGER REFERENCES project(id) ON DELETE SET NULL,
-    conflict_base_revision INTEGER DEFAULT NULL,
-    status TEXT NOT NULL DEFAULT 'active',
-    created_at TEXT DEFAULT (datetime('now')),
-    updated_at TEXT DEFAULT (datetime('now')),
-    UNIQUE(project_id, anchor_snapshot_id)
 );
 
 CREATE TABLE IF NOT EXISTS embedding_cache (
@@ -314,10 +289,19 @@ _V15_TABLES = [
 )""",
 ]
 _SCHEMA_TEMPLATE += "".join(f"\n{statement};\n" for statement in _V15_TABLES)
+# Created after the migrations, on every start. Besides the lists of a document's or a
+# code's codings they speed up deleting: SQLite looks for the codings and memos of every
+# deleted row, and without an index reads the whole table each time.
 _POST_MIGRATION_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_coding_run_id ON coding(run_id)",
+    "CREATE INDEX IF NOT EXISTS idx_coding_document ON coding(document_id)",
+    "CREATE INDEX IF NOT EXISTS idx_coding_code ON coding(code_id)",
+    "CREATE INDEX IF NOT EXISTS idx_memo_document ON memo(document_id)",
+    "CREATE INDEX IF NOT EXISTS idx_memo_coding ON memo(coding_id)",
+    "CREATE INDEX IF NOT EXISTS idx_memo_code ON memo(code_id)",
+    "CREATE INDEX IF NOT EXISTS idx_document_project ON document(project_id)",
+    "CREATE INDEX IF NOT EXISTS idx_code_parent ON code(parent_id)",
 ]
-
 # Version of the project content carried by `.aqda` snapshots, independent of
 # `schema_version`. Raise it only when project content tables change, so an older AQDA can
 # tell that it would drop content. 2 = model coding runs and coding fields. A snapshot
@@ -366,7 +350,54 @@ async def read_snapshot_format_async(connection: aiosqlite.Connection) -> int:
     return _format_from_parts(value, tables)
 
 
-# Migrations keyed by target version. Each runs if schema_version < target.
+async def _tidy_coder_names(db: aiosqlite.Connection):
+    """Take off the spaces recorded around the names of coders (version 16).
+
+    A space typed before or after the name in Settings made another coder of the same person,
+    who looked the same on screen. The history of a shared project is corrected as well, and
+    the project does not count as changed: every computer makes the same correction, here and
+    when it reads a version written by an older AQDA (see `combine.tidy_names`).
+    """
+    from aqda.services.combine import tidy_names
+    from aqda.services.shared_state import pack, unpack
+
+    await db.execute(
+        "UPDATE setting SET value=? WHERE key='coder_name'", (await coder_name(db),)
+    )
+    coders = await (await db.execute("SELECT DISTINCT coder FROM coding")).fetchall()
+    for name in [name for (name,) in coders if name and name != name.strip()]:
+        await db.execute("UPDATE coding SET coder=? WHERE coder=?", (name.strip(), name))
+    # Every history is looked at: it can hold such a name also when no coding does any more
+    # (the coding was removed, or another version of it is shown).
+    histories = await (
+        await db.execute("SELECT project_id, state, view FROM shared_state")
+    ).fetchall()
+    for row in histories:
+        state, view = unpack(row["state"]), unpack(row["view"])
+        if tidy_names(state["records"]) + tidy_names(view["rows"]):
+            await db.execute(
+                "UPDATE shared_state SET state=?, view=? WHERE project_id=?",
+                (pack(state), pack(view), row["project_id"]),
+            )
+
+
+async def _renew_sharing(db: aiosqlite.Connection):
+    """End the sharing of every project once (version 15).
+
+    Versions are combined from 0.10.0 on, which older files in a shared folder cannot take
+    part in. One person shares the project again and the others open it from the folder
+    (Timo, 2026-12-14: the simplest way).
+    """
+    await db.execute(
+        "UPDATE project SET shared_previous_folder=shared_folder, shared_folder=NULL, "
+        "shared_last_published_revision=NULL, shared_last_snapshot_id=NULL, "
+        "shared_sync_error=? WHERE shared_folder IS NOT NULL",
+        (SHARING_RENEWED_NOTE,),
+    )
+
+
+# Migrations keyed by target version. Each runs if schema_version < target. A step is an SQL
+# statement or a function that gets the connection.
 MIGRATIONS = {
     2: [
         "ALTER TABLE code ADD COLUMN deleted_at TEXT DEFAULT NULL",
@@ -436,29 +467,8 @@ MIGRATIONS = {
             root_code_id INTEGER NOT NULL,
             deleted_at TEXT NOT NULL
         )""",
-        """CREATE TABLE IF NOT EXISTS shared_ignored_head (
-            project_id INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
-            snapshot_id TEXT NOT NULL,
-            created_at TEXT DEFAULT (datetime('now')),
-            PRIMARY KEY (project_id, snapshot_id)
-        )""",
     ],
-    10: [
-        """CREATE TABLE IF NOT EXISTS shared_conflict_branch (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            project_id INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
-            source_lineage_id TEXT NOT NULL,
-            anchor_snapshot_id TEXT NOT NULL,
-            latest_snapshot_id TEXT NOT NULL,
-            latest_snapshot_path TEXT NOT NULL,
-            conflict_project_id INTEGER REFERENCES project(id) ON DELETE SET NULL,
-            conflict_base_revision INTEGER DEFAULT NULL,
-            status TEXT NOT NULL DEFAULT 'active',
-            created_at TEXT DEFAULT (datetime('now')),
-            updated_at TEXT DEFAULT (datetime('now')),
-            UNIQUE(project_id, anchor_snapshot_id)
-        )""",
-    ],
+    # 10 added a table that is no longer used (see 16).
     11: [
         "ALTER TABLE project ADD COLUMN shared_previous_folder TEXT DEFAULT NULL",
         "INSERT OR IGNORE INTO setting (key, value) VALUES ('shared_folders', '[]')",
@@ -480,7 +490,14 @@ MIGRATIONS = {
         "ALTER TABLE document ADD COLUMN transcript_info TEXT DEFAULT NULL",
     ],
     # Permanent identities and what combining versions needs (see `_V15_STATEMENTS`).
-    15: [*_V15_COLUMNS],
+    15: [*_V15_COLUMNS, _renew_sharing],
+    # Names of coders without spaces around them. The two tables held versions that had been
+    # decided against and reference copies until 0.9; nothing reads them.
+    16: [
+        _tidy_coder_names,
+        "DROP TABLE IF EXISTS shared_ignored_head",
+        "DROP TABLE IF EXISTS shared_conflict_branch",
+    ],
 }
 
 LATEST_SCHEMA_VERSION = max(MIGRATIONS)
@@ -694,13 +711,15 @@ async def _run_migrations(db: aiosqlite.Connection):
     row = await cursor.fetchone()
     current = int(row["value"]) if row else 1
 
-    renew_sharing = current < 15
     for target in sorted(MIGRATIONS.keys()):
         if current >= target:
             continue
-        for sql in MIGRATIONS[target]:
+        for step in MIGRATIONS[target]:
+            if callable(step):
+                await step(db)
+                continue
             try:
-                await db.execute(sql)
+                await db.execute(step)
             except Exception as e:
                 # An ALTER that re-adds an existing column is expected (the fresh
                 # schema already has it); anything else is a real failure we must
@@ -730,16 +749,6 @@ async def _run_migrations(db: aiosqlite.Connection):
     # schema and the migration is never run, and all of these statements are repeatable.
     for sql in _V15_STATEMENTS:
         await db.execute(sql)
-    if renew_sharing:
-        # Versions are combined from 0.10.0 on, which older files in a shared folder
-        # cannot take part in. Sharing ends here once; one person shares the project
-        # again and the others open it from the folder (Timo, 2026-12-14: the simplest way).
-        await db.execute(
-            "UPDATE project SET shared_previous_folder=shared_folder, shared_folder=NULL, "
-            "shared_last_published_revision=NULL, shared_last_snapshot_id=NULL, "
-            "shared_sync_error=? WHERE shared_folder IS NOT NULL",
-            (SHARING_RENEWED_NOTE,),
-        )
     cursor = await db.execute("SELECT value FROM setting WHERE key='device_id'")
     device = await cursor.fetchone()
     if not device or not device["value"].strip():
@@ -764,6 +773,12 @@ async def touch_project(db: aiosqlite.Connection, project_id: int | None):
         "UPDATE project SET revision=revision+1, modified_at=datetime('now') WHERE id=?",
         (project_id,),
     )
+
+
+async def coder_name(db: aiosqlite.Connection, default: str = "") -> str:
+    """The name from Settings that codings and shared versions are signed with."""
+    row = await (await db.execute("SELECT value FROM setting WHERE key='coder_name'")).fetchone()
+    return ((row["value"] if row else "") or "").strip() or default
 
 
 # SQLite takes a limited number of values in one statement (32,766 in common builds, 999
@@ -944,5 +959,11 @@ async def init_db():
         await db.close()
     # Once per database file, before anything else can be saving (see the function).
     enable_stepwise_compaction()
-    if existing_version is not None:
-        create_daily_backup()
+    # Right after an update the backup from before it does for now; the daily one is made
+    # while AQDA runs.
+    if existing_version == LATEST_SCHEMA_VERSION:
+        try:
+            create_daily_backup()
+        except (sqlite3.OperationalError, OSError) as exc:
+            # A full disk must not keep the researcher out of AQDA, where space can be freed.
+            logger.warning("The daily backup could not be made: %s", exc)

@@ -27,7 +27,17 @@ export function CloseAqdaButton() {
         setClosing(false);
         return;
       }
-      const result = await system.shutdown();
+      let result = await system.shutdown();
+      if (result.transcribing) {
+        if (!confirm(
+          'A recording is still being transcribed. Closing AQDA stops that, and you would have to start it again.\n\n'
+          + 'Close AQDA anyway?'
+        )) {
+          setClosing(false);
+          return;
+        }
+        result = await system.shutdown(true);
+      }
       if (!result.closing) throw new Error(result.message);
       setNotSynced(result.not_synced ?? []);
       setSyncChecked(result.sync_checked !== false);

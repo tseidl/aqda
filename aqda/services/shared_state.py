@@ -11,6 +11,10 @@ tables. This module joins them for one project in the live database:
 - the open points of a project and the decisions on them.
 
 All functions that write expect the caller to hold the write slot (`BEGIN IMMEDIATE`).
+
+Applying the rules to a large project, and packing its history, takes a moment (about half a
+second with 20,000 codings). That is done in a thread, so that AQDA goes on answering; only
+another save waits for its turn.
 """
 
 from __future__ import annotations
@@ -24,7 +28,7 @@ import zlib
 from fastapi import HTTPException
 
 from aqda import db as db_module
-from aqda.db import touch_project
+from aqda.db import coder_name, touch_project
 from aqda.services import combine
 from aqda.services.project_rows import PROJECT_UID, apply_rows, read_rows
 
@@ -73,10 +77,12 @@ async def load(db, project_id: int) -> dict | None:
     ).fetchone()
     if row is None:
         return None
-    view = unpack(row["view"])
+    view = await asyncio.to_thread(unpack, row["view"])
     return {
         "epoch": row["epoch"],
-        "state": unpack(row["state"]),
+        "state": await asyncio.to_thread(unpack, row["state"]),
+        # As stored: a file of the project carries the history in the same form.
+        "packed_state": row["state"],
         "view": view["rows"],
         "hints": view["hints"],
         "sealed_revision": row["sealed_revision"],
@@ -89,6 +95,8 @@ async def store(db, project_id: int, known: dict) -> None:
         await (await db.execute("SELECT revision FROM project WHERE id=?", (project_id,))).fetchone()
     )["revision"]
     known["sealed_revision"] = revision
+    known["packed_state"] = await asyncio.to_thread(pack, known["state"])
+    packed_view = await asyncio.to_thread(pack, {"rows": known["view"], "hints": known["hints"]})
     await db.execute(
         "INSERT INTO shared_state (project_id, epoch, state, view, sealed_revision, "
         "published_digest) VALUES (?, ?, ?, ?, ?, ?) "
@@ -96,16 +104,10 @@ async def store(db, project_id: int, known: dict) -> None:
         "view=excluded.view, sealed_revision=excluded.sealed_revision, "
         "published_digest=excluded.published_digest",
         (
-            project_id, known["state"]["epoch"], pack(known["state"]),
-            pack({"rows": known["view"], "hints": known["hints"]}), revision,
+            project_id, known["state"]["epoch"], known["packed_state"], packed_view, revision,
             known.get("published_digest"),
         ),
     )
-
-
-async def _coder_name(db) -> str:
-    row = await (await db.execute("SELECT value FROM setting WHERE key='coder_name'")).fetchone()
-    return ((row["value"] if row else "") or "").strip() or "AQDA User"
 
 
 # The text of a document as it is stored here (for `apply_rows`, when a row derived from
@@ -163,7 +165,7 @@ async def _write_view(
 # this computer's own while the shared name is taken here by another project (the import
 # then called it "Study 2"); it must not be renamed back, nor passed on as a rename.
 async def _derive_here(db, project_id: int, state: dict) -> tuple[dict, list[dict]]:
-    view, points = combine.derive(state)
+    view, points = await asyncio.to_thread(combine.derive, state)
     if PROJECT_UID in view:
         shared_name = view[PROJECT_UID]["groups"].get("name")
         row = await (
@@ -209,8 +211,9 @@ async def seal_project(db, project_id: int, create: bool = False) -> dict | None
         ).fetchall()
     }
     rows, _ = await read_rows(db, project_id, known["hints"])
-    state, _ = combine.seal(
-        known["state"], known["view"], rows, writer_for(project_id), await _coder_name(db),
+    state, _ = await asyncio.to_thread(
+        combine.seal, known["state"], known["view"], rows, writer_for(project_id),
+        await coder_name(db, "AQDA User"),
         {(row["uid"], row["grp"]) for row in decisions}, merged,
     )
     view, _ = await _derive_here(db, project_id, state)
@@ -402,7 +405,7 @@ async def receive_state(db, project_id: int, incoming: dict, texts) -> dict | No
         raise HTTPException(409, "This version does not belong to the same shared project")
     if combine.contains(known["state"], incoming):
         return None
-    state = combine.combine(known["state"], incoming)
+    state = await asyncio.to_thread(combine.combine, known["state"], incoming)
     view, points = await _derive_here(db, project_id, state)
     before = known["view"]
     senders = sorted({
@@ -427,8 +430,9 @@ async def receive_state(db, project_id: int, incoming: dict, texts) -> dict | No
         if here is not None:
             # A text or recording the view names is on no file at hand: the one that is
             # here becomes this computer's version of it.
-            state, _ = combine.seal(
-                state, view, here, writer_for(project_id), await _coder_name(db)
+            state, _ = await asyncio.to_thread(
+                combine.seal, state, view, here, writer_for(project_id),
+                await coder_name(db, "AQDA User"),
             )
             view, points = await _derive_here(db, project_id, state)
             if view != here:
@@ -528,7 +532,7 @@ async def list_points(db, project_id: int) -> list[dict]:
     mark = (hashlib.sha256(stored["state"]).hexdigest(), stored["name"], stored["others"])
     if _POINTS.get(key, (None, None))[0] == mark:
         return _POINTS[key][1]
-    state = unpack(stored["state"])
+    state = await asyncio.to_thread(unpack, stored["state"])
     rows, points = await _derive_here(db, project_id, state)
     writers = state["writers"]
     result = []
@@ -647,9 +651,9 @@ async def decide_point(
     # The choice is recorded first and the tables then follow what the rules make of it.
     # A chosen version can point at something that is gone meanwhile (a code merged into
     # another, a deleted document): written to the tables as it is, it would not fit.
-    state, _ = combine.seal(
-        known["state"], rows, target, writer_for(project_id), await _coder_name(db),
-        set(decisions),
+    state, _ = await asyncio.to_thread(
+        combine.seal, known["state"], rows, target, writer_for(project_id),
+        await coder_name(db, "AQDA User"), set(decisions),
     )
     view, _ = await _derive_here(db, project_id, state)
     if view != rows:
@@ -684,7 +688,9 @@ async def restore_removed(db, project_id: int, item_id: int) -> dict:
     ).fetchone()
     if item is None:
         raise HTTPException(404, "This is no longer in the list")
-    payload = json.loads(zlib.decompress(item["payload"]).decode())
+    # In a thread: a removed recording can be 200 MB.
+    payload = await asyncio.to_thread(unpack, item["payload"])
+    combine.tidy_names(payload["rows"])
     known = await seal_project(db, project_id)
     hints = known["hints"] if known else {}
     current, _ = await read_rows(db, project_id, hints)

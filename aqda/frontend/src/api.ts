@@ -12,8 +12,19 @@ async function errorDetail(res: Response): Promise<string> {
   return text;
 }
 
+/** Every request to AQDA goes through here. When nothing answers, the browser only says
+ *  "Failed to fetch"; the researcher is told what that means. */
+async function send(path: string, opts?: RequestInit): Promise<Response> {
+  try {
+    return await fetch(`${BASE}${path}`, opts);
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;  // a request that was cancelled
+    throw new Error('AQDA did not answer. Check that it is still running, then try again.');
+  }
+}
+
 async function request<T>(path: string, opts?: RequestInit): Promise<T> {
-  const res = await fetch(`${BASE}${path}`, {
+  const res = await send(path, {
     headers: { 'Content-Type': 'application/json' },
     ...opts,
   });
@@ -216,6 +227,8 @@ export interface Document {
   created_at: string;
   modified_at: string;
   variables?: Record<string, string>;
+  /** Right after an import: what of the file is not in the text, in words ("" if nothing). */
+  note?: string;
 }
 
 export interface Code {
@@ -266,6 +279,15 @@ export interface Coding {
   accepted_from_run_model?: string | null;
 }
 
+/** A variable that says something else than the document's file name (`in_name`). */
+export interface DifferingVariable {
+  document_id: number;
+  document: string;
+  key: string;
+  value: string;
+  in_name: string;
+}
+
 /** The kinds of answer a coding field takes. */
 export type CodingFieldKind = 'yes_no' | 'number' | 'text';
 
@@ -290,7 +312,7 @@ export type ModelRunStatus = 'running' | 'finished' | 'stopped';
 export interface ModelRun {
   id: number;
   project_id: number;
-  /** Stable across collaborator updates (record IDs are re-created then). */
+  /** The run's name for programs; the same in every copy of the project. */
   uuid: string;
   label: string;
   model: string;
@@ -519,7 +541,7 @@ export const projects = {
     form.append('file', file);
     form.append('mode', mode);
     if (targetLineageId) form.append('target_lineage_id', targetLineageId);
-    const res = await fetch(`${BASE}/projects/import-db`, { method: 'POST', body: form });
+    const res = await send('/projects/import-db', { method: 'POST', body: form });
     if (!res.ok) throw new Error(await errorDetail(res));
     return res.json();
   },
@@ -544,8 +566,6 @@ export const shared = {
         method: 'POST', body: JSON.stringify({ root }),
       }
     ),
-  syncProject: (projectId: number) =>
-    request(`/shared/projects/${projectId}/sync`, { method: 'POST' }),
   syncAll: () => request('/shared/sync', { method: 'POST' }),
   openProject: (folder: string) => request<OpenSharedProjectResult>('/shared/open', {
     method: 'POST', body: JSON.stringify({ folder }),
@@ -573,9 +593,11 @@ export const shared = {
 };
 
 export const system = {
-  shutdown: () => request<{ closing: boolean; message: string; not_synced?: string[]; sync_checked?: boolean }>('/system/shutdown', {
-    method: 'POST',
-  }),
+  /** Close AQDA. While a recording is being transcribed the answer is no (`transcribing`),
+   *  unless the researcher has agreed to stop that. */
+  shutdown: (stopTranscription = false) => request<{
+    closing: boolean; message: string; transcribing?: boolean; not_synced?: string[]; sync_checked?: boolean;
+  }>(`/system/shutdown${stopTranscription ? '?stop_transcription=true' : ''}`, { method: 'POST' }),
 };
 
 export const documents = {
@@ -585,7 +607,7 @@ export const documents = {
     const form = new FormData();
     form.append('project_id', String(projectId));
     form.append('file', file);
-    const res = await fetch(`${BASE}/documents`, { method: 'POST', body: form });
+    const res = await send('/documents', { method: 'POST', body: form });
     if (!res.ok) throw new Error(await errorDetail(res));
     return res.json();
   },
@@ -602,7 +624,7 @@ export const documents = {
       const form = new FormData();
       form.append('project_id', String(projectId));
       for (const f of batch) form.append('files', f);
-      const res = await fetch(`${BASE}/documents/bulk`, { method: 'POST', body: form });
+      const res = await send('/documents/bulk', { method: 'POST', body: form });
       if (!res.ok) throw new Error(await errorDetail(res));
       const data: BulkUploadResult = await res.json();
       documents.push(...data.documents);
@@ -616,7 +638,7 @@ export const documents = {
     form.append('file', file);
     if (sheet !== null) form.append('sheet', sheet);
     if (skipRows !== null) form.append('skip_rows', String(skipRows));
-    const res = await fetch(`${BASE}/documents/table-preview`, { method: 'POST', body: form });
+    const res = await send('/documents/table-preview', { method: 'POST', body: form });
     if (!res.ok) throw new Error(await errorDetail(res));
     return res.json();
   },
@@ -635,7 +657,7 @@ export const documents = {
     form.append('variable_columns', JSON.stringify(choice.variableColumns));
     if (choice.sheet !== null) form.append('sheet', choice.sheet);
     form.append('skip_rows', String(choice.skipRows));
-    const res = await fetch(`${BASE}/documents/table-import`, { method: 'POST', body: form });
+    const res = await send('/documents/table-import', { method: 'POST', body: form });
     if (!res.ok) throw new Error(await errorDetail(res));
     return res.json();
   },
@@ -659,18 +681,18 @@ export const documents = {
         started_from_ids: startedFromIds,
       }),
     }),
-  parseVariables: (projectId: number) =>
-    request<{ updated: number; total: number }>(`/documents/parse-variables?project_id=${projectId}`, { method: 'POST' }),
-  getVariables: (id: number) =>
-    request<Record<string, string>>(`/documents/${id}/variables`),
+  /** Fill in variables from the documents' names. Values that are there already and differ
+   *  are listed in `differing`; those sent back in `replace` are replaced. */
+  parseVariables: (projectId: number, replace: DifferingVariable[] = []) =>
+    request<{ updated: number; total: number; differing: DifferingVariable[] }>(
+      `/documents/parse-variables?project_id=${projectId}`,
+      { method: 'POST', body: JSON.stringify(replace) },
+    ),
+  /** Set variables of a document; an empty value removes the variable. */
   setVariables: (id: number, items: { key: string; value: string }[]) =>
     request<Record<string, string>>(`/documents/${id}/variables`, {
       method: 'PUT',
       body: JSON.stringify(items),
-    }),
-  deleteVariable: (id: number, key: string) =>
-    request<Record<string, string>>(`/documents/${id}/variables/${encodeURIComponent(key)}`, {
-      method: 'DELETE',
     }),
   /** Transcribe a recording. One that already has a transcript needs `replace`. */
   transcribe: (id: number, options: { replace?: boolean; speakers?: number; model?: string } = {}) =>
@@ -681,7 +703,7 @@ export const documents = {
     ),
   /** Whether a recording is being transcribed right now, and how far that is. */
   transcribeProgress: (id: number) =>
-    request<{ running: boolean; stage?: string; percent?: number | null; seconds?: number; stopping?: boolean }>(`/documents/${id}/transcribe-progress`),
+    request<TranscriptionState>(`/documents/${id}/transcribe-progress`),
   /** Ask a running transcription to stop; nothing of it is stored. */
   cancelTranscription: (id: number) =>
     request<{ running: boolean }>(`/documents/${id}/transcribe-cancel`, { method: 'POST' }),
@@ -769,13 +791,16 @@ export const codings = {
     request<Coding>(`/codings/${id}/accept`, { method: 'POST' }),
   delete: (id: number) =>
     request<void>(`/codings/${id}`, { method: 'DELETE' }),
+  /** Undo the removal of one coding. */
+  restore: (id: number) =>
+    request<Coding>(`/codings/${id}/restore`, { method: 'POST' }),
 };
 
 export const codingFields = {
   list: (projectId: number) => request<CodingField[]>(`/coding-fields?project_id=${projectId}`),
   create: (data: { project_id: number; name: string; kind: CodingFieldKind }) =>
     request<CodingField>('/coding-fields', { method: 'POST', body: JSON.stringify(data) }),
-  update: (id: number, data: { name?: string; kind?: CodingFieldKind; sort_order?: number }) =>
+  update: (id: number, data: { name?: string; sort_order?: number }) =>
     request<CodingField>(`/coding-fields/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
   delete: (id: number) =>
     request<void>(`/coding-fields/${id}`, { method: 'DELETE' }),
@@ -803,6 +828,29 @@ export const memos = {
     request<void>(`/memos/${id}`, { method: 'DELETE' }),
 };
 
+/** How far the transcription of a recording is, or why the last one failed. */
+export interface TranscriptionState {
+  running: boolean;
+  failed?: string | null;
+  stage?: string;
+  percent?: number | null;
+  seconds?: number;
+  stopping?: boolean;
+}
+
+/** What the server reports about transcription: is the extension installed, and which of
+ *  the speech models (speechModels.ts) can the installed version run. */
+export interface TranscriptionStatus {
+  installed: boolean;
+  models: string[];
+  /** The models that are already on this computer and so work without internet. */
+  downloaded: string[];
+  /** Whether speaker turns can be found (older installations of the extension cannot). */
+  speaker_labels: boolean;
+  /** Whether a recording can be made smaller. */
+  compression: boolean;
+}
+
 export const settings = {
   get: () => request<Settings>('/settings'),
   update: (items: { key: string; value: string }[]) =>
@@ -811,9 +859,9 @@ export const settings = {
   ollamaStatus: () => request<{ running: boolean }>('/settings/ollama/status'),
   ollamaLoaded: () => request<{ models: LoadedModel[] }>('/settings/ollama/loaded'),
   ollamaStart: () => request<{ started: boolean; message: string }>('/settings/ollama/start', { method: 'POST' }),
-  /** Whether audio transcription is installed, and which Whisper models it can use. */
-  whisper: () => request<{ installed: boolean; models: string[]; downloaded: string[]; speaker_labels: boolean; compression: boolean }>('/settings/whisper'),
-  dataDir: () => request<{ path: string; db_file: string }>('/settings/data-dir'),
+  /** Whether audio transcription is installed, and which speech models it can use. */
+  speechModels: () => request<TranscriptionStatus>('/settings/speech-models'),
+  dataDir: () => request<{ path: string; db_file: string; version: string }>('/settings/data-dir'),
 };
 
 export const ai = {

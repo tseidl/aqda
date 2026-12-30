@@ -1,37 +1,32 @@
-import { useCallback, useState, useMemo } from 'react';
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { useState, useMemo } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { AlertTriangle, Trash2 } from 'lucide-react';
 import { codings as codingsApi, type Code, type Coding } from '../api';
 import { CodingAnswers } from './CodingFieldsForm';
 import { useCodingFields } from './codingFields';
 import { CoderLabel } from './CoderLabel';
+import { PanelActions } from './Panel';
 import { NO_CODER_NAME, useModelRuns } from './coderLayers';
-import { codeDepths, indentedName } from './codeOrder';
+import { codeDepths, compareNames, indentedName } from './codeOrder';
+import { useRemoveCoding } from './removeCoding';
 
 interface Props {
   projectId: number;
   codes: Code[];
+  /** The code whose segments are shown; null for all. Kept by the workspace, so that the
+   *  Codes panel can set it and it is still there after a look at another panel. */
+  chosenCodeId: number | null;
+  onChooseCode: (codeId: number | null) => void;
   onNavigate: (docId: number, startPos?: number, endPos?: number) => void;
 }
 
-export function SegmentsBrowser({ projectId, codes, onNavigate }: Props) {
-  const queryClient = useQueryClient();
-
-  const deleteCodingMut = useMutation({
-    mutationFn: codingsApi.delete,
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['codings'] });
-      queryClient.invalidateQueries({ queryKey: ['codes', projectId] });
-    },
-  });
-  const [chosenCodeId, setFilterCodeId] = useState<number | null>(null);
-  // A code that was deleted, merged away or re-created by a collaborator's version is no
-  // longer in the list; the filter then shows all codes, as the dropdown does.
+export function SegmentsBrowser({ projectId, codes, chosenCodeId, onChooseCode, onNavigate }: Props) {
+  const removeCoding = useRemoveCoding(projectId);
+  // A code that was deleted or merged away is no longer in the list; the filter then shows
+  // all codes, as the dropdown does.
   const filterCodeId = chosenCodeId !== null && codes.some((c) => c.id === chosenCodeId)
     ? chosenCodeId
     : null;
-  // Forget the choice too, so it does not come back if the code is restored later.
-  if (chosenCodeId !== null && filterCodeId === null && codes.length > 0) setFilterCodeId(null);
   // The dropdown lists the codes as in the Codes tab, child codes indented.
   const codeDepth = useMemo(() => codeDepths(codes), [codes]);
   const [filterCoder, setFilterCoder] = useState<string>('');
@@ -48,17 +43,10 @@ export function SegmentsBrowser({ projectId, codes, onNavigate }: Props) {
       ),
   });
 
-  // Model runs by record ID, for keying the coder filter by run uuid (a collaborator's
-  // update re-creates record IDs, while uuids stay).
   const { runs: runList, loaded: runsLoaded } = useModelRuns(projectId);
-  // The filter key of a model coding's run; a run not (yet) in the list gets a key by ID.
-  const runKeyOf = useCallback((runId: number) => {
-    const run = runList.find((r) => r.id === runId);
-    return run ? `run:${run.uuid}` : `run-id:${runId}`;
-  }, [runList]);
 
   // Who coded the (code-filtered) codings, for the coder dropdown: hand coders by name
-  // ("hand:<name>") and model runs by their run ("run:<uuid>"), never by the label text.
+  // ("hand:<name>") and model runs by their run ("run:<id>"), never by the label text.
   const coderOptions = useMemo(() => {
     const hand = new Set<string>();
     const runLabels = new Map<number, string>();
@@ -66,7 +54,7 @@ export function SegmentsBrowser({ projectId, codes, onNavigate }: Props) {
       if (c.run_id == null) hand.add(c.coder ?? '');
       else runLabels.set(c.run_id, c.run_label ?? c.coder ?? 'Model run');
     }
-    const named = [...hand].filter(Boolean).sort();
+    const named = [...hand].filter(Boolean).sort(compareNames);
     const handOptions = named.map((name) => ({ value: `hand:${name}`, label: name }));
     // Codings without a coder name are a choice only next to other coders.
     if (hand.has('') && (named.length > 0 || runLabels.size > 0)) {
@@ -74,14 +62,14 @@ export function SegmentsBrowser({ projectId, codes, onNavigate }: Props) {
     }
     const runOptions = [...runLabels.entries()]
       .sort((a, b) => b[0] - a[0])
-      .map(([id, label]) => ({ value: runKeyOf(id), label }));
+      .map(([id, label]) => ({ value: `run:${id}`, label }));
     return { hand: handOptions, runs: runOptions };
-  }, [allCodings, runKeyOf]);
+  }, [allCodings]);
 
   // A chosen run that no longer exists (removed, or no longer in the project) is dropped,
   // so the dropdown shows "All coders" and the choice does not come back by itself.
-  if (filterCoder.startsWith('run') && runsLoaded &&
-      !runList.some((run) => !run.removed && `run:${run.uuid}` === filterCoder)) {
+  if (filterCoder.startsWith('run:') && runsLoaded &&
+      !runList.some((run) => !run.removed && `run:${run.id}` === filterCoder)) {
     setFilterCoder('');
   }
 
@@ -93,25 +81,25 @@ export function SegmentsBrowser({ projectId, codes, onNavigate }: Props) {
   // Coder filtering is done client-side over the already-loaded codings.
   const shownCodings = useMemo(() => {
     if (!effectiveCoder) return allCodings;
-    if (effectiveCoder.startsWith('run')) {
-      return allCodings.filter((c: Coding) => c.run_id != null && runKeyOf(c.run_id) === effectiveCoder);
+    if (effectiveCoder.startsWith('run:')) {
+      return allCodings.filter((c: Coding) => `run:${c.run_id}` === effectiveCoder);
     }
     const name = effectiveCoder.slice(5);
     return allCodings.filter((c: Coding) => c.run_id == null && (c.coder ?? '') === name);
-  }, [allCodings, effectiveCoder, runKeyOf]);
+  }, [allCodings, effectiveCoder]);
 
   return (
     <div className="p-2">
-      <div className="px-1 mb-2">
-        <span className="text-xs font-medium text-gray-500 uppercase tracking-wide">
-          Coded Segments
+      <PanelActions>
+        <span className="text-xs text-gray-400 px-1 whitespace-nowrap">
+          {shownCodings.length.toLocaleString()} segment{shownCodings.length !== 1 ? 's' : ''}
         </span>
-      </div>
+      </PanelActions>
 
       {/* Filter by code */}
       <select
         value={filterCodeId ?? ''}
-        onChange={(e) => setFilterCodeId(e.target.value ? Number(e.target.value) : null)}
+        onChange={(e) => onChooseCode(e.target.value ? Number(e.target.value) : null)}
         className="w-full px-2 py-1.5 text-sm border border-gray-200 rounded-md mb-2 focus:outline-none focus:ring-1 focus:ring-indigo-500"
       >
         <option value="">All codes</option>
@@ -156,15 +144,30 @@ export function SegmentsBrowser({ projectId, codes, onNavigate }: Props) {
               key={coding.id}
               className="p-2 rounded-md hover:bg-gray-50 border border-gray-100 group"
             >
-              <div className="flex items-center gap-2 mb-1 min-w-0">
-                <span
-                  className="w-2.5 h-2.5 rounded-sm shrink-0"
-                  style={{ backgroundColor: coding.code_color }}
-                />
-                <span className="text-xs font-medium text-gray-600 truncate min-w-[4rem]">
-                  {coding.code_name}
-                </span>
-                <span className={`text-xs text-gray-400 truncate max-w-[40%] ${coding.run_id == null ? 'shrink-0' : 'min-w-0'}`}>
+              {/* The code, in full; left out while the list shows a single code */}
+              {filterCodeId === null && (
+                <div className="flex items-start gap-1.5 mb-1">
+                  <span
+                    className="w-2.5 h-2.5 mt-[3px] rounded-sm shrink-0"
+                    style={{ backgroundColor: coding.code_color }}
+                  />
+                  <span className="text-xs font-medium text-gray-700 min-w-0 break-words">
+                    {coding.code_name}
+                  </span>
+                </div>
+              )}
+              <button
+                onClick={() => onNavigate(coding.document_id, coding.start_pos, coding.end_pos)}
+                className="block w-full text-left"
+              >
+                <p className="text-xs text-gray-600 leading-relaxed cursor-pointer hover:text-gray-800">
+                  &ldquo;{coding.selected_text.length > 120
+                    ? coding.selected_text.slice(0, 120) + '...'
+                    : coding.selected_text}&rdquo;
+                </p>
+              </button>
+              <div className="flex items-center gap-2 mt-1">
+                <span className="text-[11px] text-gray-400 truncate flex-1" title={coding.document_name}>
                   {coding.document_name}
                 </span>
                 <CoderLabel coding={coding} />
@@ -177,30 +180,17 @@ export function SegmentsBrowser({ projectId, codes, onNavigate }: Props) {
                   </span>
                 )}
                 <button
-                  onClick={(e) => { e.stopPropagation(); deleteCodingMut.mutate(coding.id); }}
+                  onClick={() => removeCoding(coding)}
                   className="p-0.5 text-gray-300 hover:text-red-500 shrink-0"
                   title="Remove coding"
                 >
                   <Trash2 size={12} />
                 </button>
               </div>
-              <button
-                onClick={() => onNavigate(coding.document_id, coding.start_pos, coding.end_pos)}
-                className="w-full text-left"
-              >
-                <p className="text-xs text-gray-600 leading-relaxed cursor-pointer hover:text-gray-800">
-                  &ldquo;{coding.selected_text.length > 120
-                    ? coding.selected_text.slice(0, 120) + '...'
-                    : coding.selected_text}&rdquo;
-                </p>
-              </button>
               {/* Field answers (none in a project without coding fields) */}
               <CodingAnswers coding={coding} fields={codingFields} projectId={projectId} />
             </div>
           ))}
-          <p className="text-xs text-gray-400 text-center py-1">
-            {shownCodings.length} segment{shownCodings.length !== 1 ? 's' : ''}
-          </p>
         </div>
       )}
     </div>

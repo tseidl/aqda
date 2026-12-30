@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useState } from 'react';
 import { ChevronDown, EyeOff, Users } from 'lucide-react';
 import type { CoderLayer } from './coderLayers';
+import { useCloseOutside } from './closeOutside';
 
 interface Props {
   layers: CoderLayer[];
@@ -11,18 +12,17 @@ interface Props {
   hiddenInDocument: number;
 }
 
-/** A small sample of how a coder's passages are drawn in the text: a solid underline and
- *  fuller fill for hand codings, a dashed underline and lighter fill for a model run. It is
- *  grey because the colour in the text belongs to the code, not to the coder. */
+/** A small sample of how a coder's passages are drawn in the text: a solid underline for hand
+ *  codings, a dashed one for a model run. It is grey because the colour in the text belongs to
+ *  the code, not to the coder. */
 function LineSample({ kind }: { kind: CoderLayer['kind'] }) {
-  const model = kind === 'run';
   return (
     <span
       aria-hidden
       className="shrink-0 px-1 text-[11px] leading-4 text-gray-700"
       style={{
-        backgroundColor: model ? 'rgba(107, 114, 128, 0.08)' : 'rgba(107, 114, 128, 0.19)',
-        borderBottom: `2px ${model ? 'dashed' : 'solid'} #6b7280`,
+        backgroundColor: 'rgba(100, 116, 139, 0.1)',
+        borderBottom: `2px ${kind === 'run' ? 'dashed' : 'solid'} #6b7280`,
       }}
       data-line-sample={kind}
     >
@@ -35,18 +35,20 @@ function LineSample({ kind }: { kind: CoderLayer['kind'] }) {
  *  Everything is shown by default; while anything is hidden, the button says so in amber. */
 export function CoderVisibilityControl({ layers, hidden, onToggle, onShowAll, hiddenInDocument }: Props) {
   const [open, setOpen] = useState(false);
-  const boxRef = useRef<HTMLDivElement>(null);
+  const boxRef = useCloseOutside(open, () => setOpen(false));
+  // The menu ends where its button ends. Where the text's column, which cuts it off, begins too
+  // close to that, it moves to the right by what is missing.
+  const [shift, setShift] = useState(0);
+  const toggle = () => {
+    const box = boxRef.current;
+    const column = box?.closest('[data-text-column]');
+    if (box && column) {
+      const room = box.getBoundingClientRect().right - column.getBoundingClientRect().left;
+      setShift(Math.max(0, 264 - room));  // its 256 px and a small margin
+    }
+    setOpen(!open);
+  };
   const hiddenCount = layers.filter((layer) => hidden.has(layer.key)).length;
-
-  // Close the list on a click elsewhere.
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      if (boxRef.current && !boxRef.current.contains(e.target as Node)) setOpen(false);
-    };
-    window.addEventListener('mousedown', onDown);
-    return () => window.removeEventListener('mousedown', onDown);
-  }, [open]);
 
   const hand = layers.filter((layer) => layer.kind === 'hand');
   const models = layers.filter((layer) => layer.kind === 'run');
@@ -71,7 +73,7 @@ export function CoderVisibilityControl({ layers, hidden, onToggle, onShowAll, hi
   return (
     <div className="relative" ref={boxRef}>
       <button
-        onClick={() => setOpen(!open)}
+        onClick={toggle}
         className={`text-xs flex items-center gap-1 rounded px-1.5 py-0.5 ${
           hiddenCount ? 'bg-amber-50 text-amber-800 hover:bg-amber-100' : 'text-gray-500 hover:text-gray-700'
         }`}
@@ -86,9 +88,12 @@ export function CoderVisibilityControl({ layers, hidden, onToggle, onShowAll, hi
         <ChevronDown size={11} />
       </button>
       {open && (
-        <div className="absolute right-0 top-full mt-1 z-50 w-64 bg-white border border-gray-200 rounded-lg shadow-lg p-1.5">
+        <div
+          className="absolute top-full mt-1 z-50 w-64 bg-white border border-gray-200 rounded-lg shadow-lg p-1.5"
+          style={{ right: -shift }}
+        >
           <p className="px-2 pt-0.5 pb-1 text-[11px] leading-snug text-gray-500">
-            Show coded segments by coder. The colour is the code; the line shows who coded:
+            Show coded segments by coder. The color is the code; the line shows who coded:
             solid by a person (coded or accepted), dashed by a model run and not yet accepted.
           </p>
           {hand.length > 0 && (

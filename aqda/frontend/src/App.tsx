@@ -1,11 +1,22 @@
 import { BrowserRouter, Routes, Route, useParams } from 'react-router-dom';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { MutationCache, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { ProjectList } from './pages/ProjectList';
 import { ProjectView } from './pages/ProjectView';
 import { SettingsPage } from './pages/SettingsPage';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { NoticeList } from './components/NoticeList';
+import { readableError } from './components/codingFields';
+import { showNotice } from './components/notices';
 
 const queryClient = new QueryClient({
+  // A change that could not be saved never goes unnoticed: unless the place it was made in
+  // reports the failure itself, a message at the bottom of the window does.
+  mutationCache: new MutationCache({
+    onError: (error, _variables, _result, mutation) => {
+      if (mutation.options.onError || mutation.meta?.showsOwnError) return;
+      showNotice({ failed: true, text: `This change was not saved. ${readableError(error)}` });
+    },
+  }),
   defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: false } },
 });
 
@@ -28,6 +39,7 @@ export default function App() {
             <Route path="/settings" element={<SettingsPage />} />
           </Routes>
         </BrowserRouter>
+        <NoticeList />
       </QueryClientProvider>
     </ErrorBoundary>
   );

@@ -1,5 +1,7 @@
+import asyncio
 import io
 import re
+import time
 import zipfile
 from pathlib import Path
 
@@ -9,6 +11,7 @@ from starlette.datastructures import UploadFile
 
 import aqda.db as db_module
 from aqda.routers import documents, projects
+from aqda.services.transcription import INSTALL_EXTENSION
 
 
 def upload(data: bytes, name: str) -> UploadFile:
@@ -35,8 +38,13 @@ def make_docx(paragraphs: list[str], namespace: str = TRANSITIONAL, body: str | 
     return buf.getvalue()
 
 
+# The text of a Word file, without the note on what was left out.
+def docx_text(content: bytes) -> str:
+    return documents._extract_docx_text_sync(content)[0]
+
+
 def test_docx_parser_handles_strict_namespace_text_boxes_and_size_limits(monkeypatch):
-    assert documents._extract_docx_text_sync(make_docx(["Strict"], namespace=STRICT)) == "Strict"
+    assert docx_text(make_docx(["Strict"], namespace=STRICT)) == "Strict"
 
     # A text box: the outer paragraph holds a nested paragraph inside an
     # AlternateContent whose Fallback repeats the Choice content.
@@ -48,7 +56,7 @@ def test_docx_parser_handles_strict_namespace_text_boxes_and_size_limits(monkeyp
         "</mc:Fallback></mc:AlternateContent></w:p>"
         "<w:p><w:r><w:t>After</w:t></w:r><w:tab/><w:r><w:t>tab</w:t></w:r></w:p>"
     )
-    assert documents._extract_docx_text_sync(make_docx([], body=text_box)) == "Outside\nInside\nAfter\ttab"
+    assert docx_text(make_docx([], body=text_box)) == "Outside\nInside\nAfter\ttab"
 
     with pytest.raises(ValueError):
         documents._extract_docx_text_sync(
@@ -72,7 +80,102 @@ def test_docx_alternative_choices_do_not_duplicate_text(nested):
         f"<mc:Fallback>{text}</mc:Fallback>"
         "</mc:AlternateContent></w:p>"
     )
-    assert documents._extract_docx_text_sync(make_docx([], body=body)).strip() == "Inside"
+    assert docx_text(make_docx([], body=body)).strip() == "Inside"
+
+
+# A Word file with tracked changes is imported as its "Simple Markup" view shows it: what was
+# inserted is there, what was deleted or moved away is not, and nothing is left of a deleted
+# paragraph or table row.
+def test_docx_tracked_changes_count_as_accepted():
+    def run(text: str, kind: str = "t") -> str:
+        return f'<w:r><w:{kind} xml:space="preserve">{text}</w:{kind}></w:r>'
+
+    who = 'w:id="1" w:author="A" w:date="2026-12-01T10:00:00Z"'
+    moved = "The moved sentence."
+    body = (
+        # A word replaced inside a paragraph, with a tab and a line break deleted too.
+        f'<w:p>{run("We ")}<w:del {who}>{run("had", "delText")}<w:r><w:tab/><w:br/></w:r></w:del>'
+        f'<w:ins {who}>{run("got")}</w:ins>{run(" two scanners.")}</w:p>'
+        # A paragraph moved down: its text and its end are marked at the old place.
+        f'<w:p><w:pPr><w:rPr><w:moveFrom {who}/></w:rPr></w:pPr>'
+        f'<w:moveFromRangeStart w:id="2" w:name="move1"/><w:moveFrom {who}>{run(moved)}</w:moveFrom>'
+        '<w:moveFromRangeEnd w:id="2"/></w:p>'
+        # A whole paragraph deleted.
+        f'<w:p><w:pPr><w:rPr><w:del {who}/></w:rPr></w:pPr>'
+        f'<w:del {who}>{run("Gone.", "delText")}</w:del></w:p>'
+        # Only the end of a paragraph deleted: it runs on into the next one.
+        f'<w:p><w:pPr><w:rPr><w:del {who}/></w:rPr></w:pPr>{run("First half, ")}</w:p>'
+        f'<w:p>{run("second half.")}</w:p>'
+        f'<w:p><w:moveTo {who}>{run(moved)}</w:moveTo></w:p>'
+        # A deleted table row beside one that stays.
+        f'<w:tbl><w:tr><w:trPr><w:del {who}/></w:trPr><w:tc><w:p><w:del {who}>'
+        f'{run("Old row", "delText")}</w:del></w:p></w:tc></w:tr>'
+        f'<w:tr><w:tc><w:p>{run("New row")}</w:p></w:tc></w:tr></w:tbl>'
+    )
+    text, note = documents._extract_docx_text_sync(make_docx([], body=body))
+    assert text.split("\n") == [
+        "We got two scanners.", "First half, second half.", moved, "New row",
+    ]
+    assert note == "Its tracked changes were taken as accepted."
+
+
+# A paragraph whose end was deleted runs on into the next one beside it: not into a text box
+# attached to it, and not into the next cell of a table.
+def test_docx_joined_paragraphs_stay_in_their_box_or_cell():
+    def paragraph(text: str, joined: bool = False, inside: str = "") -> str:
+        end = '<w:pPr><w:rPr><w:del w:id="1"/></w:rPr></w:pPr>' if joined else ""
+        return f'<w:p>{end}<w:r><w:t xml:space="preserve">{text}</w:t></w:r>{inside}</w:p>'
+
+    box = "<w:r><w:pict><w:txbxContent>{}</w:txbxContent></w:pict></w:r>"
+    note = box.format(paragraph("Box, ", joined=True) + paragraph("joined."))
+    assert docx_text(make_docx([], body=(
+        paragraph("One, ", joined=True, inside=note) + paragraph("two, ", joined=True)
+        + paragraph("three.") + paragraph("After.")
+    ))).split("\n") == ["One, two, three.", "Box, joined.", "After."]
+
+    cells = "".join(
+        f"<w:tc>{content}</w:tc>" for content in (paragraph("Cell 1", joined=True), paragraph("Cell 2"))
+    )
+    table = f"<w:tbl><w:tr>{cells}</w:tr></w:tbl>"
+    assert docx_text(make_docx([], body=table)).split("\n") == ["Cell 1", "Cell 2"]
+    before_table = paragraph("Before.", joined=True) + table + paragraph("After.")
+    assert docx_text(make_docx([], body=before_table)).split("\n") == [
+        "Before.", "Cell 1", "Cell 2", "After.",
+    ]
+
+
+# Footnotes and comments are not part of the text; the researcher is told.
+def test_docx_names_the_footnotes_and_comments_it_leaves_out():
+    body = (
+        '<w:p><w:r><w:t>Text</w:t></w:r><w:r><w:footnoteReference w:id="2"/></w:r>'
+        '<w:r><w:endnoteReference w:id="2"/></w:r><w:r><w:commentReference w:id="0"/></w:r></w:p>'
+    )
+    assert documents._extract_docx_text_sync(make_docx([], body=body)) == (
+        "Text", "2 footnotes and 1 comment were left out.",
+    )
+    one = '<w:p><w:r><w:t>Text</w:t></w:r><w:r><w:commentReference w:id="0"/></w:r></w:p>'
+    assert documents._extract_docx_text_sync(make_docx([], body=one))[1] == "1 comment was left out."
+    # Each once: Word writes a text box twice, and one in a deleted passage is gone with it.
+    mark = '<w:r><w:footnoteReference w:id="2"/></w:r>'
+    twice = (
+        "<w:p><w:r><mc:AlternateContent>"
+        f'<mc:Choice Requires="w"><w:txbxContent><w:p>{mark}<w:r><w:t>Box</w:t></w:r></w:p>'
+        f"</w:txbxContent></mc:Choice><mc:Fallback><w:txbxContent><w:p>{mark}</w:p>"
+        f'</w:txbxContent></mc:Fallback></mc:AlternateContent></w:r><w:del w:id="1">{mark}</w:del></w:p>'
+    )
+    assert documents._extract_docx_text_sync(make_docx([], body=twice))[1] == (
+        "Its tracked changes were taken as accepted. 1 footnote was left out."
+    )
+    assert documents._extract_docx_text_sync(make_docx(["Plain"])) == ("Plain", "")
+
+
+# The tab stops of a paragraph (a hanging indent for the speakers' names) are not tabs.
+def test_docx_tab_stops_are_not_part_of_the_text():
+    body = (
+        '<w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="1418"/><w:tab w:val="left" w:pos="2000"/>'
+        "</w:tabs></w:pPr><w:r><w:t>I:</w:t></w:r><w:r><w:tab/><w:t>How did it start?</w:t></w:r></w:p>"
+    )
+    assert docx_text(make_docx([], body=body)) == "I:\tHow did it start?"
 
 
 # Keep fallback text when the preferred representation has no extractable Word text.
@@ -83,7 +186,7 @@ def test_docx_uses_text_fallback_for_nontext_choice():
         "<mc:Fallback><w:r><w:t>Fallback text</w:t></w:r></mc:Fallback>"
         "</mc:AlternateContent></w:p>"
     )
-    assert documents._extract_docx_text_sync(make_docx([], body=body)) == "Fallback text"
+    assert docx_text(make_docx([], body=body)) == "Fallback text"
 
 
 @pytest.mark.asyncio
@@ -115,7 +218,7 @@ async def test_docx_imports_as_text_and_other_office_formats_are_refused(tmp_pat
             upload(b"{\\rtf1 hello}", "old.rtf"),
         ],
     )
-    assert [d["name"] for d in result["documents"]] == ["bulk.docx"]
+    assert [(d["name"], d["note"]) for d in result["documents"]] == [("bulk.docx", "")]
     assert {s["name"]: s["reason"] for s in result["skipped"]} == {
         "broken.docx": "could not be read",
         "old.rtf": documents.UNSUPPORTED_MESSAGE,
@@ -235,15 +338,14 @@ async def test_ai_exclusions_are_set_exactly_per_project(tmp_path, use_data_dir)
     assert flags == {guide["id"]: 0, interview["id"]: 1}
 
 
-# The transcription model is one of the offered Whisper models, and the interface offers
-# the same ones.
+# The speech model is one of the offered models, and the interface offers the same ones.
 @pytest.mark.asyncio
-async def test_whisper_model_setting_accepts_only_offered_models(tmp_path, use_data_dir):
+async def test_speech_model_setting_accepts_only_offered_models(tmp_path, use_data_dir):
     from aqda.routers import settings as settings_router
 
     use_data_dir(tmp_path / "whisper")
     await db_module.init_db()
-    assert (await settings_router.get_settings())["whisper_model"] == "base"
+    assert (await settings_router.get_settings())["whisper_model"] == settings_router.SPEECH_MODELS[0]
     saved = await settings_router.update_settings(
         [settings_router.SettingUpdate(key="whisper_model", value="large-v3-turbo")]
     )
@@ -255,24 +357,28 @@ async def test_whisper_model_setting_accepts_only_offered_models(tmp_path, use_d
     assert refused.value.status_code == 422
     assert (await settings_router.get_settings())["whisper_model"] == "large-v3-turbo"
 
-    listed = Path(__file__).resolve().parents[1] / "aqda/frontend/src/components/whisperModels.ts"
-    block = listed.read_text(encoding="utf-8").split("const WHISPER_MODELS", 1)[1].split("];", 1)[0]
-    assert re.findall(r"name: '([^']+)'", block) == settings_router.WHISPER_MODELS
+    listed = Path(__file__).resolve().parents[1] / "aqda/frontend/src/components/speechModels.ts"
+    block = listed.read_text(encoding="utf-8").split("const SPEECH_MODELS", 1)[1].split("\n];", 1)[0]
+    assert re.findall(r"name: '([^']+)'", block) == settings_router.SPEECH_MODELS
+    # Both name the same command for installing the transcription extension.
+    assert f"INSTALL_EXTENSION = '{INSTALL_EXTENSION}'" in listed.read_text(encoding="utf-8")
 
 
 # Without the audio extension the Settings page is told so; with it, only models that the
-# installed faster-whisper knows are offered.
+# installed version can run are offered: an older one has no library for Cohere's models.
 @pytest.mark.asyncio
-async def test_whisper_status_reports_usable_models(monkeypatch):
+async def test_status_reports_usable_speech_models(tmp_path, use_data_dir, monkeypatch):
     import sys
     import types
+    from importlib.machinery import ModuleSpec
 
     from aqda.routers import settings as settings_router
 
+    use_data_dir(tmp_path / "status")
     monkeypatch.setitem(sys.modules, "faster_whisper", None)
     monkeypatch.setitem(sys.modules, "faster_whisper.utils", None)
     monkeypatch.setattr(settings_router, "compression_available", lambda: False)
-    assert await settings_router.whisper_models() == {
+    assert await settings_router.speech_models() == {
         "installed": False, "models": [], "downloaded": [], "speaker_labels": False,
         "compression": False,
     }
@@ -282,10 +388,17 @@ async def test_whisper_status_reports_usable_models(monkeypatch):
     monkeypatch.setitem(sys.modules, "faster_whisper", types.ModuleType("faster_whisper"))
     monkeypatch.setitem(sys.modules, "faster_whisper.utils", old)
     monkeypatch.setattr(settings_router, "speaker_labels_installed", lambda: True)
-    assert await settings_router.whisper_models() == {
-        "installed": True, "models": ["tiny", "base", "small", "medium", "large-v3"],
+    monkeypatch.setattr("importlib.util.find_spec", lambda name: None)
+    whisper = ["tiny", "base", "small", "medium", "large-v3"]
+    assert await settings_router.speech_models() == {
+        "installed": True, "models": whisper,
         "downloaded": [], "speaker_labels": True, "compression": False,
     }
+    monkeypatch.setattr("importlib.util.find_spec", lambda name: ModuleSpec(name, None))
+    status = await settings_router.speech_models()
+    assert status["models"] == [
+        "cohere-transcribe-2.0-nano", "cohere-transcribe-2.0", *whisper
+    ]
 
 
 # A stand-in for faster-whisper that "hears" a fixed text, so transcription can be tested.
@@ -302,7 +415,7 @@ def fake_whisper(monkeypatch, texts: list[str]):
         def __init__(self, name, **kwargs):
             self.name = name
 
-        def transcribe(self, path, word_timestamps=False):
+        def transcribe(self, path, **options):
             return [Segment(number, text) for number, text in enumerate(texts)], None
 
     module = types.ModuleType("faster_whisper")
@@ -334,7 +447,7 @@ async def test_transcribing_again_replaces_the_transcript_and_what_pointed_into_
         await db.close()
 
     fake_whisper(monkeypatch, ["The council promised housing.", "Nobody believed it."])
-    first = await documents.transcribe_audio(doc_id)
+    first = await documents.transcribe_audio(doc_id, model="base")
     assert first["transcript"] == "The council promised housing. Nobody believed it."
     assert "replaced" not in first
     # Beside the text: the model, and where the paragraph sits in the text and in time.
@@ -365,11 +478,11 @@ async def test_transcribing_again_replaces_the_transcript_and_what_pointed_into_
     # Without the explicit request nothing happens to the transcript or the coding.
     fake_whisper(monkeypatch, ["A better transcript."])
     with pytest.raises(HTTPException) as refused:
-        await documents.transcribe_audio(doc_id)
+        await documents.transcribe_audio(doc_id, model="base")
     assert refused.value.status_code == 409
     assert len(await codings.list_codings(document_id=doc_id)) == 1
 
-    again = await documents.transcribe_audio(doc_id, replace=True)
+    again = await documents.transcribe_audio(doc_id, replace=True, model="base")
     assert again["transcript"] == "A better transcript."
     assert again["replaced"]["coding_count"] == 1 and again["replaced"]["memo_count"] == 1
     assert (tmp_path / "again" / "backups" / again["replaced"]["backup"]).exists()
@@ -382,7 +495,7 @@ async def test_transcribing_again_replaces_the_transcript_and_what_pointed_into_
 
     # Nothing coded on it: replaced without a backup.
     fake_whisper(monkeypatch, ["A third transcript."])
-    third = await documents.transcribe_audio(doc_id, replace=True)
+    third = await documents.transcribe_audio(doc_id, replace=True, model="base")
     assert third["transcript"] == "A third transcript."
     assert third["replaced"] == {"coding_count": 0, "trashed_coding_count": 0, "memo_count": 0}
     assert third["transcript_info"]["model"] == "base"
@@ -442,7 +555,7 @@ async def test_a_late_second_transcription_does_not_replace_the_first(
 
     monkeypatch.setattr(documents, "transcribe_recording", second_request)
     with pytest.raises(HTTPException) as refused:
-        await documents.transcribe_audio(doc_id)
+        await documents.transcribe_audio(doc_id, model="base")
     assert refused.value.status_code == 409
     assert (await documents.get_document(doc_id))["transcript"] == "First transcript."
     assert len(await codings.list_codings(document_id=doc_id)) == 1
@@ -455,7 +568,7 @@ async def test_a_late_second_transcription_does_not_replace_the_first(
     documents._TRANSCRIBING.add(other)
     try:
         with pytest.raises(HTTPException) as busy:
-            await documents.transcribe_audio(other)
+            await documents.transcribe_audio(other, model="base")
         assert busy.value.status_code == 409 and "already being transcribed" in busy.value.detail
     finally:
         documents._TRANSCRIBING.discard(other)
@@ -483,7 +596,7 @@ async def test_replacing_a_transcript_counts_and_backs_up_codings_in_the_trash(
     }
 
     fake_whisper(monkeypatch, ["A new transcript."])
-    again = await documents.transcribe_audio(doc_id, replace=True)
+    again = await documents.transcribe_audio(doc_id, replace=True, model="base")
     assert again["replaced"]["trashed_coding_count"] == 1
     assert (tmp_path / "trash" / "backups" / again["replaced"]["backup"]).exists()
 
@@ -500,7 +613,7 @@ async def test_json_export_holds_transcript_times_as_data(tmp_path, use_data_dir
     project = (await projects.create_project(projects.ProjectCreate(name="Audio")))["id"]
     doc_id = await make_recording(project)
     fake_whisper(monkeypatch, ["One sentence.", "Another one."])
-    await documents.transcribe_audio(doc_id)
+    await documents.transcribe_audio(doc_id, model="base")
 
     response = await export.export_json(project)
     chunks = [chunk async for chunk in response.body_iterator]
@@ -524,7 +637,7 @@ async def test_a_transcription_shows_progress_and_can_be_stopped(
     project = (await projects.create_project(projects.ProjectCreate(name="Audio")))["id"]
     doc_id = await make_recording(project)
     fake_whisper(monkeypatch, [])
-    assert await documents.transcribe_progress(doc_id) == {"running": False}
+    assert await documents.transcribe_progress(doc_id) == {"running": False, "failed": None}
     assert await documents.cancel_transcription(doc_id) == {"running": False}
 
     at_work = threading.Event()
@@ -537,7 +650,7 @@ async def test_a_transcription_shows_progress_and_can_be_stopped(
         raise transcription.TranscriptionCancelled()
 
     monkeypatch.setattr(documents, "transcribe_recording", long_transcription)
-    request = asyncio.create_task(documents.transcribe_audio(doc_id))
+    request = asyncio.create_task(documents.transcribe_audio(doc_id, model="base"))
     while not at_work.is_set():
         await asyncio.sleep(0.01)
     progress = await documents.transcribe_progress(doc_id)
@@ -549,14 +662,96 @@ async def test_a_transcription_shows_progress_and_can_be_stopped(
         await request
     assert stopped.value.status_code == 409 and "stopped" in stopped.value.detail
     assert (await documents.get_document(doc_id))["transcript"] is None
-    assert await documents.transcribe_progress(doc_id) == {"running": False}
+    assert await documents.transcribe_progress(doc_id) == {"running": False, "failed": None}
 
     # The next recording gets its turn: the one that was stopped does not hold up the queue.
     monkeypatch.setattr(
         documents, "transcribe_recording",
         lambda *args: ("Done.", transcription.transcript_info("base", 0, [])),
     )
-    assert (await documents.transcribe_audio(doc_id))["transcript"] == "Done."
+    assert (await documents.transcribe_audio(doc_id, model="base"))["transcript"] == "Done."
+
+
+# Closing AQDA ends a transcription, but only when the researcher has agreed: the program
+# would otherwise go on after "AQDA is closed" and store the transcript in the end.
+@pytest.mark.asyncio
+async def test_closing_aqda_stops_a_transcription(tmp_path, use_data_dir, monkeypatch):
+    from types import SimpleNamespace
+
+    from aqda.routers import system
+    from aqda.services import transcription
+
+    use_data_dir(tmp_path / "closing")
+    await db_module.init_db()
+    project = (await projects.create_project(projects.ProjectCreate(name="Audio")))["id"]
+    doc_id = await make_recording(project, "The old transcript.")
+    fake_whisper(monkeypatch, [])
+
+    def work(path, model, speakers, folder, report, cancelled):
+        report("transcribing", 0.4)
+        while not cancelled():
+            time.sleep(0.01)
+        return "Finished in spite of that.", transcription.transcript_info(model, 0, [])
+
+    monkeypatch.setattr(documents, "transcribe_recording", work)
+    server = SimpleNamespace(should_exit=False)
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(uvicorn_server=server)))
+    running = asyncio.create_task(
+        documents.transcribe_audio(doc_id, replace=True, model="base", request=request)
+    )
+    while not (await documents.transcribe_progress(doc_id)).get("stage") == "transcribing":
+        await asyncio.sleep(0.01)
+
+    answer = await system.shutdown_aqda(request)
+    await asyncio.sleep(0.3)
+    assert (answer["closing"], answer["transcribing"], server.should_exit) == (False, True, False)
+    assert not running.done()
+
+    assert (await system.shutdown_aqda(request, stop_transcription=True))["closing"] is True
+    with pytest.raises(HTTPException) as stopped:
+        await asyncio.wait_for(running, timeout=5)
+    assert stopped.value.detail == documents.STOPPED_MESSAGE
+    assert (await documents.get_document(doc_id))["transcript"] == "The old transcript."
+
+
+# Why a transcription failed can still be learned after the page was loaded again, until the
+# next one begins. One that was stopped has not failed.
+@pytest.mark.asyncio
+async def test_a_failed_transcription_is_remembered(tmp_path, use_data_dir, monkeypatch):
+    from aqda.services import transcription
+
+    use_data_dir(tmp_path / "failed")
+    await db_module.init_db()
+    project = (await projects.create_project(projects.ProjectCreate(name="Audio")))["id"]
+    doc_id = await make_recording(project)
+    fake_whisper(monkeypatch, [])
+    asked = []
+
+    def work(path, model, *more):
+        asked.append(model)
+        raise outcome
+
+    monkeypatch.setattr(documents, "transcribe_recording", work)
+
+    async def attempt() -> str | None:
+        with pytest.raises(HTTPException):
+            await documents.transcribe_audio(doc_id)
+        return (await documents.transcribe_progress(doc_id))["failed"]
+
+    outcome = transcription.TranscriptionError("No internet connection.")
+    assert await attempt() == "No internet connection."
+    outcome = transcription.TranscriptionCancelled()
+    assert await attempt() is None
+
+    # A model that AQDA no longer offers is not looked for: the first of the list is taken.
+    db = await db_module.get_db()
+    try:
+        await db.execute("UPDATE setting SET value='large-v1' WHERE key='whisper_model'")
+        await db.commit()
+    finally:
+        await db.close()
+    await attempt()
+    assert asked == [transcription.SPEECH_MODELS[0]] * 3
 
 
 # Windows line ends become single line ends on import, so positions count one per line end.
@@ -586,7 +781,7 @@ async def test_json_export_holds_no_transcript_text(tmp_path, use_data_dir, monk
     project = (await projects.create_project(projects.ProjectCreate(name="Audio")))["id"]
     doc_id = await make_recording(project)
     fake_whisper(monkeypatch, ["A sentence nobody else should read."])
-    await documents.transcribe_audio(doc_id)
+    await documents.transcribe_audio(doc_id, model="base")
     response = await export.export_json(project)
     body = b"".join([c if isinstance(c, bytes) else c.encode() async for c in response.body_iterator])
     assert b"nobody else should read" not in body
@@ -621,7 +816,7 @@ async def test_a_late_stop_keeps_the_old_transcript_and_its_codings(
 
     monkeypatch.setattr(documents, "transcribe_recording", finishes_while_stop_is_asked)
     with pytest.raises(HTTPException) as stopped:
-        await documents.transcribe_audio(doc_id, replace=True)
+        await documents.transcribe_audio(doc_id, replace=True, model="base")
     assert stopped.value.status_code == 409 and "stopped" in stopped.value.detail
     assert (await documents.get_document(doc_id))["transcript"] == "Old transcript text."
     assert len(await codings.list_codings(document_id=doc_id)) == 1
@@ -634,9 +829,9 @@ async def test_a_late_stop_keeps_the_old_transcript_and_its_codings(
         documents._PROGRESS.pop(doc_id, None)
 
 
-# The model list marks the Whisper models that are already on this computer.
+# The model list marks the speech models that are already on this computer.
 @pytest.mark.asyncio
-async def test_downloaded_whisper_models_are_reported(monkeypatch):
+async def test_downloaded_speech_models_are_reported(tmp_path, use_data_dir, monkeypatch):
     import sys
     import types
 
@@ -654,8 +849,15 @@ async def test_downloaded_whisper_models_are_reported(monkeypatch):
     monkeypatch.setitem(sys.modules, "faster_whisper.utils", utils)
     monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
     monkeypatch.setattr(settings_router, "speaker_labels_installed", lambda: False)
-    status = await settings_router.whisper_models()
+    monkeypatch.setattr("importlib.util.find_spec", lambda name: None)
+    models = use_data_dir(tmp_path / "models-here") / "models"
+    models.mkdir()
+    (models / "cohere-transcribe-2.0.part").write_bytes(b"half of it")
+    status = await settings_router.speech_models()
     assert status["models"] == ["tiny", "base", "small"] and status["downloaded"] == ["base"]
+    (models / "cohere-transcribe-2.0-nano.gguf").write_bytes(b"model")
+    status = await settings_router.speech_models()
+    assert status["downloaded"] == ["cohere-transcribe-2.0-nano", "base"]
 
 
 # A memo cannot be put on a "passage" of an image, which has no text.
@@ -927,3 +1129,81 @@ async def test_a_file_that_cannot_be_stored_does_not_end_the_import(
     stored = await documents.list_documents(project_id=project["id"])
     assert sorted(d["name"] for d in stored) == ["doc-0.txt", "doc-2.txt"]
     assert (await projects.get_project(project["id"]))["revision"] == 2
+
+
+# Values of a variable corrected by hand are kept when the file names are read again; they are
+# replaced only when the researcher says so.
+@pytest.mark.asyncio
+async def test_reading_file_names_keeps_corrected_values_unless_told_otherwise(
+    tmp_path, use_data_dir
+):
+    use_data_dir(tmp_path / "file-names")
+    await db_module.init_db()
+    project = await projects.create_project(projects.ProjectCreate(name="Names"))
+    first = await documents.upload_document(project["id"], upload(b"one", "Interview_1_F35.txt"))
+    await documents.upload_document(project["id"], upload(b"two", "Interview_2_M41.txt"))
+    with pytest.raises(HTTPException) as missing:
+        await documents.parse_variables_bulk(project["id"])
+    assert missing.value.status_code == 400
+
+    db = await db_module.get_db()
+    try:
+        await db.execute(
+            "UPDATE setting SET value=? WHERE key='filename_pattern'",
+            (r"_(?P<gender>[FM])(?P<age>\d+)$",),
+        )
+        await db.commit()
+    finally:
+        await db.close()
+    await documents.set_variables(
+        first["id"], [documents.VariableUpdate(key="age", value="53 (corrected)")]
+    )
+
+    read = await documents.parse_variables_bulk(project["id"])
+    assert (read["updated"], read["total"]) == (2, 2)
+    assert read["differing"] == [{
+        "document_id": first["id"], "document": "Interview_1_F35.txt", "key": "age",
+        "value": "53 (corrected)", "in_name": "35",
+    }]
+    listed = {d["name"]: d["variables"] for d in await documents.list_documents(project["id"])}
+    assert listed["Interview_1_F35.txt"] == {"age": "53 (corrected)", "gender": "F"}
+    assert listed["Interview_2_M41.txt"] == {"age": "41", "gender": "M"}
+
+    # Corrected once more, in another window, while the question was open: only what the
+    # researcher saw is replaced.
+    agreed = [documents.ReplacedValue(**item) for item in read["differing"]]
+    await documents.set_variables(first["id"], [documents.VariableUpdate(key="age", value="54")])
+    kept = await documents.parse_variables_bulk(project["id"], agreed)
+    assert kept["updated"] == 0 and [item["value"] for item in kept["differing"]] == ["54"]
+
+    # Nor is it replaced by something the question did not show.
+    other = [documents.ReplacedValue(**{**item, "in_name": "99"}) for item in kept["differing"]]
+    assert (await documents.parse_variables_bulk(project["id"], other))["updated"] == 0
+
+    agreed = [documents.ReplacedValue(**item) for item in kept["differing"]]
+    replaced = await documents.parse_variables_bulk(project["id"], agreed)
+    assert replaced == {"updated": 1, "total": 2, "differing": []}
+    listed = {d["name"]: d["variables"] for d in await documents.list_documents(project["id"])}
+    assert listed["Interview_1_F35.txt"]["age"] == "35"
+
+
+# A variable is removed by an empty value, whatever its name looks like in an address.
+@pytest.mark.asyncio
+async def test_a_variable_with_a_slash_in_its_name_can_be_removed(tmp_path, use_data_dir):
+    use_data_dir(tmp_path / "slash")
+    await db_module.init_db()
+    project = await projects.create_project(projects.ProjectCreate(name="Slash"))
+    doc = await documents.upload_document(project["id"], upload(b"text", "a.txt"))
+    names = ["Gender (m/f/d)", "..", "50 %", "a?b#c"]
+    saved = await documents.set_variables(
+        doc["id"], [documents.VariableUpdate(key=name, value="x") for name in names]
+    )
+    assert sorted(saved) == sorted(names)
+    left = await documents.set_variables(
+        doc["id"], [documents.VariableUpdate(key=name, value="") for name in names]
+    )
+    assert left == {}
+    # A name that comes twice has its last value.
+    twice = [documents.VariableUpdate(key="age", value=value) for value in ("35", "", "36")]
+    assert await documents.set_variables(doc["id"], twice) == {"age": "36"}
+    assert await documents.set_variables(doc["id"], twice[:2]) == {}

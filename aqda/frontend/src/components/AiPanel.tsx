@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect, useMemo } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  Sparkles, Search, Wand2, X, Power, RefreshCw,
+  Search, Wand2, X, Power, RefreshCw,
   ShieldCheck, GitBranch, BookOpen, Settings2, Check, EyeOff,
 } from 'lucide-react';
 import {
@@ -12,6 +12,8 @@ import {
 import { AnswerTiming, GenerationProgress } from './GenerationProgress';
 import { ModelRunsEntry, ModelRunsPanel } from './ModelRunsPanel';
 import { codeDepths, indentedName } from './codeOrder';
+import { readableError } from './codingFields';
+import { PanelActions } from './Panel';
 
 interface Props {
   projectId: number;
@@ -70,9 +72,11 @@ function DocumentExclusions({ projectId, disabled }: { projectId: number; disabl
     setDraft(new Set(excluded));
     setStartedFrom(excluded);
     setOpenedWith(docs.map((d) => d.id));
+    saveMut.reset();
   };
 
   const saveMut = useMutation({
+    meta: { showsOwnError: true },
     mutationFn: (ids: number[]) => documentsApi.setAiExclusions(projectId, ids, openedWith, startedFrom),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['documents', projectId] });
@@ -93,15 +97,14 @@ function DocumentExclusions({ projectId, disabled }: { projectId: number; disabl
     return (
       <div className="mb-2 px-1 flex items-center justify-between gap-2 text-[11px]">
         <span className="flex items-center gap-1 text-gray-500">
-          <EyeOff size={11} />
-          {excludedCount
-            ? `${excludedCount} document${excludedCount === 1 ? '' : 's'} excluded`
-            : 'No documents excluded'}
+          {excludedCount > 0 && (<>
+            <EyeOff size={11} /> {excludedCount} document{excludedCount === 1 ? '' : 's'} excluded
+          </>)}
         </span>
         <button
           onClick={openChoice}
           disabled={disabled || docs.length === 0}
-          className="text-purple-600 hover:text-purple-700 disabled:opacity-40"
+          className="shrink-0 text-purple-600 hover:text-purple-700 disabled:opacity-40"
         >
           Exclude documents…
         </button>
@@ -142,7 +145,7 @@ function DocumentExclusions({ projectId, disabled }: { projectId: number; disabl
         </p>
       )}
       {saveMut.error && (
-        <p className="mt-1 text-[11px] text-red-600">{saveMut.error.message.replace(/^\d{3}:\s*/, '')}</p>
+        <p className="mt-1 text-[11px] text-red-600">{readableError(saveMut.error)}</p>
       )}
       <div className="mt-2 flex gap-1">
         <button
@@ -154,7 +157,8 @@ function DocumentExclusions({ projectId, disabled }: { projectId: number; disabl
         </button>
         <button
           onClick={() => { setDraft(null); setOpenedWith([]); }}
-          className="rounded bg-white px-2 py-1 text-xs text-gray-500 hover:bg-gray-100"
+          disabled={saveMut.isPending}
+          className="rounded bg-white px-2 py-1 text-xs text-gray-500 hover:bg-gray-100 disabled:opacity-50"
         >
           Cancel
         </button>
@@ -495,12 +499,9 @@ export function AiPanel({ projectId, codes, active, onNavigate }: Props) {
       <ModelRunsPanel projectId={projectId} onOpenDocument={(docId) => onNavigate(docId)} onClose={() => setShowRuns(false)} />
     )}
     <div className={`p-2 flex flex-col flex-1 min-h-0 ${showRuns ? 'hidden' : ''}`}>
-      {/* Header with Ollama status */}
-      <div className="px-1 mb-3 flex items-center justify-between">
-        <span className="text-xs font-medium text-gray-500 uppercase tracking-wide flex items-center gap-1.5">
-          <Sparkles size={12} /> AI Assistant
-        </span>
-        <div className="flex items-center gap-2">
+      {/* Ollama status and model settings, in the panel's heading row */}
+      {!showRuns && <PanelActions>
+        <div className="flex items-center gap-2 pr-1">
           <span className={`w-1.5 h-1.5 rounded-full ${isRunning ? 'bg-green-500' : 'bg-red-400'}`} />
           {!isRunning ? (
             <button
@@ -523,10 +524,10 @@ export function AiPanel({ projectId, codes, active, onNavigate }: Props) {
             className={`text-gray-400 hover:text-gray-600 ${showSettings ? 'text-purple-600' : ''}`}
             title="Model settings"
           >
-            <Settings2 size={12} />
+            <Settings2 size={14} />
           </button>
         </div>
-      </div>
+      </PanelActions>}
 
       {/* Model settings (collapsible) */}
       {showSettings && (
@@ -773,7 +774,7 @@ export function AiPanel({ projectId, codes, active, onNavigate }: Props) {
                 <div className="flex items-center gap-2 mb-1.5">
                   <div className="flex-1 h-1.5 bg-gray-100 rounded-full overflow-hidden">
                     <div
-                      className={`h-full rounded-full ${cr.avg_similarity > 0.7 ? 'bg-green-400' : cr.avg_similarity > 0.4 ? 'bg-yellow-400' : 'bg-red-400'}`}
+                      className="h-full rounded-full bg-purple-300"
                       style={{ width: `${Math.max(5, cr.avg_similarity * 100)}%` }}
                     />
                   </div>
@@ -805,7 +806,7 @@ export function AiPanel({ projectId, codes, active, onNavigate }: Props) {
                     ))}
                   </div>
                 ) : (
-                  <p className="text-[10px] text-green-600">All segments consistent</p>
+                  <p className="text-[10px] text-gray-500">No segment stands out</p>
                 )}
               </div>
             ))}
@@ -888,19 +889,23 @@ export function AiPanel({ projectId, codes, active, onNavigate }: Props) {
         {definitionResult && (
           <div className="space-y-2">
             <div className="border border-gray-100 rounded-md p-3 bg-gray-50/50">
-              <p className="text-xs text-gray-500 mb-1.5">
-                {definitionResult.segment_count < definitionResult.total_segments
-                  ? `Generated from ${definitionResult.segment_count} of ${definitionResult.total_segments} coded segments, spread over all of them; the rest did not fit the model's context window`
-                  : `Generated from ${definitionResult.total_segments} coded segment${definitionResult.total_segments !== 1 ? 's' : ''}`}
-              </p>
+              {definitionResult.total_segments > 0 && (
+                <p className="text-xs text-gray-500 mb-1.5">
+                  {definitionResult.segment_count < definitionResult.total_segments
+                    ? `Generated from ${definitionResult.segment_count} of ${definitionResult.total_segments} coded segments, spread over all of them; the rest did not fit the model's context window`
+                    : `Generated from ${definitionResult.total_segments} coded segment${definitionResult.total_segments !== 1 ? 's' : ''}`}
+                </p>
+              )}
               <p className="text-sm text-gray-800 leading-relaxed whitespace-pre-wrap">
                 {definitionResult.definition}
               </p>
               <AnswerTiming timing={definitionResult.timing} className="mt-1.5" />
             </div>
-            <p className="text-[10px] text-gray-400 px-1 italic">
-              Copy this definition to your code's description field if you'd like to keep it.
-            </p>
+            {definitionResult.total_segments > 0 && (
+              <p className="text-[10px] text-gray-400 px-1 italic">
+                Copy this definition to your code's description field if you'd like to keep it.
+              </p>
+            )}
           </div>
         )}
       </div>

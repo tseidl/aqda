@@ -6,6 +6,7 @@ import json
 import re
 import time
 import unicodedata
+from collections import Counter
 from datetime import datetime, timezone
 from fastapi import APIRouter, HTTPException, Request, Response, UploadFile, File, Form
 from fastapi.responses import StreamingResponse
@@ -20,7 +21,8 @@ from aqda.services.document_text import (
 )
 from aqda.services.transcription import (
     MAX_SPEAKERS,
-    WHISPER_MODELS,
+    INSTALL_EXTENSION,
+    SPEECH_MODELS,
     TranscriptionCancelled,
     TranscriptionError,
     transcribe_recording,
@@ -339,8 +341,11 @@ def _detect_source_type(filename: str) -> str:
     return 'text'
 
 
-async def _read_upload_text(filename: str, content_bytes: bytes) -> tuple[str, str]:
-    """Return (stored source_type, content) for an upload; raises ValueError if unreadable."""
+async def _read_upload_text(filename: str, content_bytes: bytes) -> tuple[str, str, str]:
+    """Return (stored source_type, content, note) for an upload; raises ValueError if unreadable.
+
+    The note tells the researcher what of the file is not in the text ("" if nothing).
+    """
     source_type = _detect_source_type(filename)
     if source_type == "unsupported":
         raise ValueError(UNSUPPORTED_MESSAGE)
@@ -355,23 +360,25 @@ async def _read_upload_text(filename: str, content_bytes: bytes) -> tuple[str, s
             "been downloaded to this computer, then import it again."
         )
     if source_type == "pdf":
-        return "pdf", await _extract_pdf_text(content_bytes)
+        return "pdf", await _extract_pdf_text(content_bytes), ""
     if source_type == "docx":
         # Word documents become plain text documents once their paragraphs are extracted.
-        return "text", await _extract_docx_text(content_bytes)
+        return "text", *await _extract_docx_text(content_bytes)
     if source_type == "image":
         ext = filename.rsplit('.', 1)[-1].lower()
         mime = f"image/{'jpeg' if ext in ('jpg', 'jpeg') else ext}"
-        return "image", f"data:{mime};base64,{base64.b64encode(content_bytes).decode('ascii')}"
+        encoded = base64.b64encode(content_bytes).decode("ascii")
+        return "image", f"data:{mime};base64,{encoded}", ""
     if source_type == "audio":
         ext = '.' + filename.rsplit('.', 1)[-1].lower()
         mime = AUDIO_MIME_MAP.get(ext, 'audio/mpeg')
-        return "audio", f"data:{mime};base64,{base64.b64encode(content_bytes).decode('ascii')}"
+        encoded = base64.b64encode(content_bytes).decode("ascii")
+        return "audio", f"data:{mime};base64,{encoded}", ""
     if content_bytes.startswith(b"SQLite format 3\x00"):
         raise ValueError(PROJECT_FILE_MESSAGE)
     if _looks_binary(content_bytes):
         raise ValueError(UNSUPPORTED_MESSAGE)
-    return "text", _decode_text_bytes(content_bytes)
+    return "text", _decode_text_bytes(content_bytes), ""
 
 
 # Imports go into a project that exists and is not in the Trash.
@@ -393,7 +400,7 @@ async def upload_document(
         raise HTTPException(413, _too_large_message(file.filename))
     filename = file.filename or "untitled"
     try:
-        source_type, text = await _read_upload_text(filename, content_bytes)
+        source_type, text, note = await _read_upload_text(filename, content_bytes)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     except Exception:
@@ -421,7 +428,7 @@ async def upload_document(
             "FROM document WHERE id=?",
             (doc_id,),
         )
-        return dict(await cursor.fetchone())
+        return {**dict(await cursor.fetchone()), "note": note}
     finally:
         await db.close()
 
@@ -453,7 +460,7 @@ async def upload_documents_bulk(
             # Isolate per-file extraction failures (e.g. a corrupt PDF) so one bad
             # file is skipped instead of aborting the whole batch before commit.
             try:
-                source_type, text = await _read_upload_text(filename, content_bytes)
+                source_type, text, note = await _read_upload_text(filename, content_bytes)
             except ValueError as exc:
                 skipped.append({"name": filename, "reason": str(exc)})
                 continue
@@ -493,7 +500,7 @@ async def upload_documents_bulk(
                     await db.rollback()
                 skipped.append({"name": filename, "reason": "could not be saved"})
                 continue
-            results.append(dict(stored))
+            results.append({**dict(stored), "note": note})
             # A recording is large: let it go before the next file is read.
             del text, content_bytes
         results.sort(key=lambda document: document["name"])
@@ -801,11 +808,27 @@ async def set_ai_exclusions(data: AiExclusionUpdate):
         await db.close()
 
 
+# A value in a document variable that the researcher saw and agreed to replace by the one in
+# the file name.
+class ReplacedValue(BaseModel):
+    document_id: int
+    key: str
+    value: str
+    in_name: str
+
+
 @router.post("/parse-variables")
-async def parse_variables_bulk(project_id: int):
-    """Re-parse filename variables for all documents in a project."""
+async def parse_variables_bulk(project_id: int, replace: list[ReplacedValue] | None = None):
+    """Read the variables from the file names of all documents in a project.
+
+    What is missing is filled in. A value that is there and differs may have been corrected
+    by hand: it is kept and listed in the answer. The interface shows the list, asks, and
+    sends it back as ``replace``; a value that was changed in the meantime is kept again.
+    """
+    agreed = {(item.document_id, item.key, item.value, item.in_name) for item in replace or []}
     db = await get_db()
     try:
+        await db.execute("BEGIN IMMEDIATE")
         cursor = await db.execute(
             "SELECT key, value FROM setting WHERE key IN ('filename_pattern', 'filename_variables')"
         )
@@ -818,16 +841,35 @@ async def parse_variables_bulk(project_id: int):
             "SELECT id, name FROM document WHERE project_id=?", (project_id,)
         )
         docs = await cursor.fetchall()
+        known = await _get_all_doc_variables(db, project_id)
         updated = 0
+        differing: list[dict] = []
         for doc in docs:
-            file_vars = _parse_filename_variables_cached(pattern_settings, doc["name"])
-            if file_vars:
-                if await _save_doc_variables(db, doc["id"], file_vars):
-                    updated += 1
+            current = known.get(doc["id"], {})
+            wanted: dict[str, str] = {}
+            in_name = _parse_filename_variables_cached(pattern_settings, doc["name"])
+            for key, value in in_name.items():
+                if not value.strip() or current.get(key) == value:
+                    continue
+                stored = current.get(key) or ""
+                if stored and (doc["id"], key, stored, value) not in agreed:
+                    differing.append({
+                        "document_id": doc["id"], "document": doc["name"], "key": key,
+                        "value": stored, "in_name": value,
+                    })
+                else:
+                    wanted[key] = value
+            if wanted:
+                await _save_doc_variables(db, doc["id"], wanted)
+                updated += 1
         if updated:
             await touch_project(db, project_id)
         await db.commit()
-        return {"updated": updated, "total": len(docs)}
+        return {"updated": updated, "total": len(docs), "differing": differing}
+    except Exception:
+        if db.in_transaction:
+            await db.rollback()
+        raise
     finally:
         await db.close()
 
@@ -1035,62 +1077,42 @@ async def delete_document(document_id: int):
     await _compact_after_recording_change()
 
 
-@router.get("/{document_id}/variables")
-async def get_variables(document_id: int):
-    db = await get_db()
-    try:
-        return await _get_doc_variables(db, document_id)
-    finally:
-        await db.close()
-
-
+# Set variables of a document; an empty value removes the variable. (Its name is part of the
+# data sent, never of the address: a name such as "Gender (m/f/d)" would break an address.)
 @router.put("/{document_id}/variables")
 async def set_variables(document_id: int, items: list[VariableUpdate]):
     db = await get_db()
     try:
+        await db.execute("BEGIN IMMEDIATE")
         cursor = await db.execute("SELECT project_id FROM document WHERE id=?", (document_id,))
         doc = await cursor.fetchone()
         if not doc:
             raise HTTPException(404, "Document not found")
         current = await _get_doc_variables(db, document_id)
         changed = False
-        for item in items:
-            if item.value.strip() and current.get(item.key) != item.value:
+        for key, value in {item.key: item.value for item in items}.items():
+            if value.strip() and current.get(key) != value:
                 await db.execute(
                     "INSERT INTO document_variable (document_id, key, value) "
                     "VALUES (?, ?, ?) "
                     "ON CONFLICT(document_id, key) DO UPDATE SET value=excluded.value",
-                    (document_id, item.key, item.value),
+                    (document_id, key, value),
                 )
                 changed = True
-            elif not item.value.strip() and item.key in current:
+            elif not value.strip() and key in current:
                 await db.execute(
                     "DELETE FROM document_variable WHERE document_id=? AND key=?",
-                    (document_id, item.key),
+                    (document_id, key),
                 )
                 changed = True
-        if changed and doc:
+        if changed:
             await touch_project(db, doc["project_id"])
         await db.commit()
         return await _get_doc_variables(db, document_id)
-    finally:
-        await db.close()
-
-
-@router.delete("/{document_id}/variables/{key}")
-async def delete_variable(document_id: int, key: str):
-    db = await get_db()
-    try:
-        cursor = await db.execute("SELECT project_id FROM document WHERE id=?", (document_id,))
-        doc = await cursor.fetchone()
-        deleted = await db.execute(
-            "DELETE FROM document_variable WHERE document_id=? AND key=?",
-            (document_id, key),
-        )
-        if doc and deleted.rowcount:
-            await touch_project(db, doc["project_id"])
-        await db.commit()
-        return await _get_doc_variables(db, document_id)
+    except Exception:
+        if db.in_transaction:
+            await db.rollback()
+        raise
     finally:
         await db.close()
 
@@ -1134,12 +1156,14 @@ def _read_zip_member(archive, name: str, limit: int) -> bytes:
     return data
 
 
-def _extract_docx_text_sync(content_bytes: bytes) -> str:
+def _extract_docx_text_sync(content_bytes: bytes) -> tuple[str, str]:
     """Extract paragraph text from a .docx with the standard library only.
 
     Every WordprocessingML paragraph (including those inside tables and text
     boxes) becomes one line; runs, tabs, and line breaks are joined in document
-    order. Formatting, images, and headers/footers are dropped.
+    order. Formatting, images, and headers/footers are dropped. Tracked changes count as
+    accepted, as in Word's "Simple Markup" view. Returns the text and a note for the
+    researcher on tracked changes, footnotes and comments ("" if the file has none).
     """
     import io
     import zipfile
@@ -1151,7 +1175,26 @@ def _extract_docx_text_sync(content_bytes: bytes) -> str:
     namespace = root.tag[1:root.tag.index("}")] if root.tag.startswith("{") else ""
     if namespace not in _WORD_NAMESPACES:
         raise ValueError("Not a Word document")
-    tag = {kind: f"{{{namespace}}}{kind}" for kind in ("p", "t", "tab", "br", "cr")}
+    tag = {
+        kind: f"{{{namespace}}}{kind}" for kind in (
+            "p", "pPr", "rPr", "t", "tab", "br", "cr", "tbl", "tr", "trPr", "tc", "txbxContent",
+            "ins", "del", "moveFrom", "moveTo",
+            "footnoteReference", "endnoteReference", "commentReference",
+        )
+    }
+    # Not part of the text: what a tracked change deleted, or moved away from here (its new
+    # place holds it as `moveTo`), and a paragraph's properties, whose tab stops carry the
+    # same name as a tab in the text.
+    skipped = (tag["del"], tag["moveFrom"], tag["pPr"])
+    # Where a tracked change marks a table row, or the end of a paragraph, as deleted.
+    deleted_row = [f"{tag['trPr']}/{tag['del']}"]
+    deleted_end = [f"{tag['pPr']}/{tag['rPr']}/{tag[kind]}" for kind in ("del", "moveFrom")]
+    # Marks in the text of what this import leaves out, counted for the note.
+    footnotes, comments = (tag["footnoteReference"], tag["endnoteReference"]), tag["commentReference"]
+    left_out: Counter[str] = Counter()
+
+    def marked(node, paths: list[str]) -> bool:
+        return any(node.find(path) is not None for path in paths)
 
     # Use one text-bearing alternative; this extractor does not render drawing formats.
     def content_children(node):
@@ -1164,14 +1207,23 @@ def _extract_docx_text_sync(content_bytes: bytes) -> str:
             if fallback is not None:
                 yield fallback
         else:
-            yield from node
-
-    def paragraphs(node):
-        """Yield paragraphs in document order, skipping duplicated fallback markup."""
-        for child in content_children(node):
-            if child.tag == tag["p"]:
+            for child in node:
+                if child.tag in skipped or (child.tag == tag["tr"] and marked(child, deleted_row)):
+                    continue
                 yield child
-            yield from paragraphs(child)
+
+    def paragraphs(node, holder):
+        """Yield paragraphs in document order, skipping duplicated fallback markup.
+
+        Each comes with its holder: the body, the table cell or the text box it stands in.
+        """
+        for child in content_children(node):
+            if child.tag == tag["tbl"]:
+                goes_on.pop(holder, None)  # a paragraph does not run on past a table
+            if child.tag == tag["p"]:
+                yield holder, child
+            opens = child.tag in (tag["tc"], tag["txbxContent"])
+            yield from paragraphs(child, child if opens else holder)
 
     def collect(node, parts: list[str]) -> None:
         """Gather one paragraph's own text; nested paragraphs are yielded separately."""
@@ -1184,18 +1236,52 @@ def _extract_docx_text_sync(content_bytes: bytes) -> str:
                 parts.append("\t")
             elif child.tag in (tag["br"], tag["cr"]):
                 parts.append("\n")
+            elif child.tag == comments or child.tag in footnotes:
+                left_out[child.tag] += 1
             else:
                 collect(child, parts)
 
-    lines = []
-    for paragraph in paragraphs(root):
+    lines: list[str] = []
+    # A paragraph whose end was deleted runs on into the next one of the same holder (not
+    # into a text box attached to it): the line that goes on, for each holder.
+    goes_on = {}
+    for holder, paragraph in paragraphs(root, root):
         parts: list[str] = []
         collect(paragraph, parts)
-        lines.append("".join(parts))
-    return "\n".join(lines)
+        text, end_deleted = "".join(parts), marked(paragraph, deleted_end)
+        line = goes_on.pop(holder, None)
+        if line is not None:
+            lines[line] += text
+        elif text or not end_deleted:
+            line = len(lines)
+            lines.append(text)
+        if end_deleted and line is not None:
+            goes_on[holder] = line
+
+    changes = {tag[kind] for kind in ("ins", "del", "moveFrom", "moveTo")}
+    return "\n".join(lines), _docx_note(
+        tracked=any(node.tag in changes for node in root.iter()),
+        footnotes=sum(left_out[kind] for kind in footnotes),
+        comments=left_out[comments],
+    )
 
 
-async def _extract_docx_text(content_bytes: bytes) -> str:
+# What the researcher is told about a Word file whose text is not all there is in it.
+def _docx_note(tracked: bool, footnotes: int, comments: int) -> str:
+    notes = []
+    if tracked:
+        notes.append("Its tracked changes were taken as accepted.")
+    left_out = [
+        f"{number} {word}{'' if number == 1 else 's'}"
+        for number, word in ((footnotes, "footnote"), (comments, "comment")) if number
+    ]
+    if left_out:
+        verb = "was" if footnotes + comments == 1 else "were"
+        notes.append(f"{' and '.join(left_out)} {verb} left out.")
+    return " ".join(notes)
+
+
+async def _extract_docx_text(content_bytes: bytes) -> tuple[str, str]:
     """Extract Word text off the event loop."""
     return await asyncio.to_thread(_extract_docx_text_sync, content_bytes)
 
@@ -1565,6 +1651,9 @@ _TRANSCRIBING: set[int] = set()
 # How far each of them is: stage, fraction (0 to 1, or None), when it started, and whether
 # the researcher asked to stop. Read by the interface, also after a page reload.
 _PROGRESS: dict[int, dict] = {}
+# Why the last transcription of a recording failed, until the next one begins: a page that was
+# loaded again meanwhile has no other way to learn it.
+_FAILED: dict[int, str] = {}
 # Transcriptions run one after the other, because two speech models at once can use up a
 # laptop's memory. The lock belongs to the event loop it was made in.
 _queue_lock: tuple[asyncio.AbstractEventLoop, asyncio.Lock] | None = None
@@ -1583,7 +1672,7 @@ async def transcribe_progress(document_id: int):
     """Say whether this recording is being transcribed, and how far that is."""
     state = _PROGRESS.get(document_id)
     if state is None:
-        return {"running": False}
+        return {"running": False, "failed": _FAILED.get(document_id)}
     fraction = state["fraction"]
     return {
         "running": True,
@@ -1609,13 +1698,14 @@ async def cancel_transcription(document_id: int):
 
 @router.post("/{document_id}/transcribe")
 async def transcribe_audio(
-    document_id: int, replace: bool = False, speakers: int = 0, model: str | None = None
+    document_id: int, replace: bool = False, speakers: int = 0, model: str | None = None,
+    request: Request = None,
 ):
-    """Transcribe an audio document with faster-whisper; the audio itself is kept.
+    """Transcribe an audio document with a speech model on this computer; the audio is kept.
 
     ``speakers`` of 2 or more also finds out who speaks when: the transcript then has one
     paragraph per speaker turn. Paragraph times and speakers go to ``transcript_info``.
-    ``model`` is the Whisper model to use; without it the one chosen in Settings.
+    ``model`` is the speech model to use; without it the one chosen in Settings.
 
     A recording that already has a transcript is transcribed again only with ``replace``.
     The new transcript then takes the place of the old one, and what referred to positions in
@@ -1623,16 +1713,17 @@ async def transcribe_audio(
     """
     try:
         import faster_whisper  # noqa: F401
-    except ImportError:
+    except Exception:  # not there, or a broken build of it
         raise HTTPException(
             400,
-            'Audio transcription requires faster-whisper. Install with: pipx inject aqda "aqda[audio]"',
+            "Transcription is an optional extension and is not installed. To add it, close "
+            f"AQDA, run {INSTALL_EXTENSION} in a terminal and start AQDA again.",
         )
 
     if speakers < 0 or speakers > MAX_SPEAKERS:
         raise HTTPException(400, f"The number of speakers must be between 1 and {MAX_SPEAKERS}")
-    if model is not None and model not in WHISPER_MODELS:
-        raise HTTPException(400, "Transcription model must be one of: " + ", ".join(WHISPER_MODELS))
+    if model is not None and model not in SPEECH_MODELS:
+        raise HTTPException(400, "Transcription model must be one of: " + ", ".join(SPEECH_MODELS))
 
     # Checked and marked in one step, before anything is awaited: two requests arriving
     # together cannot both pass.
@@ -1643,15 +1734,26 @@ async def transcribe_audio(
             "is finished.",
         )
     _TRANSCRIBING.add(document_id)
+    _FAILED.pop(document_id, None)
+    server = getattr(request.app.state, "uvicorn_server", None) if request else None
     try:
-        return await _transcribe_marked(document_id, replace, speakers, model)
+        return await _transcribe_marked(
+            document_id, replace, speakers, model,
+            closing=lambda: server is not None and server.should_exit,
+        )
+    except HTTPException as exc:
+        if exc.detail != STOPPED_MESSAGE:
+            _FAILED[document_id] = exc.detail
+        raise
     finally:
         _TRANSCRIBING.discard(document_id)
 
 
 # Transcribe a recording that is already marked as being transcribed (see transcribe_audio).
+# `closing` says whether AQDA is closing, by its button or from the terminal: that stops the
+# work like Stop does, because the program ends only when it is over.
 async def _transcribe_marked(
-    document_id: int, replace: bool, speakers: int, model: str | None
+    document_id: int, replace: bool, speakers: int, model: str | None, closing
 ) -> dict:
     # Read what is needed and let the connection go: transcribing can take a long time.
     db = await get_db()
@@ -1680,7 +1782,9 @@ async def _transcribe_marked(
             setting_row = await (
                 await db.execute("SELECT value FROM setting WHERE key='whisper_model'")
             ).fetchone()
-            model = setting_row["value"] if setting_row else "base"
+            model = setting_row["value"] if setting_row else None
+            if model not in SPEECH_MODELS:
+                model = SPEECH_MODELS[0]
     finally:
         await db.close()
 
@@ -1692,6 +1796,9 @@ async def _transcribe_marked(
 
     def report(stage: str, fraction: float | None = None) -> None:
         state["stage"], state["fraction"] = stage, fraction
+
+    def stopped() -> bool:
+        return state["cancel"] or closing()
 
     _PROGRESS[document_id] = state
     queue = _transcription_queue()
@@ -1710,10 +1817,10 @@ async def _transcribe_marked(
             # downloaded (no internet on first use) or one the installed faster-whisper
             # does not know yet.
             try:
-                has_turn = await _wait_for_turn(queue, state)
+                has_turn = await _wait_for_turn(queue, stopped)
                 transcript, info = await asyncio.to_thread(
                     transcribe_recording, tmp_path, model, speakers,
-                    db_module.DATA_DIR / "models", report, lambda: state["cancel"],
+                    db_module.DATA_DIR / "models", report, stopped,
                 )
             except TranscriptionCancelled:
                 raise HTTPException(409, STOPPED_MESSAGE)
@@ -1730,17 +1837,17 @@ async def _transcribe_marked(
                     raise HTTPException(
                         500,
                         "Transcription failed because the installed audio library (PyAV) is "
-                        "too new for the transcription extension. To fix it, run "
-                        'pipx runpip aqda install "av<19" in a terminal and start AQDA again.',
+                        "too new for the transcription extension. To fix it, close AQDA, run "
+                        f"{INSTALL_EXTENSION} in a terminal and start AQDA again.",
                     )
                 raise HTTPException(
-                    500, f'Transcription with the Whisper model "{model}" failed: {exc}'
+                    500, f'Transcription with the speech model "{model}" failed: {exc}'
                 )
             # Last moment to stop: asked for during the final sentence or the speaker step,
             # the request must not replace a transcript and what is coded on it after all.
             # Marking the stage and reading the request happen without a pause in between,
             # so a Stop either comes before this line or is answered with "too late".
-            if state["cancel"]:
+            if stopped():
                 raise HTTPException(409, STOPPED_MESSAGE)
             report("saving")
             if not transcript.strip():
@@ -1761,11 +1868,11 @@ async def _transcribe_marked(
 # second whether it was stopped. The place in the line is taken once and kept: asking anew
 # after every look would put the request behind those that came later. True when the turn
 # has come; the caller gives it back when done.
-async def _wait_for_turn(queue: asyncio.Lock, state: dict) -> bool:
+async def _wait_for_turn(queue: asyncio.Lock, stopped) -> bool:
     turn = asyncio.ensure_future(queue.acquire())
     try:
         while not turn.done():
-            if state["cancel"]:
+            if stopped():
                 raise TranscriptionCancelled()
             await asyncio.wait({turn}, timeout=0.5)
         return turn.result()
