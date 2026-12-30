@@ -528,7 +528,7 @@ async def test_other_saves_go_on_while_room_is_given_back(tmp_path, use_data_dir
 
     # SQLite drops what goes wrong inside this function, so every save says how it went.
     def save_between_steps(statement: str) -> None:
-        if statement.startswith("PRAGMA incremental_vacuum"):
+        if statement.strip().startswith("PRAGMA incremental_vacuum"):
             steps.append(1)
         elif statement.startswith("PRAGMA wal_checkpoint(PASSIVE)"):
             try:

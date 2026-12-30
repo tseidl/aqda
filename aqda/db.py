@@ -624,10 +624,11 @@ def compact_database() -> str:
                     break
                 # The write slot is asked for first, so that the step waits for its turn
                 # like any save; a step that began by reading would be refused outright
-                # whenever another save came in between.
-                connection.execute("BEGIN IMMEDIATE")
-                connection.execute(f"PRAGMA incremental_vacuum({step_pages})").fetchall()
-                connection.execute("COMMIT")
+                # whenever another save came in between. It runs as a script because
+                # Python 3.11 stops this command after its first page otherwise.
+                connection.executescript(
+                    f"BEGIN IMMEDIATE; PRAGMA incremental_vacuum({step_pages}); COMMIT;"
+                )
                 # Keeps the write-ahead file small. A request that reads for long keeps
                 # it from being emptied; then the moved pages would pile up in it, so
                 # the work stops and what is left waits for the next attempt.
