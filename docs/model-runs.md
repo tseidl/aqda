@@ -131,7 +131,7 @@ Documents you excluded from AI features (**AI → Exclude documents…**) are sk
 What a model coded has a **dashed underline**; what a person coded or accepted is solid.
 Click a dashed passage to see the code and the run that suggested it.
 
-![A passage that two models coded, with Accept for each suggestion](images/model-run-document.png)
+![A passage that two models coded: one suggestion is accepted, the other still has the Accept button](images/model-run-document.png)
 
 - **Accept** makes the coding yours: one coding, in your name, with a solid underline. It
   remembers which run suggested it and stays even if you later remove the run. You can then

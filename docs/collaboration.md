@@ -21,8 +21,8 @@ folder again, the work of both is in the project.
   app, see [Without a synced folder](#without-a-synced-folder).
 - **A name.** Under **Settings → Coder Identity**, everyone enters their name. Each coding
   records who made it; you can show or hide a colleague's codings with **Coders** in the
-  document toolbar and filter by coder in the Segments tab. The colours in the text stay the
-  colours of the codes.
+  document toolbar and filter by coder in the Segments tab. The colors in the text stay the
+  colors of the codes.
 
 ## Setting up, once
 
@@ -109,7 +109,7 @@ There is no hurry with either list. The project is complete and usable in the me
 your colleagues see the same lists. A choice one of you makes reaches the others; the entry
 then disappears from their list as well.
 
-A good habit all the same: agree who reorganises the code system or deletes documents, and
+A good habit all the same: agree who reorganizes the code system or deletes documents, and
 when. AQDA keeps everything safe if you forget, but ten minutes of talking saves a list of
 decisions.
 

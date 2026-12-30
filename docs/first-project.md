@@ -13,7 +13,10 @@ AQDA saves every change as you work. There is no save button.
 On the start page, click **New Project**. In the **Docs** tab, click **+** (or **Import** at the
 top) to add files:
 
-- text (`.txt`), Word (`.docx`; formatting is dropped), and PDF documents
+- text (`.txt`) and PDF documents
+- Word (`.docx`), as plain text. Tracked changes are read as accepted, as in Word's *Simple
+  Markup* view. Formatting, footnotes and comments are left out; if a file has any tracked
+  changes, footnotes or comments, AQDA says so after the import.
 - images (JPG, PNG, GIF, WebP), which can be viewed but not coded
 - audio (MP3, WAV, M4A). AQDA can transcribe recordings on your computer, with speaker turns
   and times; see [Transcribing recordings](transcription.md). A recording is stored inside
@@ -35,7 +38,18 @@ pattern with named groups. For files like `2025-03-10_guardian_from-border-crack
 
 This extracts `date`, `source`, and `title` as document variables when you import. For
 documents imported earlier, use **Parse variables from filenames** in the filter panel of the
-**Docs** tab.
+**Docs** tab. Where a variable already has another value than the filename says, AQDA asks
+before it replaces it.
+
+**The order of the list.** Documents are listed by name, "Interview 2" before "Interview 10".
+Under the funnel icon in the **Docs** tab you can sort them by the last change, by type, or by
+any variable, for example by date or by organization, with a heading for each value. AQDA
+remembers the order for each project.
+
+**Going through documents.** The arrows before a document's name, or the keys ← and →, open
+the previous and the next document in the list as you have searched, filtered and sorted it.
+The pin at the top of a panel moves the panel to the right of the text, where it stays open:
+for example your codes, while you go through the documents on the left.
 
 ## 2. Code
 
@@ -46,7 +60,17 @@ code. **Add memo** attaches a note to the passage instead.
 
 ![Selecting a passage opens the list of codes](images/coding-popup.png)
 
-Click a coded passage to see which codes it carries or to remove one.
+A coded passage has the color of its code behind it, and every code has a line of its own, in
+its color, under the words it is applied to. Where passages overlap, their lines run below each
+other, so you can see where each one begins and ends; the color behind the text is then that of
+the shorter passage. Three lines fit; further codes share a grey one. Point at a passage to see
+the names of all its codes. For a quieter page, choose a grey background in
+**Settings → Coded Passages**.
+
+![Three overlapping codes, each with a line of its own; after a click on a passage, a small window lists its codes](images/overlapping-codes.png)
+
+Click a coded passage to see which codes it carries or to remove one. **Undo**, in the
+message that follows, brings the coding back as it was.
 
 **Your name as coder.** Set your name in **Settings → Coder Identity** before you start. Each
 coding records who made it, so that colleagues show up as distinct coders in the Segments
@@ -89,6 +113,8 @@ The **Codes** tab shows the code tree.
   contain the text, together with their parent codes. The **A–Z** button sorts the codes by
   name; click it again to return to your own order, which is kept.
 - **Definitions.** Click a code and write its definition below the tree.
+- **Its passages.** Next to the name of the code you clicked stands how many segments it has;
+  click that number to read them in the **Segments** tab.
 - **Merge.** Fold one code into another when they mean the same. Its coded segments, memos,
   and child codes move over; exact duplicates are dropped; a differing definition is kept as a
   memo. A merge cannot be undone inside AQDA, so AQDA makes a backup first.
@@ -97,18 +123,20 @@ The **Codes** tab shows the code tree.
 
 ## 4. Write memos
 
-The **Memos** tab holds your analytical notes for the project, a document, or a code. A memo
-attached to a passage (with **Add memo** while coding) lets you jump back to that passage.
+The **Memos** tab holds your analytical notes for the project or a document. A memo attached
+to a passage (with **Add memo** while coding) lets you jump back to that passage.
 In the document, a passage with a memo has a dotted underline; click it to open the memo.
 Type `@` in a memo to refer to a code or another memo (choose from the list with the arrow keys
-and Enter, or with the mouse); click the reference to jump to it.
+and Enter, or with the mouse); click the reference to jump to it. That is also the way to
+keep notes about a code: its definition says when to apply it, a memo with an `@` reference
+can record how it changed and why.
 
 ![A memo attached to a passage: the link back to the passage, which is highlighted in the document and has a dotted underline, and an @ reference to a code](images/memo-passage.png)
 
 ## 5. Read across documents
 
 The **Segments** tab lists every coded passage, filtered by code or coder. Click one to jump
-to it in its document, or delete it directly from the list.
+to it in its document, or remove it directly from the list.
 
 ![Coded segments across documents](images/segments.png)
 

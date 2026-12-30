@@ -1,5 +1,103 @@
 # Changelog
 
+## Unreleased
+
+### Reading and coding
+- **All codes on a passage are visible** — where coded passages overlapped, only one code's
+  color was drawn and the others could not be seen. Now every code has a line of its own,
+  in its color, under the words it is applied to. **Settings → Coded Passages** offers a grey
+  background instead of the code's color.
+- **Undo** — a coding you remove can be brought back with one click in the message that
+  follows, with its answers and memos. The message goes away by itself.
+- **Previous and next document** — arrows before the document's name, or the keys ← and →,
+  go through the list of documents as you have searched, filtered and sorted it.
+- **A panel beside the text** — the pin at the top of a panel moves it to the right of the
+  text, where it stays open: for example your codes while you go through documents.
+- **Documents are listed 1, 2, 3** — "Interview 2" now comes before "Interview 10". The same
+  goes for the values of document variables.
+- **Documents can be sorted by a variable**, such as a date or an organization, with a heading
+  for each value. AQDA remembers the order for each project.
+- **From a code to its passages** — click a code in the Codes tab: "7 segments", beside its name
+  below the list, opens them in the Segments tab.
+- **Segments with the full name of their code**, and with the number of segments at the top.
+- **Settings show what is not saved yet** — a bar with **Save Settings** appears as soon as
+  something is changed, and AQDA asks before you leave without saving.
+- **Long code names are shown in full** in the window on a coded passage.
+- **The code tree scrolls while you drag a code** to its upper or lower edge.
+- **Code Suggest looks at more of your coded passages** — it used the first five; now up to
+  15, spread over all of them, so that what you coded later counts as well.
+- **Another embedding model is recommended**: `embeddinggemma-2:270m`. In our comparison it was a
+  little better than `nomic-embed-text` for English texts and much better for German ones. For
+  texts that are not in English and computers with 32 GB of memory or more, the guide also names
+  a larger model that finds still more. The model you have chosen in Settings stays.
+- **Searches use the wording the model was made for** — the recommended embedding models find
+  more when a topic and a passage are announced to them in a certain way. AQDA now does so. If
+  you use one of them already, your documents are gone through once more at the next search.
+- **The Consistency Check finds more in small codes** — it compares each segment with the other
+  segments of its code, no longer with an average that contains the segment itself. The
+  percentages are therefore lower than before. The bars are no longer green, yellow or red: how
+  high the percentages are depends more on the embedding model than on your coding.
+- **Esc closes the window on a coded passage.**
+
+### Transcription
+- **New speech models: Cohere Transcribe** — in 14 languages, among them English, German,
+  French, Italian and Spanish. In our comparison the small one made less than half as many mistakes
+  as Whisper `base` in German interviews, and it was faster. New installations start with it; the
+  model you have chosen in Settings stays. The Whisper models are all still there, for these and
+  about 85 other languages.
+- **Setting up transcription works with every pipx** — some versions of pipx refused the
+  command in the guides. It is now `pipx install --force "aqda[audio]"`. **If you use
+  transcription, run it once**: it adds what the new models need, and from then on `pipx
+  upgrade aqda` updates AQDA and transcription together.
+- **Recordings that begin with music or silence** — Whisper could take the wrong language for
+  the whole recording, or write nonsense. It now listens further when it is not sure.
+- **Closing AQDA during a transcription** — the page said that AQDA was closed, but it went on
+  working until the transcript was finished. AQDA now asks whether to stop the transcription.
+- **A transcription that failed says why** also if you have opened another document or
+  reloaded the page in the meantime.
+
+### Nothing is lost or changed unseen
+- **A change that could not be saved is reported** — if AQDA had been closed but its page was
+  still open in the browser, a change there, such as another color for a code, was lost without
+  a word. A message now says so.
+- **Variables from filenames ask first** — **Parse variables from filenames** replaced
+  values you had corrected by hand. It now fills in what is missing, shows what differs and
+  asks before replacing it.
+- **Settings in two windows** — saving in one window no longer puts back what was changed in
+  another one.
+- **A memo changed in two places** — if your text could not be saved because the memo was
+  changed in another window or by a collaborator, what you typed in that moment could be
+  lost, or the outdated text was shown. Your text is now kept in full above the other
+  version until you restore or discard it. A new title from elsewhere is no longer undone by
+  what you type in the text, nor the other way round.
+- **A code definition that could not be saved** — if the code had been changed elsewhere and you
+  had gone on to another code by then, your text was lost without a word. A message now shows it,
+  so that you can copy it.
+- **Word files with tracked changes** — a passage moved with tracked changes came in twice,
+  and deleted table rows stayed. Tracked changes are now read as accepted, as in Word's
+  Simple Markup view, and AQDA says after the import if a file had any, or if footnotes or
+  comments were left out. Paragraphs with tab stops no longer begin with stray tabs.
+- **Starting AQDA twice** opens the AQDA that is running already, instead of an error.
+- **After an update** the browser shows the new version at once, without a reload. (If you open
+  AQDA from a bookmark, or in a window that was still open, reload the page once this time.)
+
+### Smaller fixes
+- A space before or after a coder's name no longer makes a second coder: "Anna " and "Anna"
+  are one. Names recorded so far are cleaned up at the first start, after a backup. If you
+  share a project, ask everyone to update.
+- Variables with a slash in their name, such as "Gender (m/f/d)", can be removed.
+- In a narrow window the buttons above the text no longer cover the document's name, and the
+  list of coders is no longer cut off.
+- A full disk no longer keeps AQDA from starting, so you can remove what is no longer needed.
+- If Ollama cannot use a model, AQDA shows Ollama's own explanation.
+- Closing AQDA with `Ctrl+C` no longer fills the terminal with technical lines.
+- The link to the guide in the list of model runs works again.
+
+### Large projects
+- **Faster lists, merges and deletions** in projects with thousands of documents or codings.
+- **AQDA keeps answering while it shares a large project** — preparing the shared version
+  stopped everything else for a second or two; now only another save waits its turn.
+
 ## 0.10.1
 
 Fixes for starting to share again after the update to 0.10.

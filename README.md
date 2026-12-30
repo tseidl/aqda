@@ -43,8 +43,8 @@ https://github.com/user-attachments/assets/fdbc8052-2ea4-4d6e-8c7e-6b4e7b1798e4
 - **Coding fields** (optional): note details that differ from passage to passage beside the
   code, for example who makes a claim and whether they agree, as needed for discourse
   network analysis.
-- **Memos** for the project, a document, a code, or a single passage, with `@` references to
-  codes and other memos.
+- **Memos** for the project, a document, or a single passage, with `@` references to codes
+  and other memos.
 - **Document variables and tags** such as author, date, or source, which AQDA can read from
   filenames on import.
 - **Several coders**: each coding records who made it, and you can show or hide each coder's
@@ -142,8 +142,8 @@ walks you through it.
 1. [Download and install Ollama](https://ollama.com/download)
 2. Open a terminal and pull the models:
    ```bash
-   ollama pull nomic-embed-text   # for similarity search
-   ollama pull qwen3.5:9b         # for analysis and definitions
+   ollama pull embeddinggemma-2:270m   # for similarity search
+   ollama pull qwen3.5:9b              # for analysis and definitions
    ```
 3. In AQDA, go to **Settings** and select your models under "Embedding Model" and "LLM Model"
 4. Open the **AI panel** (sparkle icon in the left sidebar)
@@ -152,33 +152,34 @@ More in [AI tools](https://github.com/tseidl/aqda/blob/main/docs/ai-tools.md).
 
 ### Audio Transcription (Optional)
 
-To transcribe audio files locally using Whisper:
+To transcribe recordings on your own computer, close AQDA and add the extension for it (your
+projects are not touched):
 
 ```bash
-pipx inject aqda "aqda[audio]"
+pipx install --force "aqda[audio]"
 ```
 
-Then import a recording (MP3, WAV, M4A) and click the transcribe button. You choose the
-Whisper model (larger ones make fewer mistakes, especially outside English, and take longer)
-and can say how many people speak, which gives one paragraph per speaker turn. Each paragraph
-shows its time in the recording; a click plays it from there. See
+Then start AQDA, import a recording (MP3, WAV, M4A) and click **Transcribe**. You choose the
+speech model (Cohere Transcribe for 14 languages, Whisper for about 100) and can say how many
+people speak, which gives one paragraph per speaker turn. Each paragraph shows its time in the
+recording; a click plays it from there. See
 [Transcribing recordings](https://github.com/tseidl/aqda/blob/main/docs/transcription.md).
 
-If every transcription fails, the extension was probably installed between the end of
-September 2026 and AQDA 0.9 with an audio library that is too new. Repair it with
-`pipx runpip aqda install "av<19"` and start AQDA again.
-
 ### Updating and Uninstalling
+
+To update, close AQDA first:
 
 ```bash
 pipx upgrade aqda
 ```
 
+To uninstall:
+
 ```bash
 pipx uninstall aqda
 ```
 
-Uninstalling removes the app but keeps your data in `~/.aqda/`. To remove everything, also
+This removes the app but keeps your data in `~/.aqda/`. To remove everything, also
 delete that folder.
 
 ---

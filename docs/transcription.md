@@ -1,54 +1,82 @@
 # Transcribing recordings
 
 AQDA can turn an interview recording into text that you code like any other document. The
-transcription runs on your own computer with [Whisper](https://github.com/openai/whisper)
-speech models; no recording is uploaded anywhere. If you say how many people speak, the
-transcript gets one paragraph per speaker turn. Every paragraph shows when it starts in the
-recording, and a click plays it from there.
+transcription runs on your own computer with freely available speech models; no recording is
+uploaded anywhere. If you say how many people speak, the transcript gets one paragraph per
+speaker turn. Every paragraph shows when it starts in the recording, and a click plays it from
+there.
 
 Automatic transcripts contain mistakes: names, technical terms, and unclear passages are
 often wrong. Listen to the passages you rely on.
 
 ## Setting up
 
-Transcription is an optional extension. Install it once in a terminal, then start AQDA again:
+Transcription is an optional extension. Close AQDA, add the extension once in a terminal, and
+start AQDA again:
 
 ```bash
-pipx inject aqda "aqda[audio]"
+pipx install --force "aqda[audio]"
 ```
+
+This installs AQDA again together with the extension; your projects and settings stay as they
+are. From then on, `pipx upgrade aqda` updates both.
 
 Two kinds of models are downloaded the first time they are used, which needs an internet
 connection; after that everything works offline:
 
-- the Whisper model you choose (75 MB to 3 GB, see below),
+- the speech model you choose (75 MB to 3 GB, see below),
 - two small models for speaker turns (about 50 MB together), only if you ask for speakers.
 
 ## Transcribing a recording
 
 Import the recording like any document (MP3, WAV or M4A, up to 200 MB) and open it. Above the
-**Transcribe with Whisper** button you choose two things:
+**Transcribe** button you choose two things:
 
 ![A recording before transcription: the model and the number of people speaking](images/transcribe-choice.png)
 
-**Model.** Larger models make fewer mistakes, especially in languages other than English,
-and take longer. The language is recognised automatically.
+**Model.** There are two families of models. Both recognize the language by themselves.
+
+- [Cohere Transcribe](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) makes few
+  mistakes and is fast, but knows only 14 languages: English, French, German, Italian,
+  Spanish, Portuguese, Greek, Dutch, Polish, Arabic, Chinese, Japanese, Korean and
+  Vietnamese. A recording in another language comes out as nonsense.
+- [Whisper](https://github.com/openai/whisper) knows about 100 languages.
 
 | Model | Download | When to use it |
 |-------|----------|----------------|
-| `tiny` | 75 MB | A quick first look; many mistakes |
-| `base` | 150 MB | The default; fast, good enough for clear English |
-| `small` | 500 MB | Noticeably better, also for other languages |
-| `medium` | 1.5 GB | Better again, slow |
-| `large-v3-turbo` | 1.6 GB | Close to the best accuracy at a reasonable speed; a good choice for interviews you will quote from |
-| `large-v3` | 3 GB | The most accurate and the slowest |
+| Cohere Transcribe Nano | 530 MB | The default |
+| Cohere Transcribe | 2.4 GB | Somewhat fewer mistakes, but takes two to four times as long |
+| Whisper `tiny` | 75 MB | A quick first look; many mistakes |
+| Whisper `base` | 150 MB | Fast; good enough for clear English, less so for other languages |
+| Whisper `small` | 500 MB | Noticeably better, also for other languages |
+| Whisper `medium` | 1.5 GB | Better again, slow |
+| Whisper `large-v3-turbo` | 1.6 GB | The best choice for most languages that Cohere Transcribe does not know |
+| Whisper `large-v3` | 3 GB | The slowest; can be better than `large-v3-turbo` in less common languages |
 
-As an orientation: on a fast laptop (Apple M4 Max), one hour of a German interview took about
-3 minutes with `base`, 8 minutes with `small` and 15 minutes with `large-v3-turbo`. Older
-computers need several times as long.
+How many mistakes to expect depends on the recording more than on the model. We compared some
+of them in December 2026 on two podcast interviews in German and a work meeting in English, all
+spoken freely. The columns say how many of 100 words were wrong, missing or added, and how long
+an hour of recording took on a MacBook with an M4 Max; most computers are slower.
+
+| Model | German interviews | English meeting | Minutes for an hour |
+|-------|-------------------|-----------------|---------------------|
+| Cohere Transcribe Nano | 7 | 21 | 0.5 (2 without the graphics chip) |
+| Cohere Transcribe | 7 | 20 | 1 (6 without the graphics chip) |
+| Whisper `base` | 16 | 38 | 3 |
+| Whisper `small` | 13 | 33 | 7 |
+| Whisper `large-v3-turbo` | 6 | 31 | 14 |
+
+This is little material: a difference of one or two words means nothing. Independent tests such
+as the [Open ASR Leaderboard](https://huggingface.co/spaces/hf-audio/open_asr_leaderboard) also
+put the Cohere models ahead of Whisper. For German conversations, Whisper `large-v3-turbo` is
+about as good, but takes much longer. AQDA uses the graphics chip for the Cohere models on Macs
+with an Apple chip, elsewhere the processor. Finding out who speaks when takes another two to
+three minutes for an hour of recording.
 
 Models that are already downloaded are marked *on this computer* in the list; those work
 without an internet connection. The model can also be set under **Settings → Audio
-Transcription**.
+Transcription**. On a Windows computer with an ARM processor (such as Snapdragon) only the
+Whisper models work.
 
 **People speaking.** With 2 or more, AQDA also works out who speaks when and starts a new
 paragraph at every change of speaker. Give the exact number of people who speak in the
@@ -57,8 +85,9 @@ Leave it at 1 for a single speaker, or if you do not want speakers marked.
 
 **While it runs.** The recording shows what AQDA is doing and how far it is. You can go on
 working, open other documents, or reload the page; the transcript appears when it is ready.
-**Stop** ends the transcription without changing anything. Recordings are transcribed one at
-a time; if you start a second one, it waits its turn.
+**Stop** ends the transcription without changing anything. So does closing AQDA, which asks
+you first. Recordings are transcribed one at a time; if you start a second one, it waits its
+turn.
 
 ## The transcript
 
@@ -142,41 +171,24 @@ Three things to know before you choose:
 
 ## If something goes wrong
 
-**"Transcription failed because the installed audio library (PyAV) is too new."** Extensions
-installed between the end of September 2026 and AQDA 0.9 contain a version of an audio library that
-the transcription cannot work with; every transcription then fails (before AQDA 0.9 without
-a clear message). Repair it once in a terminal and start AQDA again:
-
-```bash
-pipx runpip aqda install "av<19"
-```
-
-**"People speaking" cannot be changed.** Extensions installed before AQDA 0.9 lack the part
-that finds speaker turns. Add it and start AQDA again:
-
-```bash
-pipx runpip aqda install sherpa-onnx
-```
-
-**Some models are greyed out.** The installed extension is older than the model. Update it
-and start AQDA again:
-
-```bash
-pipx runpip aqda install --upgrade faster-whisper "av<19"
-```
+**Some models are marked "needs an update", "People speaking" cannot be changed, or every
+transcription fails.** The installed extension is older than AQDA, or a part of it does not fit.
+Run the command under *Setting up* again.
 
 **A model cannot be downloaded.** The first use of a model needs an internet connection.
 Try again when you are online; models that are already downloaded keep working offline.
+
+**The transcript is in the wrong language or makes no sense.** With a Cohere model, check that
+it knows the language of the recording (see above); otherwise transcribe again with a Whisper
+model.
 
 **The recording is larger than 200 MB.** Convert it to a mono MP3 or M4A file first; speech
 does not need more, and an hour then takes about 30 MB. Typical cases are uncompressed WAV
 files and recordings of several hours.
 
-**A recording does not play, or plays only at the beginning.** Since AQDA 0.10 the player
-loads a recording piece by piece, which also works in Safari and for long recordings. If a
-recording still does not play, its format may be one your browser cannot play; transcribing
-works regardless. **Make smaller** saves a recording as MP3, which every browser plays,
-unless the recording is small already and is left as it is.
+**A recording does not play.** Its format may be one your browser cannot play; transcribing
+works regardless. **Make smaller** saves a recording as MP3, which every browser plays, unless
+the recording is small already and is left as it is.
 
 **"Transcription is an optional extension and is not installed."** Run the command under
 *Setting up*.
