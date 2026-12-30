@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.11.0
 
 ### Reading and coding
 - **All codes on a passage are visible** — where coded passages overlapped, only one code's
@@ -89,6 +89,7 @@
 - In a narrow window the buttons above the text no longer cover the document's name, and the
   list of coders is no longer cut off.
 - A full disk no longer keeps AQDA from starting, so you can remove what is no longer needed.
+- With Python 3.11, removing a recording or making it smaller now gives the space back to the disk.
 - If Ollama cannot use a model, AQDA shows Ollama's own explanation.
 - Closing AQDA with `Ctrl+C` no longer fills the terminal with technical lines.
 - The link to the guide in the list of model runs works again.
